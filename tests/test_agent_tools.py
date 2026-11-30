@@ -677,6 +677,36 @@ class AgentToolsTest(unittest.TestCase):
             del ordinary["keywords"]
             self.assertEqual("ok", request("seenical.plan.create", ordinary)["result"])
 
+    def test_chat_article_language_is_applied_without_online_tools(self):
+        self.bind_app(user_id="22")
+        config = {"chatbot_id": "bot", "send_from": "22", "reply_msg_type": "CHAT", "reply_to": "22",
+                  "seenical_client_context": {"schema_version": 1, "client_instance_id": "tab",
+                                              "seenical_session_id": "session", "workspace_context": {}}}
+        with mock.patch.object(self.module, "_redis", return_value=self.redis):
+            for code in ("zh-hans", "zh-hant", "en", "ja"):
+                config["seenical_client_context"]["workspace_context"]["content_language"] = code
+                messages, functions = self.module.apply_active_skills("app", config, [{"role": "user", "content": "Write an article"}], [])
+                self.assertIn(self.module.LANGUAGES[code], messages[0]["content"])
+                self.assertEqual([], functions)
+
+    def test_chat_prefers_latest_language_of_its_own_loop_even_without_tools(self):
+        self.bind_app(user_id="22")
+        client = {"schema_version": 1, "client_instance_id": "tab", "seenical_session_id": "session",
+                  "workspace_context": {"task_id": "task", "content_language": "zh-hans"}}
+        config = {"chatbot_id": "bot", "send_from": "22", "reply_msg_type": "CHAT",
+                  "reply_to": "22", "seenical_client_context": client}
+        task = {"task_id": "task", "chatbot_id": "bot", "article_language": "ja"}
+        with mock.patch.object(self.module, "_redis", return_value=self.redis), mock.patch.object(
+                self.module, "find_capability", return_value=None), mock.patch.object(
+                self.module.lanying_grow_ai, "get_task", create=True, return_value=task) as get_task:
+            for owner, saved, expected in (("bot", "ja", "ja"), ("bot", "zh-hant", "zh-hant"),
+                                           ("other", "ja", "zh-hans")):
+                with self.subTest(owner=owner, saved=saved):
+                    task.update(chatbot_id=owner, article_language=saved)
+                    messages, _ = self.module.apply_active_skills("app", config, [{"role": "user", "content": "写文章"}], [])
+                    self.assertIn("Write requested articles in " + self.module.LANGUAGES[expected], messages[0]["content"])
+            self.assertEqual(3, get_task.call_count)
+
     def test_verified_workspace_context_is_injected_as_reference_data(self):
         self.activate_catalog()
         self.bind_app(user_id="22")
@@ -693,7 +723,7 @@ class AgentToolsTest(unittest.TestCase):
             "reply_to": "22", "seenical_client_context": {
                 "schema_version": 1, "client_instance_id": "tab-a",
                 "seenical_session_id": "session-a", "workspace_context": {
-                    "task_id": "task-a", "site_id": "site-a",
+                    "task_id": "task-a", "site_id": "site-a", "content_language": "zh-hans",
                     "task_run_id": "run-a", "preview_id": "preview-a"
                 }
             }
@@ -713,6 +743,7 @@ class AgentToolsTest(unittest.TestCase):
                 return_value={"preview_id": "preview-a", "task_run_id": "run-a", "site_id": "site-a", "status": "ready"}):
             messages, _ = self.module.apply_active_skills(
                 "app", config, [{"role": "user", "content": "update this plan"}], [])
+        self.assertIn("Write requested articles in English", messages[0]["content"])
         workspace_messages = [item for item in messages if "verified workspace context" in item.get("content", "")]
         self.assertEqual(1, len(workspace_messages))
         self.assertIn('"task_id":"task-a"', workspace_messages[0]["content"])

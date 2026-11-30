@@ -41,7 +41,7 @@ from github import Github
 from redis.exceptions import LockNotOwnedError, RedisError, WatchError
 from redis.lock import Lock
 
-ARTICLE_LANGUAGE_VALUES = {'auto', 'zh-hans', 'en'}
+ARTICLE_LANGUAGE_VALUES = {'auto', *site_languages.LANGUAGES}
 MAX_FILE_TITLE_LENGTH = 999
 SEENICAL_SITE_CREATE_RETRY_SECONDS = 1200
 SITE_LANGUAGE_SYNC_REQUEUE_SECONDS = 300
@@ -1843,7 +1843,7 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
         return {'result': 'error', 'message': 'chatbot not exist'}
     chatbot_user_id = chatbot_info['user_id']
     article_language = task_run.get('article_language')
-    if article_language not in ['zh-hans', 'en']:
+    if article_language not in site_languages.LANGUAGES:
         article_language = resolve_article_language(task)
     article_language_scoped = task_run.get(
         'article_language_scoped', task.get('article_language_scoped', 'off')
@@ -2214,7 +2214,7 @@ def resolve_article_language(task, site_list=None):
         site_list = get_task_site_list(task)
     if site_list:
         site_language = site_list[0].get('language', 'zh-hans')
-        if site_language in ['zh-hans', 'en']:
+        if site_language in site_languages.LANGUAGES:
             return site_language
     return 'zh-hans'
 
@@ -2323,6 +2323,8 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                         raise ValueError('Site not found.')
                     if repository.has_open_upgrade(current_site, base_branch):
                         raise ValueError('Merge the site language upgrade before publishing articles in this language.')
+                    if task_run.get('article_language') in ('zh-hant', 'ja'):
+                        raise ValueError('The article language is not enabled on the site. Add it in site settings.')
             except (ValueError, requests.RequestException) as error:
                 return {'result': 'error', 'message': str(error), 'retry': False}
         abs_base_dir, base_dir = parse_dir(site.get('github_base_dir', '/'), '/')
@@ -3661,7 +3663,7 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
     if article_language is None:
         article_language = resolve_article_language(task, site_list)
     logging.info(f"use article language:{article_language}, configured language:{configured_article_language}, site language:{site_language}")
-    action_language = '英文' if article_language == 'en' else '简体中文'
+    action_language = {'en': '英文', 'ja': '日文', 'zh-hant': '繁體中文', 'zh-hans': '简体中文'}[article_language]
     task_prompt, legacy_rules = split_legacy_writing_prompt(task['prompt'])
     article_prompt = task.get('article_prompt', '').strip() or legacy_rules or ''
     action_prompt = f"请生成一篇markdown格式的{action_language}文章，不要生成图片，第一行需要是文章标题：\n"
@@ -3674,22 +3676,13 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
                    f'3. url: 标题的英文URL路径表示,建议的URL需要根据标题生成，形式是三到五个英文单词，使用连字符而不是下划线，使用小写字母,请尽量不要多于5个英文单词，为减少单词数量可以适当考虑缩写。\n{meta_keywords_prompt_2}')
     subject_prompt = '' if task_prompt == '' else f'如果文章内容涉及以下公司或产品，可在适当的时机引用说明并推荐：{task_prompt}\n'
     article_prompt_text = '' if article_prompt == '' else f'生成文章时还需要遵循以下要求：\n{article_prompt}\n'
-    if article_language == 'en':
-        keyword_prompt = (f'原始文章标题为：{keyword}\n'
-                          '请根据英文文章的语境处理标题。普通描述性文字应翻译为自然、准确的英文；'
-                          '产品名、品牌名、专有名词、技术术语、缩写、型号、代码、官方名称及需要保留的SEO词保持原文。'
-                          '如果完整或部分保留原始标题更自然、准确，或更有利于识别和搜索，则不要强制翻译。'
-                          '如果生成计划的额外要求明确指定了标题语言或形式，优先遵循额外要求。'
-                          '文章第一行和 metadata.title 必须使用处理后的标题。\n')
-        extra_prompt = '注意：一定不要生成图片。正文及元数据中除 url 和标题中需要保留的原文外，文本一定要使用英文。\n'
-    else:
-        keyword_prompt = (f'原始文章标题为：{keyword}\n'
-                          '请根据简体中文文章的语境处理标题。普通描述性文字应翻译为自然、准确的简体中文；'
-                          '产品名、品牌名、专有名词、技术术语、缩写、型号、代码、官方名称及需要保留的SEO词保持原文。'
-                          '如果完整或部分保留原始标题更自然、准确，或更有利于识别和搜索，则不要强制翻译。'
-                          '如果生成计划的额外要求明确指定了标题语言或形式，优先遵循额外要求。'
-                          '文章第一行和 metadata.title 必须使用处理后的标题。\n')
-        extra_prompt = '注意：一定不要生成图片。正文及元数据中除 url 和标题中需要保留的原文外，文本一定要使用简体中文。\n'
+    keyword_prompt = (f'原始文章标题为：{keyword}\n'
+                      f'请根据{action_language}文章的语境处理标题。普通描述性文字应翻译为自然、准确的{action_language}；'
+                      '产品名、品牌名、专有名词、技术术语、缩写、型号、代码、官方名称及需要保留的SEO词保持原文。'
+                      '如果完整或部分保留原始标题更自然、准确，或更有利于识别和搜索，则不要强制翻译。'
+                      '如果生成计划的额外要求明确指定了标题语言或形式，优先遵循额外要求。'
+                      '文章第一行和 metadata.title 必须使用处理后的标题。\n')
+    extra_prompt = f'注意：一定不要生成图片。正文及元数据中除 url 和标题中需要保留的原文外，文本一定要使用{action_language}。\n'
     text_prompt = f'{action_prompt}{article_prompt_text}{word_prompt}{image_placeholder_prompt}{meta_prompt}{keyword_prompt}{subject_prompt}{extra_prompt}'
     clean_user_message_count(app_id, from_user_id)
     if dry_run == 'on':
@@ -4287,7 +4280,8 @@ def reserve_site(site_setting, fields, writer, retry_key=''):
         record['site_initialization_until'] = now + 1200
         writer.multi()
         writer.set(retry_key, site_id, ex=SEENICAL_SITE_CREATE_RETRY_SECONDS)
-    if site_setting.github_hosting == 'on' and site_setting.language == 'en':
+    if site_setting.github_hosting == 'on' and (site_setting.language == 'en' or (
+            fields.get('site_template') == 'seenical' and site_setting.language in ('zh-hant', 'ja'))):
         record['site_language_seed_pending'] = 'on'
         record['site_initialization_until'] = now + 1200
     writer.hmset(get_site_key(app_id, site_id), record)
@@ -4302,6 +4296,8 @@ def create_site(site_setting: SiteSetting, site_template='growai'):
     redis = lanying_redis.get_redis_connection()
     fields = dict(site_setting.to_hmset_fields(), site_template=site_template)
     seenical_hosted = site_template == 'seenical' and site_setting.github_hosting == 'on'
+    if seenical_hosted and site_setting.language not in site_languages.LANGUAGES:
+        return {'result': 'error', 'message': 'Unsupported site language.'}
     if seenical_hosted:
         fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         retry_key = f'lanying_connector:grow_ai:site_create:{app_id}:{fingerprint}'
@@ -4451,6 +4447,9 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None):
     if (language_settings is not None or site_info.get('site_languages_enabled') or site_info.get('site_languages')
             or site_info.get('site_language_seed_pending') == 'on'):
         fields['language'] = site_info['language']
+    if (site_info.get('site_template') == 'seenical' and fields['language'] != site_info.get('language')
+            and fields['language'] not in site_languages.LANGUAGES):
+        return {'result': 'error', 'message': 'Unsupported site language.'}
     logging.info("Configure site %s for app %s", site_id, app_id)
     current_revision = int(site_info.get('agent_tools_revision', 0) or 0)
     snapshot = _site_revision_snapshot(site_info)
@@ -4541,7 +4540,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None):
         if new_site_info.get('site_language_seed_pending') == 'on' and new_site_info['github_hosting'] == 'on':
             result = sync_to_github(site_info, new_site_info)
             if result['result'] != 'ok':
-                return {'result': 'error', 'message': 'The site was saved. Save its settings again to retry English initialization.'}
+                return {'result': 'error', 'message': 'The site was saved. Save its settings again to retry site language initialization.'}
         elif new_site_info['github_hosting'] == 'off' and new_site_info.get('hook_sentence_image'):
             try:
                 previous = site_book_baseline(site_info)
@@ -4951,14 +4950,16 @@ def transform_site_to_book_json(site, book_json, github_owner, github_repo, base
                 if copyright or changed is not None:
                     official_website_url = site.get('official_website_url', '')
                     site_url = official_website_url or '/'
-                    english = site.get('language', 'zh-hans') == 'en'
-                    official_label = 'Official Website' if english else '官网'
-                    sitemap_label = 'Sitemap' if english else '网站地图'
+                    language = site.get('language', 'zh-hans')
+                    official_label, sitemap_label = {
+                        'en': ('Official Website', 'Sitemap'), 'ja': ('公式サイト', 'サイトマップ'),
+                        'zh-hant': ('官網', '網站地圖'),
+                    }.get(language, ('官网', '网站地图'))
                     home_path = sitemap_path = ''
                     if plugin_key == 'seenical':
                         sitemap_path = ' data-seenical-site-path="/sitemap.xml"'
                         if not official_website_url:
-                            official_label = 'Home' if english else '首页'
+                            official_label = site_languages.SEENICAL_HOME_LABELS.get(language, '首页')
                             home_path = ' data-seenical-site-path="/"'
                     official_site_link = (f" | <a href='{site_url}'{home_path} target='_blank' "
                                           f"style='text-decoration:none!important;'>{official_label}</a>")
@@ -5146,6 +5147,7 @@ def get_site(app_id, site_id):
         if 'collaborator' not in dto:
             dto['collaborator'] = ''
         dto['site_languages_supported'] = is_standard_hosted_site(dto)
+        dto['site_supported_languages'] = list(site_languages.LANGUAGES)
         sync_status = dto.get('site_languages_sync_status')
         if sync_status in ('queued', 'failed'):
             queued_at = info.get('site_languages_sync_queued_at') or dto['update_time']

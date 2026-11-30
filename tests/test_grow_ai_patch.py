@@ -124,6 +124,18 @@ class GrowAIPatchTest(unittest.TestCase):
     def setUp(self):
         self.module = load_grow_ai()
 
+    def test_run_language_controls_the_model_prompt_even_after_a_loop_edit(self):
+        grow = self.module
+        for code, label in [('zh-hant', '繁體中文'), ('ja', '日文')]:
+            with self.subTest(code=code), mock.patch.object(grow, 'get_task_site_list', return_value=[]), \
+                    mock.patch.object(grow, 'clean_user_message_count'), \
+                    mock.patch.object(grow, 'generate_article', side_effect=StopIteration) as generate:
+                self.assertEqual(code, grow.resolve_article_language({'article_language': code}, []))
+                with self.assertRaises(StopIteration):
+                    grow.do_run_task_article('app', {'task_run_id': 'run', 'user_id': 'user'},
+                                             task(), 'article', 'bot', 'SDK guide', code)
+                self.assertIn('文本一定要使用' + label, generate.call_args.args[6])
+
     def test_deployment_receipt_is_optional_and_dispatches_only_once(self):
         grow = self.module
         response = mock.Mock()
@@ -171,7 +183,7 @@ class GrowAIPatchTest(unittest.TestCase):
 
     def test_failed_template_retries_the_saved_site_in_background(self):
         grow = self.module
-        settings = mock.Mock(app_id='app', github_hosting='on')
+        settings = mock.Mock(app_id='app', github_hosting='on', language='zh-hans')
         settings.name = 'Docs'
         settings.to_hmset_fields.return_value = {'name': 'Docs'}
         site = {'app_id': 'app', 'site_id': 7, 'name': 'Docs', 'github_hosting': 'on',

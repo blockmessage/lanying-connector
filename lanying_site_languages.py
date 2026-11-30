@@ -13,12 +13,13 @@ from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
+LEGACY_SUMMARY_FORMATTER = 'ae98b52eabcc62fd53b98d47285fdd648479148d43b54d3788a00e7d242f424a'
 REPOSITORY_VERSION = 1
 PATCH_LEVEL = 1
 TEMPLATE_PATCH_MESSAGE = 'Update Seenical site template'
 SEENICAL_PLUGIN = 'seenical@^1.0.2'
-LANGUAGES = {'zh-hans': '简体中文', 'en': 'English'}
-SEENICAL_HOME_LABELS = {'zh-hans': '首页', 'en': 'Home'}
+LANGUAGES = {'zh-hans': '简体中文', 'zh-hant': '繁體中文', 'en': 'English', 'ja': '日本語'}
+SEENICAL_HOME_LABELS = {'zh-hans': '首页', 'zh-hant': '首頁', 'en': 'Home', 'ja': 'ホーム'}
 COPY_FIELDS = ('title', 'meta_keywords', 'copyright', 'footer_note', 'hook_sentence_slogan',
                'hook_sentence_image', 'official_website_url', 'lanying_link')
 URL_FIELDS = {'hook_sentence_image', 'official_website_url', 'lanying_link'}
@@ -616,8 +617,8 @@ def legacy_upgrade_entries(repository, parent, primary, branch, template_ref):
     return entries
 
 
-def replace_chinese_seed(repository, parent):
-    """Keep the template assets when a new site starts in English."""
+def replace_chinese_seed(repository, parent, primary):
+    """Keep the template assets when a new site starts in another language."""
     tree = repository.request('GET', f'git/trees/{parent}', params={'recursive': '1'})
     if tree.get('truncated'):
         raise ValueError('Could not check the initial site template.')
@@ -632,7 +633,7 @@ def replace_chinese_seed(repository, parent):
             raise ValueError('The Chinese language directory already has published content.')
         entries[path] = entry(path, None)
         if relative.startswith('assets/'):
-            target = 'en/' + relative
+            target = f'{primary}/{relative}'
             entries[target] = entry(target, item['sha'])
     return entries
 
@@ -776,10 +777,10 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     root_language = current_root
     entries = legacy_upgrade_entries(repository, parent, primary, branch, template_ref) if upgrade else {}
     if current_languages.keys() - enabled_languages:
-        if (site.get('site_language_seed_pending') != 'on' or primary != 'en'
+        if (site.get('site_language_seed_pending') != 'on' or primary not in LANGUAGES or primary == 'zh-hans'
                 or current_root not in ('', 'zh-hans') or current_languages.keys() != {'zh-hans'}):
             raise ValueError('Existing site languages cannot be removed.')
-        entries = replace_chinese_seed(repository, parent)
+        entries = replace_chinese_seed(repository, parent, primary)
         if current_root:
             root_language = primary
     elif upgrade or current['default_language'] != settings['default_language']:
@@ -851,7 +852,7 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             label = LANGUAGES[code]
             if plugin_key == 'seenical':
                 label = SEENICAL_HOME_LABELS[code]
-                seed = 'scripts/home/en.md' if code == 'en' else 'zh-hans/README.md'
+                seed = 'zh-hans/README.md' if code == 'zh-hans' else f'scripts/home/{code}.md'
                 homepage = Repository(TEMPLATE_API, repository.headers).read(seed, template_ref)
             else:
                 homepage = f'# {label}\n'.encode()
@@ -875,7 +876,7 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         changed = changed_fields(state, {} if new_language else previous, code)
         overrides = local_books[code]
         local_edit = overrides.get('pluginsConfig', {}).get('edit-link', {})
-        localize_edit_label = (plugin_key == 'seenical' and code == 'en' and 'label' not in local_edit
+        localize_edit_label = (plugin_key == 'seenical' and code != 'zh-hans' and 'label' not in local_edit
                                and common['pluginsConfig'].get('edit-link', {}).get('label') == '在GitHub上编辑')
         current_edit_link = local_edit.get('base')
         repair_edit_link = bool(edit_link_base and current_edit_link == f'{edit_link_base}/{code}')
@@ -896,13 +897,13 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         if selector_changed:
             plugins.setdefault('versions', {})['options'] = selector_options
         if localize_edit_label:
-            plugins.setdefault('edit-link', {})['label'] = 'Edit on GitHub'
+            plugins.setdefault('edit-link', {})['label'] = {'en': 'Edit on GitHub', 'ja': 'GitHub で編集', 'zh-hant': '在 GitHub 上編輯'}[code]
         # The GitBook edit-link plugin appends the source language and filename.
         if edit_link_base and (repair_edit_link or new_language or changed & {'github_url', 'github_base_branch'}):
             plugins.setdefault('edit-link', {})['base'] = edit_link_base
         if new_language:
-            plugins.setdefault('tbfed-pagefooter', {})['modify_label'] = 'Updated: ' if code == 'en' else '该文件修订时间：'
-            plugins.setdefault('intopic-toc', {})['label'] = 'Contents' if code == 'en' else '内容'
+            plugins.setdefault('tbfed-pagefooter', {})['modify_label'] = {'en': 'Updated: ', 'ja': '更新日：', 'zh-hant': '更新時間：'}.get(code, '该文件修订时间：')
+            plugins.setdefault('intopic-toc', {})['label'] = {'en': 'Contents', 'ja': '目次', 'zh-hant': '目錄'}.get(code, '内容')
         if changed & {'copyright', 'official_website_url', 'icp_number'}:
             plugins.setdefault('tbfed-pagefooter', {})['copyright'] = rendered.get('tbfed-pagefooter', {}).get('copyright', '')
         if 'official_website_url' in changed:
@@ -938,6 +939,12 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     if not upgrade:
         patch_entries = repository_patches(repository, parent, branch, site, effective_layout, layout_path, manifest,
                                            book=common, local_books=local_books)
+        if (enabled_languages - current_languages.keys()) & {'zh-hant', 'ja'}:
+            script_path = path('scripts/subdirectory_summary.py')
+            script = repository.read(script_path, parent, optional=True)
+            if script and hashlib.sha256(script).hexdigest() == LEGACY_SUMMARY_FORMATTER:
+                updated = Repository(TEMPLATE_API, repository.headers).read('scripts/subdirectory_summary.py', template_ref)
+                patch_entries[script_path] = entry(script_path, repository.blob(updated))
     if before_publish:
         before_publish()
     return repository.commit(parent, entries, branch, upgrade_head, patch_entries=patch_entries)

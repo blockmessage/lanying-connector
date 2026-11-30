@@ -29,6 +29,7 @@ import lanying_grow_ai
 import lanying_im_api
 import lanying_redis
 import lanying_vendor
+from lanying_site_languages import LANGUAGES
 
 
 SCHEMA_VERSION = 1
@@ -77,7 +78,7 @@ PLAN_CHANGE_PROPERTIES = {
     'name': {'type': 'string'}, 'note': {'type': 'string'},
     'chatbot_id': {'type': 'string'},
     'prompt': {'type': 'string'}, 'article_prompt': {'type': 'string'},
-    'article_language': {'type': 'string', 'enum': ['auto', 'zh-hans', 'en']},
+    'article_language': {'type': 'string', 'enum': ['auto', *LANGUAGES]},
     'keywords': {'type': 'string'},
     'word_count_min': {'type': 'integer'}, 'word_count_max': {'type': 'integer'},
     'image_count': {'type': 'integer'}, 'article_count': {'type': 'integer'},
@@ -102,7 +103,7 @@ SITE_CHANGE_PROPERTIES = {
 }
 SITE_CHANGE_PROPERTIES.update({
     'max_latest_num': {'type': 'integer'},
-    'language': {'type': 'string', 'enum': ['zh-hans', 'en']},
+    'language': {'type': 'string', 'enum': list(LANGUAGES)},
     'commit_type': {'type': 'string', 'enum': ['branch', 'pull_request']},
 })
 TOOL_REGISTRY = {
@@ -122,7 +123,7 @@ TOOL_REGISTRY = {
             },
             'required': ['name', 'prompt']
         }, '_plan_create'),
-        _tool('seenical_plan_update', 'seenical.plan.update', '修改生成计划', 'write', 'console_action', {
+        _tool('seenical_plan_update', 'seenical.plan.update', '修改LOOP', 'write', 'console_action', {
             **OBJECT_SCHEMA,
             'properties': {
                 'task_id': {'type': 'string'},
@@ -1150,7 +1151,7 @@ def _site_update(app_id, arguments, request_info):
         if 'language' in normalized and (old_site.get('site_languages_enabled') or old_site.get('site_languages')
                                          or old_site.get('site_language_seed_pending') == 'on'):
             normalized['language'] = old_site['language']
-        if normalized.get('language', old_site.get('language', 'zh-hans')) not in ['zh-hans', 'en']:
+        if normalized.get('language', old_site.get('language', 'zh-hans')) not in LANGUAGES:
             return {'result': 'error', 'message': 'language has an invalid value'}
         if normalized.get('commit_type', old_site.get('commit_type', 'branch')) not in ['branch', 'pull_request']:
             return {'result': 'error', 'message': 'commit_type has an invalid value'}
@@ -1420,6 +1421,10 @@ def create_client_request(app_id, config, tool_call, function_info, arguments, c
     tool = tool_definition(tool_id)
     if tool is None:
         return {'result': 'error', 'message': 'client tool is not registered'}
+    if tool_id == 'seenical.plan.create' and isinstance(arguments, dict) and 'article_language' not in arguments:
+        language = config.get('seenical_verified_workspace_context', {}).get('content_language')
+        if language in LANGUAGES:
+            arguments = dict(arguments, article_language=language)
     try:
         validate_tool_arguments(tool, arguments)
         if _is_product_onboarding(config):
@@ -2969,7 +2974,7 @@ def get_active_skills(app_id, chatbot_id, product_onboarding=False):
     } for item in skills]
 
 
-def _verified_workspace_context(app_id, config):
+def _verified_workspace_context(app_id, config, *, writing_only=False):
     client_context = config.get('seenical_client_context', {})
     if (not isinstance(client_context, dict)
             or 'workspace_context' not in client_context):
@@ -2984,9 +2989,9 @@ def _verified_workspace_context(app_id, config):
         'conversation_type': conversation_type,
         'seenical_session_id': str(client_context.get('seenical_session_id', '')),
     }
-    chatbot = lanying_chatbot.get_chatbot(app_id, chatbot_id)
-    if chatbot:
-        context['agent_name'] = str(chatbot.get('name', ''))[:200]
+    preferred_language = raw.get('content_language')
+    if isinstance(preferred_language, str) and preferred_language in LANGUAGES:
+        context['content_language'] = preferred_language
     invalid = []
     task = None
     task_id = str(raw.get('task_id', '')).strip()
@@ -3007,6 +3012,15 @@ def _verified_workspace_context(app_id, config):
         else:
             task = None
             invalid.append('task_id')
+    if task and task.get('article_language') == 'auto':
+        context['content_language'] = lanying_grow_ai.resolve_article_language(task)
+    elif task and task.get('article_language') in LANGUAGES:
+        context['content_language'] = task['article_language']
+    if writing_only:
+        return context
+    chatbot = lanying_chatbot.get_chatbot(app_id, chatbot_id)
+    if chatbot:
+        context['agent_name'] = str(chatbot.get('name', ''))[:200]
     site_id = str(raw.get('site_id', '')).strip()
     if site_id and not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', site_id):
         invalid.append('site_id')
@@ -3091,11 +3105,18 @@ def apply_active_skills(app_id, config, messages, functions):
         return messages, functions
     capability = find_capability(
         app_id, config, runtime={'type': 'butler_api', 'version': 1})
-    if (not capability
-            or str(capability.get('client_instance_id', '')) != str(
-                client_context.get('client_instance_id', ''))
-            or str(capability.get('seenical_session_id', '')) != str(
-                client_context.get('seenical_session_id', ''))):
+    tools_available = (capability
+                       and str(capability.get('client_instance_id', '')) == str(client_context['client_instance_id'])
+                       and str(capability.get('seenical_session_id', '')) == str(client_context['seenical_session_id']))
+    workspace_context = _verified_workspace_context(app_id, config, writing_only=not tools_available)
+    language = workspace_context.get('content_language')
+    if language in LANGUAGES:
+        messages = list(messages)
+        first_dialogue = next((i for i, msg in enumerate(messages) if msg.get('role') not in ('system', 'developer')), len(messages))
+        messages.insert(first_dialogue, {'role': 'system', 'content': (
+            f'Write requested articles in {LANGUAGES[language]} and use {language} for new LOOPs '
+            'unless the user requests another language. This preference applies to generated content.')})
+    if not tools_available:
         return messages, functions
     active_tool_ids = set()
     insert_at = 0
@@ -3112,7 +3133,6 @@ def apply_active_skills(app_id, config, messages, functions):
                                 f"Repository revision: {repository.get('revision', '')}\n\n{instructions}")
                 })
                 insert_at += 1
-    workspace_context = _verified_workspace_context(app_id, config)
     config['seenical_verified_workspace_context'] = workspace_context
     workspace_message = _workspace_context_message(workspace_context)
     if workspace_message:

@@ -6,6 +6,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 import lanying_agent_tools_storage as storage
+from lanying_site_languages import LANGUAGES
 
 WRITING_PREFERENCES_CONFLICT = 'Writing preferences changed. Reload and try again.'
 
@@ -21,7 +22,7 @@ def validate_configuration(value):
             raise ValueError('Invalid conversation configuration text')
         if key in numbers and (type(item) is not int or not numbers[key][0] <= item <= numbers[key][1]):
             raise ValueError('Invalid conversation configuration number')
-    if value.get('contentLanguage', 'zh-hans') not in ('zh-hans', 'en'):
+    if value.get('contentLanguage', 'zh-hans') not in LANGUAGES:
         raise ValueError('Invalid conversation language')
     if value.get('wordMin', 1200) > value.get('wordMax', 2400):
         raise ValueError('Minimum word count exceeds maximum')

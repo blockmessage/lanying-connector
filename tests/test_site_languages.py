@@ -690,9 +690,9 @@ class SiteLanguagesTest(unittest.TestCase):
                         self.assertEqual(content, changes[added + source.removeprefix(primary)]['sha'])
                 self.assertFalse(any(path.startswith('assets/') for path in changes))
 
-    def test_new_english_site_replaces_only_template_seed(self):
-        for root in ("", "zh-hans"):
-            with self.subTest(root=root):
+    def test_new_localized_site_replaces_only_template_seed(self):
+        for primary, root in ((code, root) for code in ('en', 'zh-hant', 'ja') for root in ('', 'zh-hans')):
+            with self.subTest(primary=primary, root=root):
                 repo = Mock()
                 repo.read.return_value = None
                 book = {'pluginsConfig': {'edit-link': {'base': 'github'}, 'lanying-grow-ai': {}}}
@@ -708,20 +708,21 @@ class SiteLanguagesTest(unittest.TestCase):
                     return key
                 repo.blob.side_effect = blob
                 current = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}}, root)
-                site = {'language': 'en', 'name': 'English docs', 'site_language_seed_pending': 'on'}
+                site = {'language': primary, 'name': 'Docs', 'site_language_seed_pending': 'on'}
                 languages.sync(repo, 'master', '', 'seed', current, site, lambda _cfg, src, changed: src, Mock())
                 entries = repo.commit.call_args.args[1]
                 layout = json.loads(blobs[entries['site-layout.json']['sha']])
-                self.assertEqual(['en'], list(layout['languages']))
-                self.assertEqual('/' if root else '/en/', layout['languages']['en']['public_path'])
-                self.assertEqual('en', languages.release_language(layout, {'article_language': 'en'}, 'en'))
-                self.assertEqual('logo', entries['en/assets/logo.png']['sha'])
+                self.assertEqual([primary], list(layout['languages']))
+                self.assertEqual('/' if root else f'/{primary}/', layout['languages'][primary]['public_path'])
+                self.assertEqual(primary, languages.release_language(layout, {'article_language': primary}, primary))
+                self.assertEqual('logo', entries[f'{primary}/assets/logo.png']['sha'])
                 self.assertIsNone(entries['zh-hans/README.md']['sha'])
 
     @patch.object(languages, 'Repository')
     def test_seenical_adds_localized_template_homepages(self, template):
         for primary, added, seed in (
-                ('zh-hans', 'en', 'scripts/home/en.md'), ('en', 'zh-hans', 'zh-hans/README.md')):
+                ('zh-hans', 'en', 'scripts/home/en.md'), ('en', 'zh-hans', 'zh-hans/README.md'),
+                ('ja', 'zh-hant', 'scripts/home/zh-hant.md'), ('zh-hant', 'ja', 'scripts/home/ja.md')):
             with self.subTest(added=added):
                 template.reset_mock()
                 homepage = '# Localized heading\n\n## Quick start\n'.encode()
@@ -740,7 +741,7 @@ class SiteLanguagesTest(unittest.TestCase):
                 entries = repo.commit.call_args.args[1]
                 self.assertEqual(homepage, entries[f'{added}/README.md']['sha'])
                 self.assertNotIn(f'{primary}/README.md', entries)
-                expected_label = 'Home' if added == 'en' else '首页'
+                expected_label = languages.SEENICAL_HOME_LABELS[added]
                 self.assertEqual(f'# Summary\n\n* [{expected_label}](README.md)\n'.encode(),
                                  entries[f'{added}/SUMMARY.md']['sha'])
 
