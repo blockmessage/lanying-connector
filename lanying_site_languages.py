@@ -15,7 +15,25 @@ import requests
 
 LEGACY_SUMMARY_FORMATTER = 'ae98b52eabcc62fd53b98d47285fdd648479148d43b54d3788a00e7d242f424a'
 REPOSITORY_VERSION = 1
-PATCH_LEVEL = 1
+PATCH_LEVEL = 2
+# Official workflows shipped by the flat GrowAI template, including releases before the footer plugin.
+FLAT_WORKFLOWS = {
+    '6c6191359d1167861fd2ef75c0a3992ecc53c6d6ee8e3f123daca5bec7082cad',
+    '750d818ea7cb0056c67674c4be67e6928aab9fa935535f6e73085b232555fe52',
+    'a4be0f29aaa1a4eac27f7a8c623ed282f69ec16e52086d7c1658a4b3afeb2433',
+    'b5ce5a73d237d1f460b977a98db59b109ff2b267069add454fc83f5577b468dd',
+    'c290c8a913dc22a9504eefee1882663057ea15d68895fbd0e40a46ecdb9aae65',
+    'd28c649e7b475f456466d09a48ee70f39748d1a15fb93a9e4e769c9ef2512393',
+}
+# Existing flat build files that may be replaced by their multilingual equivalents.
+FLAT_BUILD_FILES = {
+    '8d720d16e834eb2530544769170ca42ac37bb622bf04c43bd9ef3626df47551c',
+    'a3421d40c33df420937aa7707d8b72f77d3a5804f13894ac3ef3a8665b0b3c2c',
+    'ae98b52eabcc62fd53b98d47285fdd648479148d43b54d3788a00e7d242f424a',
+    'd1f913c3b5e5d389d368d60228c47eb096fb7e993fa1dcee4302221870a00e39',
+    'd787a325e42693e6f89e328dd1a57ec0c08a0f8d55c6aec2b880771950d0ccc2',
+    'db6eebc0a04b33351a639e4c28ee63e903ab1ab5b80860f0484008fe23560597',
+}
 TEMPLATE_PATCH_MESSAGE = 'Update Seenical site template'
 SEENICAL_PLUGIN = 'seenical@^1.0.2'
 LANGUAGES = {'zh-hans': '简体中文', 'zh-hant': '繁體中文', 'en': 'English', 'ja': '日本語'}
@@ -80,11 +98,18 @@ CSS_MEDIA_SUFFIXES = {'.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', 
                       '.woff', '.woff2', '.ttf', '.otf', '.eot'}
 
 
-def read_repository_manifest(repository, parent):
+def read_repository_manifest(repository, parent, *, optional_identity=False):
     raw = repository.read('seenical.json', parent, optional=True)
     if raw is None:
         return {}
-    manifest = json.loads(raw)
+    try:
+        manifest = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        if optional_identity:
+            return {}
+        raise
+    if optional_identity and (not isinstance(manifest, dict) or manifest.get('template') != 'seenical'):
+        return {}
     version = manifest.get('repository_version') if isinstance(manifest, dict) else None
     if type(version) is not int or version < 0:
         raise ValueError('Invalid repository_version in seenical.json.')
@@ -104,12 +129,14 @@ def read_site_layout(repository, parent, site):
     manifest = None
     if site.get('site_template') == 'seenical':
         manifest = read_repository_manifest(repository, parent)
-    elif (site.get('site_languages') or {}).get('overrides'):
-        if legacy is None:
+    elif legacy is None:
+        # An adopted branch can be published before its site settings are saved.
+        if (site.get('site_languages') or {}).get('overrides'):
             manifest = read_repository_manifest(repository, parent)
-        elif repository.read('seenical.json', parent, optional=True) is None:
-            # Opt in to migration only when the target filename is available.
-            manifest = {}
+        else:
+            manifest = read_repository_manifest(repository, parent, optional_identity=True) or None
+    elif (site.get('site_languages') or {}).get('overrides') and repository.read('seenical.json', parent, optional=True) is None:
+        manifest = {}
     if legacy is not None:
         if manifest and (not isinstance(legacy, dict) or legacy.get('version') != 2):
             raise ValueError('This versioned Seenical site is missing its supported language layout.')
@@ -284,14 +311,14 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
         book = repository.json('book.json', parent)
     if book.get('root', '.') != '.' or book.get('structure', {}).get('readme', 'README.md') != 'README.md':
         return {}
-    seenical = site.get('site_template') == 'seenical' and site_plugin_key(book) != 'lanying-grow-ai'
+    seenical = (site.get('site_template') == 'seenical' or manifest.get('template') == 'seenical') and site_plugin_key(book) != 'lanying-grow-ai'
     legacy = layout_path == 'site-layout.json'
     if not seenical and not (legacy and multilingual and site_plugin_key(book) == 'lanying-grow-ai'):
         return {}
 
     footer = [p for p in book.get('plugins', []) if p.split('@', 1)[0].lstrip('-') in ('seenical', 'lanying-grow-ai')]
     upgrade_footer = seenical and footer in (['seenical@1.0.0'], ['seenical@1.0.1'])
-    if level == PATCH_LEVEL and not multilingual and not upgrade_footer:
+    if level >= 1 and not multilingual and not upgrade_footer:
         return {}
 
     script_path = 'scripts/language_layout.py'
@@ -336,7 +363,7 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
             if script is None:
                 script = repository.read(script_path, parent, optional=True) or b''
             patch_language_selector(updated, local_books, layout, site['language'], changes.get(script_path, script), changes)
-            if scripts_tree and updated_manifest.get('patch_level') == PATCH_LEVEL:
+            if scripts_tree and updated_manifest.get('patch_level', 0) >= 1:
                 if script_path in changes:
                     # This subtree SHA must describe the patched commit, not the input commit.
                     script_sha = repository.blob(changes.pop(script_path))
@@ -356,6 +383,84 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
     for path, content in changes.items():
         entries[path] = entry(path, repository.blob(content) if content is not None else None)
     return entries
+
+
+def needs_growai_adoption(book, manifest):
+    if site_plugin_key(book) == 'seenical':
+        return False
+    return not (manifest and manifest.get('patch_level') == PATCH_LEVEL
+                and '-seenical' in book.get('plugins', []))
+
+
+def adopt_growai_repository(repository, parent, branch, site, layout, layout_path, manifest, *, book=None):
+    """Prepare an unreferenced template commit. The caller publishes it with the save or article."""
+    book = book if book is not None else repository.json('book.json', parent)
+    active = site_plugin_key(book)
+    if not needs_growai_adoption(book, manifest):
+        return parent
+    if active is None and layout is not None:
+        raise ValueError('Cannot identify the site plugin in book.json.')
+    if manifest and manifest.get('patch_level', 0) > PATCH_LEVEL:
+        raise ValueError('This site needs a newer Connector.')
+    if book.get('root', '.') != '.' or book.get('structure', {}).get('readme', 'README.md') != 'README.md':
+        raise ValueError('Cannot upgrade this custom GitBook layout without changing its URLs.')
+    primary = site['language']
+    changes = {}
+    if layout is None:
+        entries = legacy_upgrade_entries(repository, parent, primary, branch, 'master', adopt=True)
+        layout = layout_for(primary, {'default_language': primary, 'overrides': {}}, primary)
+        changes['LANGS.md'] = f'* [{LANGUAGES[primary]}]({primary}/)\n'.encode()
+        changes[f'{primary}/book.json'] = json_bytes({'language': primary})
+        manifest = {'template': 'seenical', 'repository_version': 1,
+                    **{k: v for k, v in layout.items() if k != 'version'}}
+    else:
+        entries = {}
+        if layout.get('version') != 2:
+            raise ValueError('Cannot upgrade an unrecognized site layout without changing its URLs.')
+        if layout_path == 'site-layout.json':
+            workflow = repository.read('.github/workflows/build.yml', parent, optional=True) or b''
+            script = repository.read('scripts/language_layout.py', parent, optional=True) or b''
+            changes.update(layout_patch_v1(repository, parent, manifest or {}, layout, workflow, script, upgrade_builder=True))
+            if 'seenical.json' not in changes:
+                raise ValueError('The site has custom build files. Cannot safely replace site-layout.json.')
+            manifest = json.loads(changes['seenical.json'])
+        workflow = repository.read('.github/workflows/build.yml', parent, optional=True)
+        updated_workflow = updated_deployment_workflow(repository, workflow, branch)
+        if updated_workflow:
+            changes['.github/workflows/build.yml'] = updated_workflow
+        path = 'scripts/subdirectory_summary.py'
+        formatter = repository.read(path, parent, optional=True)
+        if formatter and hashlib.sha256(formatter).hexdigest() == LEGACY_SUMMARY_FORMATTER:
+            changes[path] = Repository(TEMPLATE_API, repository.headers).read(path, 'master')
+    for path in ['book.json', *(f'{code}/book.json' for code in layout['languages'])]:
+        local = book if path == 'book.json' else repository.json(path, parent, optional=True)
+        if not local:
+            continue
+        updated = copy.deepcopy(local)
+        plugins = updated.get('plugins', [])
+        if path == 'book.json' and active == 'lanying-grow-ai' and 'plugins' not in updated:
+            updated['plugins'] = [SEENICAL_PLUGIN]
+        if path == 'book.json' and active is None and not any(
+                name.split('@', 1)[0].lstrip('-') == 'lanying-grow-ai' for name in plugins):
+            updated.setdefault('plugins', []).append(SEENICAL_PLUGIN)
+        for i, plugin in enumerate(plugins):
+            name = plugin.split('@', 1)[0]
+            if name.lstrip('-') == 'lanying-grow-ai':
+                plugins[i] = '-seenical' if name.startswith('-') else SEENICAL_PLUGIN
+        config = updated.get('pluginsConfig', {})
+        if 'lanying-grow-ai' in config:
+            old = config.pop('lanying-grow-ai')
+            existing = config.get('seenical', {})
+            if any(k in existing and existing[k] != v for k, v in old.items()):
+                raise ValueError(f'Conflicting GrowAI and Seenical plugin settings in {path}.')
+            config['seenical'] = {**old, **existing}
+        if updated != local:
+            changes[path] = json_bytes(updated)
+    changes['seenical.json'] = json_bytes({**manifest, 'patch_level': PATCH_LEVEL})
+    for path, data in changes.items():
+        entries[path] = entry(path, repository.blob(data) if data is not None else None)
+    base = repository.request('GET', f'git/commits/{parent}')['tree']['sha']
+    return repository.create_commit(parent, base, entries, TEMPLATE_PATCH_MESSAGE)[0]
 
 
 def site_plugin_key(book):
@@ -541,11 +646,11 @@ class Repository:
         commit = self.request('POST', 'git/commits', json={'message': message, 'parents': [parent], 'tree': tree})['sha']
         return commit, tree
 
-    def commit(self, parent, entries, branch, upgrade_head, patch_entries=None):
+    def commit(self, parent, entries, branch, upgrade_head, patch_entries=None, *, publish_parent=False):
         if upgrade_head and self.request('GET', f'git/ref/heads/{upgrade_head}', missing_ok=True):
             # GitHub accepted this branch on a previous attempt, but the PR may not exist yet.
             return self.open_upgrade(upgrade_head, branch) or self.create_upgrade_pr(upgrade_head, branch)
-        if not entries and not patch_entries:
+        if not entries and not patch_entries and not publish_parent:
             return ''
         base = self.request('GET', f'git/commits/{parent}')['tree']['sha']
         # Publish only the tip, even when settings and a reversible template patch both changed.
@@ -576,22 +681,27 @@ def entry(path, sha, mode='100644'):
     return {'path': path, 'mode': mode, 'type': 'blob', 'sha': sha}
 
 
-def legacy_upgrade_entries(repository, parent, primary, branch, template_ref):
+def legacy_upgrade_entries(repository, parent, primary, branch, template_ref, *, adopt=False):
     template = Repository(TEMPLATE_API, repository.headers)
     if repository.read('LANGS.md', parent, optional=True) is not None:
         raise ValueError('This repository already uses a custom language layout.')
     book = repository.json('book.json', parent)
     if (book.get('root', '.') != '.' or book.get('structure', {}).get('readme', 'README.md') != 'README.md'
-            or book.get('language', primary) != primary):
+            or (not adopt and book.get('language', primary) != primary)):
         raise ValueError('This repository uses a custom GitBook layout.')
     workflow = repository.read('.github/workflows/build.yml', parent, optional=True)
-    if workflow is None or b'make refine' not in workflow or b'release_finish' not in workflow:
+    if adopt:
+        normalized = (workflow or b'').replace(f'      - {branch}\n'.encode(), b'      - master\n', 2)
+        if hashlib.sha256(normalized).hexdigest() not in FLAT_WORKFLOWS:
+            raise ValueError('The hosted site has a custom build workflow. Review it before upgrading.')
+    elif workflow is None or b'make refine' not in workflow or b'release_finish' not in workflow:
         raise ValueError('This site is not using the standard build workflow.')
     tree = repository.request('GET', f'git/trees/{parent}', params={'recursive': '1'})
     if tree.get('truncated'):
         raise ValueError('The site is too large for an automatic language upgrade.')
     files = tree['tree']
-    reserved = set(LANGUAGES) | {'site-layout.json', '.bookignore', '.gitbook', '.gitbook.yaml'}
+    # Flat adoption enables only the primary language. Other folder names are still article paths.
+    reserved = ({primary} if adopt else set(LANGUAGES)) | {'site-layout.json', '.bookignore', '.gitbook', '.gitbook.yaml'}
     if any(item['path'].split('/')[0] in reserved for item in files):
         raise ValueError('A language directory or site-layout.json already exists in this repository.')
     paths = {item['path'] for item in files if item['type'] == 'blob'}
@@ -613,6 +723,10 @@ def legacy_upgrade_entries(repository, parent, primary, branch, template_ref):
         data = template.read(path, template_ref)
         if path == '.github/workflows/build.yml':
             data = data.replace(b'- master\n', f'- {branch}\n'.encode(), 2)
+        if adopt and path in paths and path != '.github/workflows/build.yml':
+            original = repository.read(path, parent)
+            if original != data and hashlib.sha256(original).hexdigest() not in FLAT_BUILD_FILES:
+                raise ValueError(f'The site uses a customized {path}. Review it before upgrading.')
         entries[path] = entry(path, repository.blob(data))
     return entries
 
@@ -759,13 +873,17 @@ def localize_assets(repository, parent, base_dir, entries, locales, existing, pr
 
 def sync(repository, branch, base_dir, parent, current, site, transform, image_bytes,
          template_ref='master', before_publish=None, upgrade_head='', previous=None, manifest=None,
-         layout_path='site-layout.json'):
+         layout_path='site-layout.json', publish_parent=False):
     def path(relative):
         return posixpath.join(base_dir, relative)
 
     if current and current.get('version') != 2:
         raise ValueError('This repository uses a custom language layout.')
     primary = site['language']
+    if current and layout_path == 'seenical.json' and not site.get('site_languages'):
+        # A legacy repository may be bilingual before the Console has saved any language settings.
+        site = {**site, 'site_languages': {'default_language': current['default_language'],
+                                          'overrides': {code: {} for code in current['languages'] if code != primary}}}
     settings = site.get('site_languages') or {'default_language': primary, 'overrides': {}}
     upgrade = current is None
     if upgrade and (not settings['overrides'] or base_dir
@@ -788,9 +906,11 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         root_language = settings['default_language']
 
     if current and root_language:
-        reserved = enabled_languages if root_language != current_root else enabled_languages - current_languages.keys()
-        for code in sorted(reserved):
-            conflict = f'{root_language}/{code}'
+        added = enabled_languages - current_languages.keys()
+        conflicts = {f'{current_root}/{code}' for code in added} if current_root else set()
+        if root_language != current_root:
+            conflicts.update(f'{root_language}/{code}' for code in enabled_languages)
+        for conflict in sorted(conflicts):
             if repository.read(path(conflict), parent, optional=True) is not None:
                 raise ValueError(f'The language path already exists: {conflict}')
     layout = layout_for(primary, settings, root_language)
@@ -813,6 +933,11 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     original = repository.json(path('book.json'), parent)
     state = book_sync_state(site)
     previous = previous or {}
+    if current and manifest and manifest.get('patch_level') == PATCH_LEVEL:
+        existing = {code: {} for code in current_languages if code != primary and code not in previous}
+        if existing:
+            baseline = book_sync_state({**site, 'site_languages': {'overrides': existing}})
+            previous = {**{code: baseline[code] for code in existing}, **previous}
     primary_changes = changed_fields(state, previous, primary)
     common = transform(dict(site), original, primary_changes)
     plugin_key = site_plugin_key(original)
@@ -947,4 +1072,4 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
                 patch_entries[script_path] = entry(script_path, repository.blob(updated))
     if before_publish:
         before_publish()
-    return repository.commit(parent, entries, branch, upgrade_head, patch_entries=patch_entries)
+    return repository.commit(parent, entries, branch, upgrade_head, patch_entries=patch_entries, publish_parent=publish_parent)

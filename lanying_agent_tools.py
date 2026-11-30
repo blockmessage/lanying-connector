@@ -924,7 +924,7 @@ def _plan_create(app_id, arguments, request_info):
     # Creating a plan and executing it are separate user-confirmed operations.
     # Keep the existing Console create API unchanged; conversational Tools use
     # seenical.plan.run when the user explicitly asks to start generation.
-    return lanying_grow_ai.create_task(setting, run_immediately=False)
+    return lanying_grow_ai.create_task(setting, run_immediately=False, adopt_seenical=True)
 
 
 def _plan_update(app_id, arguments, request_info):
@@ -933,13 +933,13 @@ def _plan_update(app_id, arguments, request_info):
         if key != 'task_id'
     }
     return lanying_grow_ai.patch_task(
-        app_id, str(arguments.get('task_id', '')), changes)
+        app_id, str(arguments.get('task_id', '')), changes, adopt_seenical=True)
 
 
 def _plan_schedule(app_id, arguments, request_info):
     return lanying_grow_ai.set_task_schedule(
         app_id, str(arguments.get('task_id', '')),
-        str(arguments.get('schedule', '')))
+        str(arguments.get('schedule', '')), adopt_seenical=True)
 
 
 def _plan_run(app_id, arguments, request_info):
@@ -949,7 +949,7 @@ def _plan_run(app_id, arguments, request_info):
         return {'result': 'error', 'message': 'task_id not exist'}
     if task.get('status') == 'archived':
         return {'result': 'error', 'message': 'archived task cannot run'}
-    return lanying_grow_ai.run_task(app_id, task_id)
+    return lanying_grow_ai.run_task(app_id, task_id, adopt_seenical=True)
 
 
 def _plan_run_list(app_id, arguments, request_info):
@@ -1172,6 +1172,12 @@ def _site_update(app_id, arguments, request_info):
             request_info.get('request_id', ''))
         redis.hsetnx(key, 'book_sync_state', json.dumps(lanying_grow_ai.site_languages.book_sync_state(old_site)))
         fields = dict(normalized)
+        adopting = request_info.get('adopt_seenical') and lanying_grow_ai.is_standard_hosted_site(old_site)
+        if adopting and fields.get('commit_type', old_site.get('commit_type')) != 'pull_request' and not old_site.get('language_upgrade_url'):
+            fields.update(site_languages_sync_pending='on', site_languages_sync_status='queued',
+                          site_languages_adopt_revision=current_revision + 1, site_languages_sync_queued_at=int(time.time()))
+        elif str(old_site.get('site_languages_adopt_revision')) == str(current_revision):
+            fields.update(site_languages_sync_pending='off', site_languages_sync_status='', site_languages_sync_queued_at=0)
         fields['agent_tools_revision'] = current_revision + 1
         fields['update_time'] = int(time.time())
         redis.hmset(key, fields)
@@ -1179,8 +1185,19 @@ def _site_update(app_id, arguments, request_info):
         logging.exception(error)
         return {'result': 'error', 'message': 'site update failed'}
     new_site = lanying_grow_ai.get_site(app_id, site_id)
-    lanying_grow_ai.maybe_sync_to_github(old_site, new_site)
+    upgrade_url = ''
+    sync_current = str(new_site.get('agent_tools_revision')) == str(current_revision + 1)
+    if adopting and sync_current and new_site.get('site_languages_sync_status') != 'queued':
+        try:
+            sync = lanying_grow_ai.sync_hosted_languages(old_site, new_site, background=True, adopt_seenical=True)
+            upgrade_url = (sync or {}).get('upgrade_url', '')
+        except Exception:
+            logging.exception('Failed to synchronize Seenical site %s', site_id)
+            return {'result': 'error', 'message': 'Site settings were saved. Retry the site template upgrade.'}
+    elif not adopting or sync_current:
+        lanying_grow_ai.maybe_sync_to_github(old_site, new_site)
     return {'result': 'ok', 'data': {
+        **({'language_upgrade_url': upgrade_url} if upgrade_url else {}),
         'id': site_id, 'changed_fields': sorted(changes),
         'resource': _safe_site(new_site)}}
 

@@ -190,11 +190,11 @@ def handle_schedule(schedule_info):
         if task_info:
             schedule = task_info['schedule']
             if schedule == 'on':
-                run_task(app_id, task_id)
+                run_task(app_id, task_id, adopt_seenical=task_info.get('schedule_template') == 'seenical')
             else:
                 logging.info(f"not run task for no schedule: app_id:{app_id}, task_id:{task_id}")
 
-def set_task_schedule(app_id, task_id, schedule, message='manual'):
+def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seenical=False):
     logging.info(f"change task schedule {schedule} | app_id:{app_id}, task_id:{task_id}, message:{message}")
     task_info = get_task(app_id, task_id)
     if task_info is None:
@@ -209,10 +209,14 @@ def set_task_schedule(app_id, task_id, schedule, message='manual'):
         lanying_redis.get_redis_connection().hmset(
             get_task_key(app_id, task_id), {
                 'schedule': schedule,
+                'schedule_template': 'seenical' if adopt_seenical else 'growai',
                 'schedule_message': message,
                 'revision': current_revision + 1,
                 'update_time': int(time.time())
             })
+    elif schedule == 'on':
+        lanying_redis.get_redis_connection().hmset(get_task_key(app_id, task_id), {
+            'schedule_message': message, 'schedule_template': 'seenical' if adopt_seenical else 'growai'})
     else:
         update_task_field(app_id, task_id, 'schedule_message', message)
     latest = get_task(app_id, task_id)
@@ -368,7 +372,7 @@ def get_service_statistic_key_list(app_id, field):
             f'lanying-connector:grow_ai:staistic:{field}:app:{app_id}'
         ]
 
-def create_task(task_setting: TaskSetting, run_immediately=True):
+def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
     result = validate_task_chatbot(app_id, task_setting)
@@ -385,6 +389,7 @@ def create_task(task_setting: TaskSetting, run_immediately=True):
     fields['create_time'] = now
     fields['task_id'] = task_id
     fields['schedule'] = 'on'
+    fields['schedule_template'] = 'seenical' if adopt_seenical else 'growai'
     # Additive revision metadata used by the conversational patch API.  Old
     # readers ignore this field and old tasks lazily default to revision 0.
     fields['revision'] = 0
@@ -415,7 +420,7 @@ def create_task(task_setting: TaskSetting, run_immediately=True):
         schedule_id = result['data']['schedule_id']
         update_task_field(app_id, task_id, "schedule_id", schedule_id)
     if task_info['cycle_type'] == 'none' and run_immediately:
-        executor.submit(run_task, app_id, task_id)
+        executor.submit(run_task, app_id, task_id, adopt_seenical=adopt_seenical)
     return {
         'result': 'ok',
         'data': {
@@ -423,12 +428,12 @@ def create_task(task_setting: TaskSetting, run_immediately=True):
         }
     }
 
-def configure_task(task_id, task_setting: TaskSetting):
-    return _configure_task_guarded(task_setting.app_id, task_id, task_setting)
+def configure_task(task_id, task_setting: TaskSetting, *, adopt_seenical=False):
+    return _configure_task_guarded(task_setting.app_id, task_id, task_setting, adopt_seenical=adopt_seenical)
 
 
 @conversation_deletion.guarded('task')
-def _configure_task_guarded(app_id, task_id, task_setting):
+def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
     set_admin_token(app_id)
@@ -469,6 +474,7 @@ def _configure_task_guarded(app_id, task_id, task_setting):
         fields['revision'] = current_revision + 1
         fields['schedule'] = 'on'
         fields['schedule_message'] = 'manual'
+        fields['schedule_template'] = 'seenical' if adopt_seenical else 'growai'
         pipe.multi()
         pipe.hmset(task_key, fields)
         pipe.execute()
@@ -682,7 +688,7 @@ def _save_task_revision(app_id, task_id, revision, snapshot, request_id):
 
 @conversation_deletion.guarded('task')
 def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
-               operational_changes=None, expected_article_prompt=None):
+               operational_changes=None, expected_article_prompt=None, adopt_seenical=False):
     """Patch a task without changing omitted fields or enabling its schedule.
 
     The existing configure_task API intentionally keeps its historical full
@@ -731,6 +737,8 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     task_key = get_task_key(app_id, task_id)
     next_revision = current_revision + 1
     redis_fields = {}
+    if {'cycle_type', 'cycle_interval', 'auto_deploy', 'site_id_list'} & normalized.keys():
+        redis_fields['schedule_template'] = 'seenical' if adopt_seenical else 'growai'
     all_fields = task_setting.to_hmset_fields()
     for field in normalized:
         if field == 'reference_document_ids':
@@ -1475,7 +1483,7 @@ def record_run_material_availability(app_id, task_run_id, run, requested_count, 
 
 
 @conversation_deletion.guarded('task')
-def run_task(app_id, task_id, countdown=0):
+def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False):
     logging.info(f"run task start | app_id:{app_id}, task_id:{task_id}")
     task_info = get_task(app_id, task_id)
     if task_info is None:
@@ -1496,7 +1504,11 @@ def run_task(app_id, task_id, countdown=0):
             'file_list', 'word_count_min', 'word_count_max', 'image_count', 'article_count',
             'embedding_condition', 'reference_document_ids', 'title_reuse'] if key in task_info}
         notification_fields = _task_run_notification_route(app_id, task_info)
+        auto_upgrade_site_ids = []
+        if adopt_seenical and task_info.get('auto_deploy') == 'on':
+            auto_upgrade_site_ids = [str(site_id) for site_id in task_info['site_id_list']]
         redis.hmset(get_task_run_key(app_id, task_run_id), dict({
+            'auto_upgrade_site_ids': json.dumps(auto_upgrade_site_ids),
             'material_input_snapshot': json.dumps(material_snapshot, ensure_ascii=False),
             'task_run_id': task_run_id,
             'status': 'wait',
@@ -1921,7 +1933,11 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     if site_list:
         from lanying_tasks import grow_ai_deply_task_run
         update_task_run_field(app_id, task_run_id, "deploy_status", "pending")
-        grow_ai_deply_task_run.apply_async(args = [app_id, task_run_id], countdown=5)
+        site_id = str(site_list[0]['site_id'])
+        if site_id in task_run.get('auto_upgrade_site_ids', []):
+            grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id], kwargs={'auto_upgrade_site_id': site_id}, countdown=5)
+        else:
+            grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id], countdown=5)
     return {'result': 'ok'}
 
 
@@ -2079,7 +2095,7 @@ def get_task_result_list(app_id, task_id, limit=50, cursor=''):
     }
 
 @conversation_deletion.guarded('run')
-def deploy_task_run(app_id, task_run_id):
+def deploy_task_run(app_id, task_run_id, adopt_seenical=False):
     task_run = get_task_run(app_id, task_run_id)
     if task_run is None:
         return {'result': 'error', 'message': 'task_run not exist'}
@@ -2092,6 +2108,7 @@ def deploy_task_run(app_id, task_run_id):
         return {'result': 'error', 'message': 'zip file not exist'}
     task = get_task(app_id, task_run['task_id'])
     sites = get_task_site_list(task) if task else []
+    deploy_args = [app_id, task_run_id, True] if adopt_seenical else [app_id, task_run_id]
     if sites:
         site_id = str(sites[0]['site_id'])
         redis = lanying_redis.get_redis_connection()
@@ -2103,10 +2120,10 @@ def deploy_task_run(app_id, task_run_id):
                 if discard_result['result'] == 'error':
                     return discard_result
             from lanying_tasks import grow_ai_deply_task_run
-            grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id])
+            grow_ai_deply_task_run.apply_async(args=deploy_args)
     else:
         from lanying_tasks import grow_ai_deply_task_run
-        grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id])
+        grow_ai_deply_task_run.apply_async(args=deploy_args)
     return {'result': 'ok', 'data':{
         'success': True
     }}
@@ -2155,10 +2172,11 @@ def discard_site_previews_for_direct_publish(app_id, site):
     return {'result': 'ok', 'data': {'success': True}}
 
 @conversation_deletion.guarded('run')
-def do_deploy_task_run(app_id, task_run_id, has_retry_times):
+def do_deploy_task_run(app_id, task_run_id, has_retry_times, adopt_seenical=False, auto_upgrade_site_id=None):
     try:
         update_task_run_field(app_id, task_run_id, "deploy_status", "running")
-        result = do_deploy_task_run_internal(app_id, task_run_id, has_retry_times)
+        result = do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, adopt_seenical=adopt_seenical,
+                                             auto_upgrade_site_id=auto_upgrade_site_id)
         if result['result'] == 'error':
             logging.info(f"do_deploy_task_run result | {result}")
             increase_task_run_field(app_id, task_run_id, "deploy_fail_times", 1)
@@ -2243,7 +2261,8 @@ def missing_navigation_readmes(repository, commit_sha, pages):
     return entries
 
 
-def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_branch=None):
+def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_branch=None, *,
+                                adopt_seenical=False, auto_upgrade_site_id=None):
     logging.info(f"deploy task_run start | app_id:{app_id}, task_run_id:{task_run_id}, has_retry_times:{has_retry_times}")
     timestr = datetime.now().strftime('%Y%m%d%H%M%S')
     task_run = get_task_run(app_id, task_run_id)
@@ -2262,6 +2281,8 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
     if site_list == []:
         return {'result': 'error', 'message': 'no site to deploy', 'retry': False}
     site = site_list[0]
+    if auto_upgrade_site_id is not None:
+        adopt_seenical = str(site['site_id']) == auto_upgrade_site_id and task.get('auto_deploy') == 'on'
     max_latest_num = site['max_latest_num']
     github_url = site.get('github_url', '')
     result = parse_github_url(github_url)
@@ -2305,14 +2326,30 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             except Exception as e:
                 pass
             return {'result': 'error', 'message': 'github get branch info failed'}
-        commit_sha = response.json()["object"]["sha"]
+        base_head = response.json()["object"]["sha"]
+        commit_sha = base_head
         language = ''
         reserved_directories = ()
         repository = site_languages.Repository(github_api_url, headers)
         layout, layout_path, manifest = None, '', None
         if is_standard_hosted_site(site):
             try:
+                if adopt_seenical:
+                    site = {**site, 'site_template': 'seenical'}
                 layout, layout_path, manifest = site_languages.read_site_layout(repository, commit_sha, site)
+                book = repository.json('book.json', commit_sha) if adopt_seenical else None
+                if adopt_seenical and site_languages.needs_growai_adoption(book, manifest):
+                    if repository.has_open_upgrade(site, base_branch):
+                        raise ValueError('Merge or close the pending language upgrade before publishing.')
+                    primary = site['language']
+                    target_layout = layout or site_languages.layout_for(primary, {'default_language': primary, 'overrides': {}}, primary)
+                    target_language = site_languages.release_language(target_layout, task_run, primary)
+                    reserved = target_layout['languages'] if target_language == target_layout.get('legacy_root_language') else ()
+                    for folder in (task['target_dir'], task['target_summary_dir'] or task['target_dir']):
+                        site_languages.scoped_directory('/', folder, reserved=reserved)
+                    commit_sha = site_languages.adopt_growai_repository(
+                        repository, commit_sha, base_branch, site, layout, layout_path, manifest, book=book)
+                    layout, layout_path, manifest = site_languages.read_site_layout(repository, commit_sha, site)
                 language = site_languages.release_language(layout, task_run, site['language'])
                 if language and language == layout.get('legacy_root_language'):
                     reserved_directories = layout['languages']
@@ -2553,7 +2590,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         logging.info(f"deploy task_run success | app_id:{app_id}, task_run_id:{task_run_id}, has_retry_times:{has_retry_times}, pr_url:{pr_url}")
         return {'result': 'ok', 'data':{
             'pr_url': pr_url,
-            'base_commit_sha': commit_sha,
+            'base_commit_sha': base_head,
             'commit_sha': new_commit_sha,
             'branch': new_branch
         }}
@@ -2740,7 +2777,7 @@ def preview_clear_error(app_id, site):
 
 
 @conversation_deletion.guarded('run')
-def task_run_preview(app_id, task_run_id):
+def task_run_preview(app_id, task_run_id, adopt_seenical=False):
     logging.info(f'task_run_preview start | app_id:{app_id}, task_run_id:{task_run_id}')
     task_run = get_task_run(app_id, task_run_id)
     if task_run is None or 'zip_file' not in task_run:
@@ -2772,6 +2809,7 @@ def task_run_preview(app_id, task_run_id):
             'site_id': site_id,
             'task_run_id': task_run_id,
             'branch_name': branch_name,
+            'adopt_seenical': 'on' if adopt_seenical else 'off',
             'status': 'building',
             'error': '',
             'create_time': now
@@ -2795,7 +2833,8 @@ def do_preview_task(app_id, preview_id):
         return {'result': 'ok', 'data': {'cancelled': True}}
     if preview is None or preview.get('status') != 'building':
         return {'result': 'error', 'message': 'preview cannot build'}
-    result = do_deploy_task_run_internal(app_id, preview['task_run_id'], False, preview['branch_name'])
+    result = do_deploy_task_run_internal(app_id, preview['task_run_id'], False, preview['branch_name'],
+                                         adopt_seenical=preview.get('adopt_seenical') == 'on')
     if result['result'] == 'error':
         update_preview_field(app_id, preview_id, 'status', 'error')
         update_preview_field(app_id, preview_id, 'error', result['message'])
@@ -2996,7 +3035,7 @@ def restore_active_preview(failed_preview):
 
 
 @conversation_deletion.guarded('preview')
-def preview_publish(app_id, preview_id):
+def preview_publish(app_id, preview_id, *, adopt_seenical=False):
     logging.info(f'preview_publish start | app_id:{app_id}, preview_id:{preview_id}')
     preview = get_preview(app_id, preview_id)
     if preview is None or preview.get('status') != 'ready':
@@ -3013,6 +3052,14 @@ def preview_publish(app_id, preview_id):
         branch_response = requests.get(f"{context['api_url']}/git/refs/heads/{preview['branch_name']}", headers=context['headers'])
         if base_response.status_code != 200 or branch_response.status_code != 200:
             return {'result': 'error', 'message': 'github get branch info failed'}
+        if adopt_seenical and preview.get('adopt_seenical') != 'on' and is_standard_hosted_site(site):
+            repository = site_languages.Repository(context['api_url'], context['headers'])
+            preview_head = branch_response.json()['object']['sha']
+            book = repository.json('book.json', preview_head)
+            if site_languages.site_plugin_key(book) != 'seenical':
+                manifest = site_languages.read_repository_manifest(repository, preview_head, optional_identity=True)
+                if site_languages.needs_growai_adoption(book, manifest):
+                    return {'result': 'error', 'message': 'Create a new preview to publish with the Seenical template.'}
         if base_response.json()['object']['sha'] != preview.get('base_commit_sha'):
             update_preview_field(app_id, preview_id, 'status', 'error')
             update_preview_field(app_id, preview_id, 'error', 'base branch changed')
@@ -3864,6 +3911,8 @@ def get_task_run(app_id, task_run_id):
                 dto[key] = int(value)
             elif key in ["text_message_quota_usage", "image_message_quota_usage"]:
                 dto[key] = float(value)
+            elif key == 'auto_upgrade_site_ids':
+                dto[key] = json.loads(value)
             else:
                 dto[key] = value
         if 'deploy_status' not in dto:
@@ -4425,7 +4474,7 @@ def _site_revision_snapshot(site_info):
     }
 
 
-def configure_site(site_id, site_setting: SiteSetting, language_settings=None):
+def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *, adopt_seenical=False):
     now = int(time.time())
     result = check_site_setting(site_setting)
     if result['result'] == 'error':
@@ -4482,6 +4531,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None):
         saved_settings = True
 
     sync_result = None
+    adopting = adopt_seenical and is_standard_hosted_site(site_info) and is_standard_hosted_site({**site_info, **fields})
     candidate = {**site_info, **fields}
     enabled_overrides = (site_info.get('site_languages') or {}).get('overrides', {})
     queue_sync = (site_info.get('site_languages_enabled') == 'on' and bool(enabled_overrides)
@@ -4489,10 +4539,21 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None):
                   and is_standard_hosted_site(site_info) and is_standard_hosted_site(candidate)
                   and all(candidate.get(field) == site_info.get(field)
                           for field in ('type', 'collaborator', 'canonical_link', 'google_token')))
+    if adopting and candidate.get('commit_type') != 'pull_request' and not site_info.get('language_upgrade_url'):
+        queue_sync = all(candidate.get(k) == site_info.get(k) for k in ('type', 'collaborator', 'canonical_link', 'google_token'))
+    if isinstance(language_settings, dict):
+        requested = language_settings.get('overrides')
+        if isinstance(requested, dict) and requested.keys() - enabled_overrides.keys():
+            # Adding a language must check repository paths before saving its settings.
+            queue_sync = False
     sync_status = site_info.get('site_languages_sync_status')
     keep_pending_sync = (sync_status in ('queued', 'failed') and language_settings is None
+                         and (enabled_overrides or site_info.get('site_languages_enabled') == 'on'
+                              or str(site_info.get('site_languages_adopt_revision')) != str(current_revision))
                          and is_standard_hosted_site(candidate))
     if queue_sync:
+        if adopting:
+            fields['site_languages_adopt_revision'] = current_revision + 1
         fields.update(site_languages_sync_status='queued', site_languages_sync_pending='on',
                       site_languages_sync_queued_at=now)
     elif sync_status and not keep_pending_sync:
@@ -4500,7 +4561,10 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None):
                       site_languages_sync_queued_at=0)
     try:
         if language_settings is None:
-            persist_settings()
+            if adopting and not queue_sync:
+                sync_result = sync_hosted_languages(site_info, candidate, before_publish=persist_settings, adopt_seenical=True)
+            if not saved_settings:
+                persist_settings()
         else:
             if not is_standard_hosted_site(site_info) or site_setting.github_hosting != 'on':
                 raise ValueError('Site languages require a platform-hosted site.')
@@ -4514,7 +4578,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None):
                 persist_settings()
             else:
                 sync_result = sync_hosted_languages(
-                    site_info, candidate, allow_upgrade=bool(settings['overrides']),
+                    site_info, candidate, allow_upgrade=bool(settings['overrides']), adopt_seenical=adopting,
                     before_publish=persist_settings)
                 if sync_result is None:
                     raise ValueError('Add another language to upgrade this site.')
@@ -4566,7 +4630,7 @@ def can_retry_site_language_sync(status, queued_at, now):
     return status == 'failed' or (status == 'queued' and now - int(queued_at or 0) >= SITE_LANGUAGE_SYNC_REQUEUE_SECONDS)
 
 
-def transition_site_language_sync(site, expected, status):
+def transition_site_language_sync(site, expected, status, updates=None):
     redis = lanying_redis.get_redis_connection()
     key = get_site_key(site['app_id'], site['site_id'])
     revision = int(site.get('agent_tools_revision', 0) or 0)
@@ -4581,7 +4645,9 @@ def transition_site_language_sync(site, expected, status):
             if not can_retry_site_language_sync(expected, queued_at, now):
                 return False
         pipe.multi()
-        pipe.hmset(key, {'site_languages_sync_status': status,
+        if status == 'synced':
+            pipe.hdel(key, 'site_languages_adopt_revision')
+        pipe.hmset(key, {**(updates or {}), 'site_languages_sync_status': status,
                          'site_languages_sync_pending': 'off' if status == 'synced' else 'on',
                          'site_languages_sync_queued_at': now if status == 'queued' else 0})
         return True
@@ -4617,7 +4683,10 @@ def sync_queued_site_languages(app_id, site_id):
     if not site or site.get('site_languages_sync_status') != 'queued':
         return
     try:
-        result = sync_hosted_languages(site, site, queued=True)
+        # A retry operates on this saved revision. A later Console save gets a new revision.
+        revision = site.get('site_languages_adopt_revision')
+        adopt = revision is not None and str(revision) == str(site.get('agent_tools_revision'))
+        result = sync_hosted_languages(site, site, queued=True, adopt_seenical=adopt)
         if result is None:
             raise ValueError('Could not find the site language layout.')
     except RedisError:
@@ -4684,7 +4753,8 @@ def site_book_directory_changed(old_site, site, previous):
     return previous_dir != site_languages.book_sync_state(site)[primary]['github_base_dir']
 
 
-def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False, before_publish=None, queued=False):
+def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False, before_publish=None, queued=False,
+                          adopt_seenical=False):
     repository, owner, name = managed_site_repository(site)
     branch = site.get('github_base_branch', 'master')
     redis = lanying_redis.get_redis_connection()
@@ -4715,12 +4785,17 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         wait_for_ref = background and site.get('template_initialization') == 'pending'
         parent = repository.request('GET', f'git/ref/heads/{branch}', wait_for_ref=wait_for_ref)['object']['sha']
         layout_site = (old_site or site) if is_standard_hosted_site(site) else {}
+        adopt = adopt_seenical and is_standard_hosted_site(site)
+        if adopt:
+            layout_site = {**layout_site, 'site_template': 'seenical'}
         layout, layout_path, manifest = site_languages.read_site_layout(repository, parent, layout_site)
         site_key = get_site_key(site['app_id'], site['site_id'])
         upgrade_head = ''
         upgrade_url = ''
-        if layout is None:
-            if not allow_upgrade:
+        adopt_book = repository.json('book.json', parent) if adopt else None
+        needs_adoption = adopt and site_languages.needs_growai_adoption(adopt_book, manifest)
+        if layout is None or (needs_adoption and site.get('commit_type') == 'pull_request'):
+            if not allow_upgrade and not needs_adoption:
                 return None
             saved_head = (old_site.get('language_upgrade_head', '')
                           if old_site.get('site_languages_sync_pending') == 'on' else '')
@@ -4760,11 +4835,17 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                 proposed = redis.hget(site_key, 'language_upgrade_sync_state')
                 if proposed and repository.upgrade_is_merged(old_site['language_upgrade_url']):
                     previous = json.loads(proposed)
+            original_parent = parent
+            if needs_adoption:
+                parent = site_languages.adopt_growai_repository(
+                    repository, parent, branch, site, layout, layout_path, manifest, book=adopt_book)
+                if parent != original_parent:
+                    layout, layout_path, manifest = site_languages.read_site_layout(repository, parent, layout_site)
             upgrade_url = site_languages.sync(
                 repository, branch, '', parent, layout, site,
                 lambda setting, book, changed=None: transform_site_to_book_json(setting, book, owner, name, branch, changed),
                 read_site_language_image, upgrade_head=upgrade_head, previous=previous, manifest=manifest,
-                layout_path=layout_path,
+                layout_path=layout_path, publish_parent=parent != original_parent,
                 before_publish=(lambda: before_publish(upgrade_head)) if before_publish else None)
         updates = {'site_languages_sync_pending': 'off', 'site_language_seed_pending': 'off',
                    'language_upgrade_url': upgrade_url, 'language_upgrade_head': '', 'language_upgrade_digest': ''}
@@ -4780,7 +4861,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
             # This baseline describes what reached GitHub, even if another save
             # queued a newer revision before GitHub responded.
             redis.hset(site_key, 'book_sync_state', snapshot)
-            if not transition_site_language_sync(site, 'queued', 'synced'):
+            if not transition_site_language_sync(site, 'queued', 'synced', updates):
                 raise WatchError('Site revision changed.')
         else:
             redis.hmset(site_key, updates)

@@ -176,7 +176,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         pipe = redis.pipeline.return_value.__enter__.return_value
         pipe.hget.return_value = b'0'
 
-        def sync(old, candidate, allow_upgrade, before_publish):
+        def sync(old, candidate, allow_upgrade, before_publish, adopt_seenical=False):
             self.assertEqual('stored-github', candidate['github_token'])
             self.assertEqual(settings.get('baidu_token', 'stored-baidu'), candidate['baidu_token'])
             before_publish()
@@ -242,12 +242,13 @@ class GrowAIPreviewTest(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertTrue(create_task.call_args.kwargs['run_immediately'])
+        self.assertFalse(create_task.call_args.kwargs['adopt_seenical'])
 
     def test_create_task_respects_explicit_deferred_run(self):
         app = Flask(__name__)
         payload = {
             'app_id': 'app', 'name': 'Plan', 'chatbot_id': 'chatbot',
-            'prompt': 'Topic', 'run_immediately': False
+            'prompt': 'Topic', 'run_immediately': False, 'site_template': 'seenical'
         }
         with app.test_request_context(json=payload), \
                 patch.object(grow_ai_service, 'check_access_token_valid', return_value=True), \
@@ -258,6 +259,7 @@ class GrowAIPreviewTest(unittest.TestCase):
 
         self.assertEqual(200, response.status_code)
         self.assertFalse(create_task.call_args.kwargs['run_immediately'])
+        self.assertTrue(create_task.call_args.kwargs['adopt_seenical'])
 
     def test_generate_article_uses_task_article_prompt(self):
         task = {

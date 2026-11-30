@@ -181,7 +181,7 @@ def create_task():
     # out. Seenical and conversational tools send false because they expose a
     # separate, confirmed run action.
     run_immediately = data.get('run_immediately', True) is True
-    result = lanying_grow_ai.create_task(task_setting, run_immediately=run_immediately)
+    result = lanying_grow_ai.create_task(task_setting, run_immediately=run_immediately, adopt_seenical=data.get('site_template') == 'seenical')
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -195,6 +195,7 @@ def configure_task():
         return resp
     text = request.get_data(as_text=True)
     data = json.loads(text)
+    adopt_seenical = data.pop('site_template', None) == 'seenical'
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
     null_fields = sorted(
@@ -220,9 +221,9 @@ def configure_task():
         }
         if 'expected_article_prompt' in data:
             result = lanying_grow_ai.patch_task(
-                app_id, task_id, changes, expected_article_prompt=data['expected_article_prompt'])
+                app_id, task_id, changes, expected_article_prompt=data['expected_article_prompt'], adopt_seenical=adopt_seenical)
         else:
-            result = lanying_grow_ai.patch_task(app_id, task_id, changes)
+            result = lanying_grow_ai.patch_task(app_id, task_id, changes, adopt_seenical=adopt_seenical)
         if result['result'] == 'error':
             return make_response({
                 'code': 400,
@@ -291,7 +292,7 @@ def configure_task():
         embedding_condition = embedding_condition,
         auto_deploy = auto_deploy
     )
-    result = lanying_grow_ai.configure_task(task_id, task_setting)
+    result = lanying_grow_ai.configure_task(task_id, task_setting, adopt_seenical=adopt_seenical)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -307,7 +308,7 @@ def run_task():
     data = json.loads(text)
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
-    result = lanying_grow_ai.run_task(app_id, task_id)
+    result = lanying_grow_ai.run_task(app_id, task_id, adopt_seenical=data.get('site_template') == 'seenical')
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -324,7 +325,7 @@ def set_task_schedule():
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
     schedule = str(data['schedule'])
-    result = lanying_grow_ai.set_task_schedule(app_id, task_id, schedule)
+    result = lanying_grow_ai.set_task_schedule(app_id, task_id, schedule, adopt_seenical=data.get('site_template') == 'seenical')
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -403,7 +404,7 @@ def deploy_task_run():
     data = json.loads(text)
     app_id = str(data['app_id'])
     task_run_id = str(data['task_run_id'])
-    result = lanying_grow_ai.deploy_task_run(app_id, task_run_id)
+    result = lanying_grow_ai.deploy_task_run(app_id, task_run_id, adopt_seenical=data.get('site_template') == 'seenical')
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -415,7 +416,8 @@ def task_run_preview():
     if not check_access_token_valid():
         return make_response({'code':401, 'message':'bad authorization'})
     data = json.loads(request.get_data(as_text=True))
-    result = lanying_grow_ai.task_run_preview(str(data['app_id']), str(data['task_run_id']))
+    result = lanying_grow_ai.task_run_preview(str(data['app_id']), str(data['task_run_id']),
+                                           adopt_seenical=data.get('site_template') == 'seenical')
     return make_response({'code':400, 'message':result['message']}) if result['result'] == 'error' else make_response({'code':200, 'data':result['data']})
 
 @bp.route("/service/grow_ai/preview_retry", methods=["POST"])
@@ -431,7 +433,8 @@ def preview_publish():
     if not check_access_token_valid():
         return make_response({'code':401, 'message':'bad authorization'})
     data = json.loads(request.get_data(as_text=True))
-    result = lanying_grow_ai.preview_publish(str(data['app_id']), str(data['preview_id']))
+    result = lanying_grow_ai.preview_publish(str(data['app_id']), str(data['preview_id']),
+                                               adopt_seenical=data.get('site_template') == 'seenical')
     return make_response({'code':400, 'message':result['message']}) if result['result'] == 'error' else make_response({'code':200, 'data':result['data']})
 
 @bp.route("/service/grow_ai/preview_discard", methods=["POST"])
@@ -662,6 +665,7 @@ def configure_site():
     app_id = str(data['app_id'])
     tenement_id = str(data.get('tenement_id', ''))
     site_id = str(data['site_id'])
+    adopt = data.pop('site_template', None) == 'seenical'
     if data.get('retry_language_sync') is True and set(data) <= {'site_id', 'app_id', 'tenement_id', 'retry_language_sync'}:
         result = lanying_grow_ai.retry_site_language_sync(app_id, site_id)
         if result['result'] == 'error':
@@ -703,7 +707,7 @@ def configure_site():
         result = lanying_agent_tools.patch_site(app_id, {
             'site_id': site_id,
             'changes': changes
-        })
+        }, {'adopt_seenical': adopt})
         if result['result'] == 'error':
             return make_response({
                 'code': 400,
@@ -762,7 +766,7 @@ def configure_site():
         github_hosting = github_hosting,
         collaborator = collaborator
     )
-    result = lanying_grow_ai.configure_site(site_id, site_setting, data.get('site_languages'))
+    result = lanying_grow_ai.configure_site(site_id, site_setting, data.get('site_languages'), adopt_seenical=adopt)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:

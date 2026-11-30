@@ -14,6 +14,38 @@ def set_repository_files(repo, files):
 
 
 class SiteLanguagesTest(unittest.TestCase):
+    def test_adopt_versioned_growai_without_losing_locale_overrides_or_repeating_commit(self):
+        repo = Mock()
+        layout = languages.layout_for('zh-hans', {'default_language': 'en', 'overrides': {'en': {}}}, 'zh-hans')
+        manifest = {'template': 'seenical', 'repository_version': 1, 'patch_level': 1,
+                    **{key: value for key, value in layout.items() if key != 'version'}}
+        files = {'book.json': {'plugins': ['extra@1', 'lanying-grow-ai@^1.0.13'],
+                               'pluginsConfig': {'lanying-grow-ai': {'sitemap_hostname': 'https://example.test/'}}},
+                 'en/book.json': {'title': 'Support', 'pluginsConfig': {'lanying-grow-ai': {'footer_note': 'Help'}}},
+                 'zh-hans/book.json': {'title': '支持', 'pluginsConfig': {'lanying-grow-ai': {'footer_note': '帮助'}}}}
+        repo.json.side_effect = lambda path, *args, **kwargs: files.get(path)
+        repo.read.return_value = None
+        repo.request.return_value = {'tree': {'sha': 'tree'}}
+        repo.blob.side_effect = lambda content: content
+        repo.create_commit.return_value = ('new', 'tree2')
+        site = {'language': 'zh-hans'}
+        self.assertEqual('new', languages.adopt_growai_repository(
+            repo, 'base', 'master', site, layout, 'seenical.json', manifest))
+        changes = repo.create_commit.call_args.args[2]
+        self.assertEqual(set(files) | {'seenical.json'}, set(changes))
+        for path, old in list(files.items()):
+            updated = json.loads(changes[path]['sha'])
+            self.assertEqual(old['pluginsConfig']['lanying-grow-ai'], updated['pluginsConfig']['seenical'])
+            self.assertNotIn('lanying-grow-ai', updated['pluginsConfig'])
+            self.assertEqual(old.get('title'), updated.get('title'))
+            files[path] = updated
+        self.assertEqual(['extra@1', languages.SEENICAL_PLUGIN], files['book.json']['plugins'])
+        final = json.loads(changes['seenical.json']['sha'])
+        self.assertEqual({**manifest, 'patch_level': 2}, final)
+        self.assertEqual('new', languages.adopt_growai_repository(
+            repo, 'new', 'master', site, layout, 'seenical.json', final))
+        repo.create_commit.assert_called_once()
+
     def test_combined_layout_save_keeps_manifest_fields_and_batch_language(self):
         settings = {'default_language': 'zh-hans', 'overrides': {'en': {}}}
         site = {'language': 'zh-hans', 'site_languages': settings, 'site_template': 'seenical'}
@@ -651,6 +683,27 @@ class SiteLanguagesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'directory'):
             languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', 'master')
         repo.blob.assert_not_called()
+
+    @patch.object(languages, 'Repository')
+    def test_single_language_adoption_preserves_existing_en_articles(self, template):
+        repo = Mock()
+        workflow = b'make refine release_finish'
+        repo.json.return_value = {'language': 'zh-hans'}
+        repo.read.side_effect = lambda path, *args, **opts: workflow if path.endswith('build.yml') else None
+        repo.request.return_value = {'tree': [
+            languages.entry(path, path) for path in ['README.md', 'SUMMARY.md', 'en/wiki/page.md']]}
+        template.return_value.read.return_value = b'template'
+        with patch.object(languages, 'FLAT_WORKFLOWS', {hashlib.sha256(workflow).hexdigest()}):
+            entries = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', 'master', adopt=True)
+        self.assertEqual('en/wiki/page.md', entries['zh-hans/en/wiki/page.md']['sha'])
+        current = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}}, 'zh-hans')
+        self.assertEqual('/', current['languages']['zh-hans']['public_path'])
+        repo.read.side_effect = lambda path, *args, **opts: b'directory' if path == 'zh-hans/en' else None
+        for default in ('zh-hans', 'en'):
+            settings = {'default_language': default, 'overrides': {'en': {}}}
+            with self.assertRaisesRegex(ValueError, 'zh-hans/en'):
+                languages.sync(repo, 'master', '', 'base', current, {'language': 'zh-hans', 'site_languages': settings}, None, None)
+        repo.commit.assert_not_called()
 
     @patch.object(languages, 'Repository')
     def test_legacy_upgrade_moves_content_and_keeps_gitbook_tooling(self, template):
