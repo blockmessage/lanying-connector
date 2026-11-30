@@ -666,8 +666,10 @@ def configure_site():
     tenement_id = str(data.get('tenement_id', ''))
     site_id = str(data['site_id'])
     adopt = data.pop('site_template', None) == 'seenical'
-    if data.get('retry_language_sync') is True and set(data) <= {'site_id', 'app_id', 'tenement_id', 'retry_language_sync'}:
-        result = lanying_grow_ai.retry_site_language_sync(app_id, site_id)
+    if 'retry_language_sync' in data:
+        if data['retry_language_sync'] is not True or set(data) - {'site_id', 'app_id', 'tenement_id', 'retry_language_sync'}:
+            return make_response({'code': 400, 'message': 'Retry sync separately from saving site settings.'})
+        result = lanying_grow_ai.retry_site_language_sync(app_id, site_id, adopt_seenical=adopt)
         if result['result'] == 'error':
             return make_response({'code': 400, 'message': result['message']})
         return make_response({'code': 200, 'data': result['data']})

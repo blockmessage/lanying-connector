@@ -102,6 +102,10 @@ class TaskSetting:
             'auto_deploy': self.auto_deploy
         }
 
+class SiteLanguageSyncSuperseded(Exception):
+    """Another save or task has already taken responsibility for this site."""
+
+
 class SiteRepositoryLock(Lock):
     """Keep the existing repository lease, but release it without a Redis script."""
 
@@ -2363,6 +2367,10 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                     current_site = get_site(app_id, site['site_id'])
                     if not current_site:
                         raise ValueError('Site not found.')
+                    requested = (current_site.get('site_languages') or {}).get('overrides', {})
+                    if (task_run.get('article_language') in requested
+                            and current_site.get('site_languages_sync_status') in ('queued', 'failed')):
+                        raise ValueError('Finish synchronizing the site language before publishing in it.')
                     if repository.has_open_upgrade(current_site, base_branch):
                         raise ValueError('Merge the site language upgrade before publishing articles in this language.')
                     if task_run.get('article_language') in ('zh-hant', 'ja'):
@@ -4066,7 +4074,7 @@ def release_finish(repository, release, *, return_run_details=False):
                 if mapped_app_id != owner_app_id:
                     preview_id = ''
         return start_deploy_github_action(owner_app_id, task_id, owner_site_id, github_owner, github_repo, release,
-                                         preview_id, return_run_details=return_run_details)
+                                         preview_id, release_commit=commit_sha, return_run_details=return_run_details)
     return {'result': 'error', 'message': 'deploy not found'}
 
 def resolve_release_commit(repository, release):
@@ -4091,7 +4099,7 @@ def resolve_release_commit(repository, release):
 
 
 def start_deploy_github_action(app_id, task_id, site_id, github_owner, github_repo, release, preview_id='',
-                               *, return_run_details=False):
+                               *, release_commit='', return_run_details=False):
     logging.info(f"start_deploy_github_action start | app_id:{app_id}, task_id:{task_id}, site_id:{site_id}, github_owner:{github_owner}, github_repo:{github_repo}, release:{release}")
     try:
         if task_id:
@@ -4114,14 +4122,29 @@ def start_deploy_github_action(app_id, task_id, site_id, github_owner, github_re
         if custom_site_url != '':
             cdn_url = custom_site_url
     deploy_code = f"{uuid.uuid4()}-{int(time.time()*1000000)}"
-    set_deploy_code(deploy_code, {
+    receipt = {
         'app_id': app_id,
         'task_id': task_id,
         'site_id': site_id,
         'github_owner': github_owner,
         'github_repo': github_repo,
         'preview_id': preview_id
-    })
+    }
+    if release_commit and site and is_standard_hosted_site(site):
+        # Bind the receipt to the build's immutable source, even if the branch moves during deployment.
+        receipt['default_language'] = ''
+        try:
+            repository, _, _ = managed_site_repository(site)
+            layout, _, _ = site_languages.read_site_layout(repository, release_commit, site)
+            config = layout if layout is not None else repository.json('book.json', release_commit)
+            field = 'default_language' if layout is not None else 'language'
+            language = config.get(field) if isinstance(config, dict) else None
+            if isinstance(language, str) and language in site_languages.LANGUAGES:
+                receipt['default_language'] = language
+        except (ValueError, TimeoutError, requests.RequestException) as error:
+            logging.warning('Could not read deployed language for site %s at %s (%s)', site_id, release_commit,
+                            type(error).__name__)
+    set_deploy_code(deploy_code, receipt)
     connector_server = lanying_utils.get_internet_connector_server()
     # 构建请求头和请求URL
     headers = get_grow_ai_workflow_headers()
@@ -4241,6 +4264,9 @@ def deploy_finish(deploy_code, deploy_result):
         update_site_field(app_id, site_id, "deploy_result", "failed")
         update_site_field(app_id, site_id, "deploy_failed_reason", "deploy workflow failed")
         return {'result':'ok', 'data':{'success': False}}
+    if 'default_language' in code_info or site.get('site_languages_published_default'):
+        # Older in-flight deployments have no language receipt. Clear any stale value on success.
+        update_site_field(app_id, site_id, 'site_languages_published_default', code_info.get('default_language', ''))
     update_site_field(app_id, site_id, "deploy_result", "success")
     update_site_field(app_id, site_id, "deploy_failed_reason", "")
     preview_id = code_info.get('preview_id', '')
@@ -4523,6 +4549,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             return {'result': 'error', 'message': 'configuration revision could not be saved'}
     site_key = get_site_key(app_id, site_id)
     saved_settings = False
+    removed_languages = set()
 
     def persist_settings(upgrade_head=''):
         nonlocal saved_settings
@@ -4533,7 +4560,23 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             pipe.watch(site_key)
             if int(pipe.hget(site_key, 'agent_tools_revision') or 0) != current_revision:
                 raise WatchError('Site revision changed.')
+            if queue_sync and language_settings is not None:
+                requested = candidate['site_languages']['overrides'].keys()
+                receipt = json.loads(pipe.hget(site_key, 'site_languages_withdrawable') or '[]')
+                fields['site_languages_withdrawable'] = json.dumps(sorted(
+                    (requested - enabled_overrides.keys()) | (requested & set(receipt))))
+                if removed_languages:
+                    status = lanying_redis.redis_hget(pipe, site_key, 'site_languages_sync_status')
+                    if status != 'failed' or not removed_languages.issubset(receipt):
+                        raise ValueError('Only an unpublished language from a failed sync can be withdrawn.')
             fields['agent_tools_revision'] = current_revision + 1
+            # Anchor old PRs to the settings that produced them before saving a newer draft.
+            if queue_sync and (site_info.get('language_upgrade_head') or site_info.get('language_upgrade_url')):
+                receipt = lanying_redis.redis_hget(pipe, site_key, 'language_upgrade_digest') or ''
+                if not receipt.startswith('v2:'):
+                    proposed = pipe.hget(site_key, 'language_upgrade_sync_state')
+                    matches = not proposed or json.loads(proposed) == site_languages.book_sync_state(site_info)
+                    fields['language_upgrade_digest'] = site_languages.upgrade_digest(site_info) if matches else 'v2:unknown'
             pipe.multi()
             pipe.hsetnx(site_key, 'book_sync_state', json.dumps(site_languages.book_sync_state(site_info)))
             pipe.hmset(site_key, fields)
@@ -4551,7 +4594,15 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
                           for field in ('type', 'collaborator', 'canonical_link', 'google_token')))
     if adopting and candidate.get('commit_type') != 'pull_request' and not site_info.get('language_upgrade_url'):
         queue_sync = all(candidate.get(k) == site_info.get(k) for k in ('type', 'collaborator', 'canonical_link', 'google_token'))
-    if isinstance(language_settings, dict):
+    if adopting and (language_settings is not None or site_info.get('language_upgrade_url')
+                     or site_info.get('language_upgrade_head')
+                     or (enabled_overrides and site_info.get('site_languages_sync_status') in ('queued', 'failed'))):
+        queue_sync = True
+        if candidate.get('collaborator') != site_info.get('collaborator'):
+            fields['site_languages_sync_invite'] = candidate.get('collaborator') or ''
+        if any(candidate.get(k) != site_info.get(k) for k in ('google_token', 'canonical_link')):
+            fields['site_languages_sync_analytics'] = 'on'
+    elif isinstance(language_settings, dict):
         requested = language_settings.get('overrides')
         if isinstance(requested, dict) and requested.keys() - enabled_overrides.keys():
             # Adding a language must check repository paths before saving its settings.
@@ -4563,7 +4614,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
         if adopting:
             fields['site_languages_adopt_revision'] = current_revision + 1
         fields.update(site_languages_sync_status='queued', site_languages_sync_pending='on',
-                      site_languages_sync_queued_at=now)
+                      site_languages_sync_queued_at=now, site_languages_sync_error='')
     elif sync_status and not keep_pending_sync:
         fields.update(site_languages_sync_status='', site_languages_sync_pending='off',
                       site_languages_sync_queued_at=0)
@@ -4577,8 +4628,13 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             if not is_standard_hosted_site(site_info) or site_setting.github_hosting != 'on':
                 raise ValueError('Site languages require a platform-hosted site.')
             settings = site_languages.normalize(language_settings, site_info['language'])
-            if set(site_info.get('site_languages', {}).get('overrides', {})) - settings['overrides'].keys():
-                raise ValueError('Existing site languages cannot be removed.')
+            removed_languages = enabled_overrides.keys() - settings['overrides'].keys()
+            if removed_languages:
+                if not adopting or not removed_languages.issubset(site_info.get('site_languages_withdrawable', [])):
+                    raise ValueError('Existing site languages cannot be removed.')
+                if not settings['overrides']:
+                    # A flat site can resume saving its original book after abandoning the upgrade.
+                    fields['site_languages_adopt_revision'] = ''
             candidate['site_languages'] = settings
             fields['site_languages'] = json.dumps(settings, ensure_ascii=False)
             fields['site_languages_sync_pending'] = 'on'
@@ -4650,12 +4706,15 @@ def transition_site_language_sync(site, expected, status, updates=None):
         now = int(time.time())
         if status == 'queued':
             queued_at = pipe.hget(key, 'site_languages_sync_queued_at') or pipe.hget(key, 'update_time')
-            if not can_retry_site_language_sync(expected, queued_at, now):
+            recheck_pr = (expected in (None, '', 'synced')
+                          and (pipe.hget(key, 'language_upgrade_url') or pipe.hget(key, 'language_upgrade_head')))
+            if not recheck_pr and not can_retry_site_language_sync(expected, queued_at, now):
                 return False
         pipe.multi()
         if status == 'synced':
-            pipe.hdel(key, 'site_languages_adopt_revision')
-        pipe.hmset(key, {**(updates or {}), 'site_languages_sync_status': status,
+            pipe.hdel(key, 'site_languages_adopt_revision', 'site_languages_sync_invite',
+                      'site_languages_sync_analytics', 'site_languages_withdrawable')
+        pipe.hmset(key, {'site_languages_sync_error': '', **(updates or {}), 'site_languages_sync_status': status,
                          'site_languages_sync_pending': 'off' if status == 'synced' else 'on',
                          'site_languages_sync_queued_at': now if status == 'queued' else 0})
         return True
@@ -4669,20 +4728,28 @@ def enqueue_site_language_sync(site):
         grow_ai_site_language_sync_task.apply_async(args=[site['app_id'], site['site_id']], retry=False)
     except Exception as error:
         logging.warning('Could not queue language sync for site %s: %s', site['site_id'], type(error).__name__)
-        transition_site_language_sync(site, 'queued', 'failed')
+        transition_site_language_sync(site, 'queued', 'failed', {'site_languages_sync_error': 'queue_unavailable'})
 
 
-def retry_site_language_sync(app_id, site_id):
+def retry_site_language_sync(app_id, site_id, *, adopt_seenical=False):
     site = get_site(app_id, site_id)
     if not site or not is_standard_hosted_site(site):
         return {'result': 'error', 'message': 'Hosted site not found.'}
     status = site.get('site_languages_sync_status')
-    if status in ('queued', 'failed') and transition_site_language_sync(site, status, 'queued'):
+    if status in ('queued', 'failed'):
+        requeued = transition_site_language_sync(site, status, 'queued')
+    elif site.get('language_upgrade_url') or site.get('language_upgrade_head'):
+        updates = {'site_languages_adopt_revision': site.get('agent_tools_revision') or 0} if adopt_seenical else {}
+        requeued = transition_site_language_sync(site, status or None, 'queued', updates)
+    else:
+        requeued = False
+    if requeued:
         enqueue_site_language_sync(site)
     current = get_site(app_id, site_id) or {}
     return {'result': 'ok', 'data': {
         'site_languages_sync_status': current.get('site_languages_sync_status', ''),
         'site_languages_sync_can_retry': current.get('site_languages_sync_can_retry', False),
+        'site_languages_sync_error': current.get('site_languages_sync_error', ''),
     }}
 
 
@@ -4697,12 +4764,95 @@ def sync_queued_site_languages(app_id, site_id):
         result = sync_hosted_languages(site, site, queued=True, adopt_seenical=adopt)
         if result is None:
             raise ValueError('Could not find the site language layout.')
+    except SiteLanguageSyncSuperseded:
+        return
     except RedisError:
         raise
     except Exception as error:
-        logging.warning('Could not sync languages for site %s: %s', site_id, type(error).__name__)
-        if not transition_site_language_sync(site, 'queued', 'failed'):
-            raise WatchError('Site revision changed.')
+        reason = site_language_sync_failure(error)
+        logging.warning('Could not sync languages for site %s: %s (%s)', site_id, reason, type(error).__name__)
+        updates = {'site_languages_sync_error': reason}
+        if (site.get('site_languages') or {}).get('overrides'):
+            withdrawable = []
+            try:
+                withdrawable = failed_language_additions(site)
+            except Exception as verification_error:
+                logging.warning('Could not verify unpublished languages for site %s (%s)', site_id,
+                                type(verification_error).__name__)
+            updates['site_languages_withdrawable'] = json.dumps(withdrawable)
+        transition_site_language_sync(site, 'queued', 'failed', updates)
+
+
+def failed_language_additions(site):
+    # Check the actual branch after a failure: GitHub may have accepted the last write before timing out.
+    latest = get_site(site['app_id'], site['site_id'])
+    if (not latest or latest.get('agent_tools_revision') != site.get('agent_tools_revision')
+            or latest.get('site_languages_sync_status') != 'queued'):
+        return []
+    requested = set((latest.get('site_languages') or {}).get('overrides', {}))
+    candidates = requested - site_book_baseline(latest).keys()
+    if not candidates:
+        return []
+    repository, _, _ = managed_site_repository(latest)
+    branch = latest.get('github_base_branch', 'master')
+    try:
+        # A proposed language can become public as soon as its PR is merged.
+        if latest.get('language_upgrade_head') or latest.get('language_upgrade_url'):
+            if repository.has_open_upgrade(latest, branch):
+                key = get_site_key(site['app_id'], site['site_id'])
+                proposed = lanying_redis.get_redis_connection().hget(key, 'language_upgrade_sync_state')
+                if latest.get('language_upgrade_head') or not proposed:
+                    return []
+                candidates -= json.loads(proposed).keys()
+        head = repository.request('GET', f'git/ref/heads/{branch}')['object']['sha']
+        layout, _, _ = site_languages.read_site_layout(repository, head, latest)
+        if layout and layout.get('version') != 2:
+            return []
+        candidates -= (layout or {}).get('languages', {}).keys()
+        return sorted(candidates)
+    except (ValueError, TimeoutError, requests.RequestException):
+        # The saved additions are safe only until the first attempt to publish this revision.
+        key = get_site_key(site['app_id'], site['site_id'])
+        receipt = lanying_redis.get_redis_connection().hget(key, 'site_languages_withdrawable')
+        if latest.get('language_upgrade_head') or latest.get('language_upgrade_url'):
+            return []
+        return sorted(candidates.intersection(json.loads(receipt or '[]')))
+
+
+def site_language_sync_failure(error):
+    # Only expose recognized failures. HTTP client exceptions can contain credential-bearing URLs.
+    if isinstance(error, site_languages.SiteLayoutError):
+        return f'invalid_layout:{error.filename}:{error.reason}'
+    message = str(error)
+    if isinstance(error, ValueError):
+        if message.startswith('Close the existing language upgrade'):
+            return 'open_pr_conflict'
+        if message.startswith(('The language path already exists:', 'The language directory already exists:',
+                               'The directory already exists:')):
+            return 'path_conflict:' + message.partition(':')[2].strip()[:160]
+        if message == 'The site needs a root README.md and SUMMARY.md before adding a language.':
+            return 'missing_root_pages'
+        if message.startswith('The site is too large'):
+            return 'repository_too_large'
+        if message.startswith('This site needs a newer Connector'):
+            return 'connector_upgrade_required'
+        if message.startswith('The language homepage is missing:'):
+            return 'missing_homepage:' + message.partition(':')[2].strip()[:20]
+        if message.startswith('Invalid ') and 'seenical.json' in message:
+            return 'invalid_manifest'
+        if 'site plugin' in message or message.startswith('Conflicting GrowAI and Seenical plugin'):
+            return 'site_plugin'
+        if 'asset' in message or 'stylesheet' in message or 'image' in message:
+            return 'site_assets'
+        if 'layout' in message or 'workflow' in message or 'custom' in message or 'template' in message:
+            return 'unsupported_layout'
+        http_status = re.fullmatch(r'Could not update the site repository \(HTTP (\d{3})\)\.', message)
+        if http_status:
+            return 'github_http:' + http_status.group(1)
+        return 'repository_sync'
+    if isinstance(error, (TimeoutError, requests.RequestException)):
+        return 'network'
+    return 'repository_sync'
 
 
 def maybe_sync_to_github(old_site, site):
@@ -4773,15 +4923,37 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                 if not latest or latest.get('site_languages_sync_status') != 'queued':
                     return False
                 if latest.get('agent_tools_revision') != site.get('agent_tools_revision'):
-                    raise WatchError('Site revision changed.')
-                return True
+                    raise SiteLanguageSyncSuperseded()
+                return latest
 
-            if not check_queued_version():
+            latest = check_queued_version()
+            if not latest:
                 return {'stale': True}
+            site = old_site = latest
+            allow_upgrade = bool((site.get('site_languages') or {}).get('overrides'))
+            invite = site.get('site_languages_sync_invite')
+            if invite and invite == site.get('collaborator'):
+                maybe_invite_github_member(site['app_id'], {}, site)
+            if site.get('site_languages_sync_analytics') == 'on':
+                maybe_init_analytics(site['app_id'], site['site_id'])
+                site = old_site = check_queued_version()
+                if not site:
+                    return {'stale': True}
 
-            def before_publish(_upgrade_head):
-                if not check_queued_version():
-                    raise WatchError('Site sync is no longer pending.')
+            def before_publish(upgrade_head):
+                def record_publish(pipe):
+                    revision = int(pipe.hget(site_key, 'agent_tools_revision') or 0)
+                    status = lanying_redis.redis_hget(pipe, site_key, 'site_languages_sync_status')
+                    if revision != int(site.get('agent_tools_revision') or 0) or status != 'queued':
+                        return False
+                    pipe.multi()
+                    pipe.hdel(site_key, 'site_languages_withdrawable')
+                    if upgrade_head and upgrade_head != site.get('language_upgrade_head'):
+                        pipe.hmset(site_key, {'language_upgrade_head': upgrade_head,
+                                              'language_upgrade_digest': site_languages.upgrade_digest(site)})
+                    return True
+                if not redis.transaction(record_publish, site_key, value_from_callable=True):
+                    raise SiteLanguageSyncSuperseded()
 
         if background:
             latest = get_site(site['app_id'], site['site_id'])
@@ -4800,15 +4972,22 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         site_key = get_site_key(site['app_id'], site['site_id'])
         upgrade_head = ''
         upgrade_url = ''
+        # A saved empty language selection on a flat site also applies to later copy-only saves.
+        if layout is None and site.get('site_languages') and not site['site_languages']['overrides']:
+            adopt = False
         adopt_book = repository.json('book.json', parent) if adopt else None
         needs_adoption = adopt and site_languages.needs_growai_adoption(adopt_book, manifest)
         if queued and layout is None and not adopt and not (site.get('site_languages') or {}).get('overrides'):
-            # A legacy Console save superseded the first adoption request. Sync the flat book at this revision.
+            # A withdrawn upgrade leaves the original flat book in place.
+            if (site.get('language_upgrade_url') or site.get('language_upgrade_head')) and repository.has_open_upgrade(site, branch):
+                raise ValueError('Close the existing language upgrade before changing its settings.')
             result = sync_single_language_book(old_site, site, before_write=lambda: before_publish(''))
             if result['result'] != 'ok':
                 raise ValueError(result['message'])
-            if not transition_site_language_sync(site, 'queued', 'synced'):
-                raise WatchError('Site revision changed.')
+            updates = {'language_upgrade_url': '', 'language_upgrade_head': '', 'language_upgrade_digest': '',
+                       'language_upgrade_sync_state': ''}
+            if not transition_site_language_sync(site, 'queued', 'synced', updates):
+                raise SiteLanguageSyncSuperseded()
             return {'upgrade_url': ''}
         if layout is None or (needs_adoption and site.get('commit_type') == 'pull_request'):
             if not allow_upgrade and not needs_adoption:
@@ -4875,9 +5054,10 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         if queued:
             # This baseline describes what reached GitHub, even if another save
             # queued a newer revision before GitHub responded.
-            redis.hset(site_key, 'book_sync_state', snapshot)
+            if not upgrade_url:
+                redis.hset(site_key, 'book_sync_state', snapshot)
             if not transition_site_language_sync(site, 'queued', 'synced', updates):
-                raise WatchError('Site revision changed.')
+                raise SiteLanguageSyncSuperseded()
         else:
             redis.hmset(site_key, updates)
     return {'upgrade_url': upgrade_url}
@@ -5196,6 +5376,9 @@ def get_site(app_id, site_id):
                 dto[key] = int(value)
             elif key in ('book_sync_state', 'language_upgrade_sync_state', 'site_languages_sync_queued_at'):
                 continue
+            elif key == 'site_languages_withdrawable':
+                if info.get('site_languages_sync_status') == 'failed':
+                    dto[key] = json.loads(value)
             elif key == 'site_languages':
                 dto[key] = json.loads(value)
             else:
@@ -5256,6 +5439,9 @@ def get_site(app_id, site_id):
         if sync_status in ('queued', 'failed'):
             queued_at = info.get('site_languages_sync_queued_at') or dto['update_time']
             dto['site_languages_sync_can_retry'] = can_retry_site_language_sync(sync_status, queued_at, int(time.time()))
+        elif not sync_status and dto.get('language_upgrade_head') and dto.get('site_languages_sync_pending') == 'on':
+            # Older synchronous saves can leave a branch receipt without a PR URL or queue status.
+            dto['site_languages_sync_can_retry'] = True
         maybe_add_site_url(dto)
         return dto
     return None

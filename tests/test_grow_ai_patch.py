@@ -161,6 +161,40 @@ class GrowAIPatchTest(unittest.TestCase):
                     self.assertEqual(result['result'], 'error' if expected is None else 'ok')
                     self.assertEqual(result.get('data'), expected)
 
+    def test_only_successful_deployment_records_language_from_release_commit(self):
+        grow = self.module
+        site = {'language': 'zh-hans', 'site_languages': {'default_language': 'ja'},
+                'site_languages_published_default': 'en'}
+        repo = mock.Mock()
+        repo.json.return_value = {'language': 'en'}
+        with mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'is_standard_hosted_site', return_value=True), \
+                mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'docs')), \
+                mock.patch.object(grow, 'get_github_site', return_value='site'), \
+                mock.patch.object(grow.lanying_utils, 'get_internet_connector_server', create=True, return_value='https://example.test'), \
+                mock.patch.object(grow.requests, 'post', create=True, return_value=mock.Mock(status_code=204)), \
+                mock.patch.object(grow.site_languages, 'read_site_layout') as read, \
+                mock.patch.object(grow, 'set_deploy_code') as save_code, \
+                mock.patch.object(grow, 'update_site_field') as update:
+            for layout, expected in (({'default_language': 'zh-hant'}, 'zh-hant'), (None, 'en')):
+                read.return_value = (layout, 'seenical.json', None)
+                grow.start_deploy_github_action('app', '', 'site', 'org', 'docs', 'tag', release_commit='release-sha')
+                read.assert_called_with(repo, 'release-sha', site)
+                if not layout:
+                    repo.json.assert_called_with('book.json', 'release-sha')
+                receipt = save_code.call_args.args[1]
+                self.assertEqual(expected, receipt['default_language'])
+                with mock.patch.object(grow, 'get_deploy_code', return_value=receipt):
+                    grow.deploy_finish('code', 'error')
+                    self.assertFalse(any(call.args[2] == 'site_languages_published_default'
+                                         for call in update.call_args_list))
+                    grow.deploy_finish('code', 'ok')
+                    update.assert_any_call('app', 'site', 'site_languages_published_default', expected)
+                update.reset_mock()
+            with mock.patch.object(grow, 'get_deploy_code', return_value={'app_id': 'app', 'site_id': 'site'}):
+                grow.deploy_finish('old-code', 'ok')
+                update.assert_any_call('app', 'site', 'site_languages_published_default', '')
+
     def test_hosted_template_selection_only_applies_to_new_repositories(self):
         grow = self.module
         github = mock.Mock()
@@ -438,7 +472,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 'github_hosting': 'on', 'github_url': url, 'github_hosting_url': url}
         repo = mock.Mock()
         repo.request.return_value = {'object': {'sha': 'base'}}
-        repo.json.return_value = {'version': 2}
+        repo.json.return_value = grow.site_languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}})
         repo.read.return_value = None
         redis = mock.Mock()
         redis.lock.side_effect = lambda *_args, **_kwargs: nullcontext()
@@ -466,7 +500,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 grow.sync_hosted_languages({}, site)
             repo.read.return_value = b'{"template": "seenical", "repository_version": 1}'
             repo.json.return_value = None
-            with self.assertRaisesRegex(ValueError, 'language layout'):
+            with self.assertRaisesRegex(grow.site_languages.SiteLayoutError, r'seenical\.json: languages'):
                 grow.sync_hosted_languages({}, site, allow_upgrade=True)
             sync.assert_not_called()
             repo.blob.assert_not_called()
@@ -744,7 +778,7 @@ class GrowAIPatchTest(unittest.TestCase):
             with self.subTest(language_payload=language_payload, seenical=seenical):
                 redis = mock.MagicMock()
                 pipe = redis.pipeline.return_value.__enter__.return_value
-                pipe.hget.return_value = b'4'
+                pipe.hget.side_effect = lambda key, field: b'4' if field == 'agent_tools_revision' else None
                 with mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
                         mock.patch.object(grow, 'get_github_org', return_value='org'), \
                         mock.patch.object(grow, 'get_site', return_value=original), \
@@ -771,15 +805,18 @@ class GrowAIPatchTest(unittest.TestCase):
                     else:
                         self.assertEqual('en', json.loads(fields['site_languages'])['default_language'])
 
-    def test_new_language_conflict_does_not_persist_or_enqueue(self):
+    def test_new_language_is_saved_before_worker_checks_repository_paths(self):
         grow = self.module
         old = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'agent_tools_revision': '4',
                'github_hosting': 'on', 'github_url': 'https://github.com/org/site',
                'github_hosting_url': 'https://github.com/org/site', 'commit_type': 'branch'}
         setting = mock.Mock(app_id='app', baidu_token=None, github_hosting='on')
-        setting.to_hmset_fields.return_value = dict(old, github_token='', baidu_token=None, github_base_branch='master')
+        form = dict(old, github_token='', baidu_token=None, github_base_branch='master')
+        setting.to_hmset_fields.side_effect = form.copy
         redis = mock.MagicMock()
         redis.lock.return_value = nullcontext()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.hget.side_effect = lambda key, field: b'4' if field == 'agent_tools_revision' else None
         repo = mock.Mock()
         repo.request.return_value = {'object': {'sha': 'base'}}
         current = grow.site_languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}}, 'zh-hans')
@@ -795,11 +832,95 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'enqueue_site_language_sync') as enqueue:
             result = grow.configure_site('7', setting, {'default_language': 'zh-hans', 'overrides': {'en': {}}},
                                          adopt_seenical=True)
-        self.assertEqual('error', result['result'])
-        self.assertIn('zh-hans/en', result['message'])
-        redis.pipeline.assert_not_called()
-        repo.commit.assert_not_called()
-        enqueue.assert_not_called()
+            self.assertEqual('ok', result['result'])
+            enqueue.assert_called_once()
+            repo.request.assert_not_called()
+            saved = pipe.hmset.call_args.args[1]
+            self.assertEqual('queued', saved['site_languages_sync_status'])
+            old.update(saved, site_languages=json.loads(saved['site_languages']))
+            with mock.patch.object(grow, 'transition_site_language_sync', return_value=True) as transition:
+                grow.sync_queued_site_languages('app', '7')
+                failure = transition.call_args.args[-1]
+                self.assertEqual('path_conflict:zh-hans/en', failure['site_languages_sync_error'])
+                self.assertEqual(['en'], json.loads(failure['site_languages_withdrawable']))
+            old.update(site_languages_sync_status='failed', site_languages_withdrawable=['en'])
+            pipe.hget.side_effect = lambda key, field: {
+                'agent_tools_revision': b'5', 'site_languages_withdrawable': b'["en"]',
+            }.get(field)
+            with mock.patch.object(grow.lanying_redis, 'redis_hget', create=True, return_value='failed'):
+                result = grow.configure_site('7', setting, {'default_language': 'zh-hans', 'overrides': {}},
+                                             adopt_seenical=True)
+                self.assertEqual('ok', result['result'])
+                withdrawn = pipe.hmset.call_args.args[1]
+                self.assertEqual({}, json.loads(withdrawn['site_languages'])['overrides'])
+                self.assertEqual('', withdrawn['site_languages_adopt_revision'])
+                old['site_languages_withdrawable'] = []
+                self.assertEqual('error', grow.configure_site('7', setting, {
+                    'default_language': 'zh-hans', 'overrides': {}}, adopt_seenical=True)['result'])
+            repo.commit.assert_not_called()
+
+    def test_copy_save_preserves_only_unclaimed_queued_additions(self):
+        grow = self.module
+        site = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'agent_tools_revision': '5',
+                'site_languages_sync_status': 'queued', 'site_languages_sync_pending': 'on',
+                'site_languages': {'default_language': 'ja', 'overrides': {'en': {}, 'ja': {}}}}
+        settings = mock.Mock(app_id='app', baidu_token=None, github_hosting='on')
+        settings.to_hmset_fields.side_effect = lambda: dict(github_hosting='on', github_url='', github_token='',
+                                                            github_base_branch='master', baidu_token=None)
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        with mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'is_standard_hosted_site', return_value=True), \
+                mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'enqueue_site_language_sync'):
+            for receipt, expected in ((b'["ja"]', ['ja']), (None, [])):
+                with self.subTest(receipt=receipt):
+                    pipe.hget.side_effect = lambda key, field: {'agent_tools_revision': b'5',
+                        'site_languages_withdrawable': receipt}.get(field)
+                    edited = {'default_language': 'ja', 'overrides': {'en': {'title': 'Edited'}, 'ja': {}}}
+                    self.assertEqual('ok', grow.configure_site('7', settings, edited, adopt_seenical=True)['result'])
+                    self.assertEqual(expected, json.loads(pipe.hmset.call_args.args[1]['site_languages_withdrawable']))
+
+    def test_flat_site_withdrawal_clears_only_closed_upgrade(self):
+        grow = self.module
+        site = {'app_id': 'app', 'site_id': '7', 'agent_tools_revision': '6', 'language': 'en',
+                'site_languages_sync_status': 'queued', 'site_languages_adopt_revision': '6', 'commit_type': 'pull_request',
+                'language_upgrade_url': 'https://github.com/org/site/pull/1',
+                'site_languages': {'default_language': 'en', 'overrides': {}}}
+        repo = mock.Mock()
+        repo.request.return_value = {'object': {'sha': 'base'}}
+        redis = mock.MagicMock()
+        with mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'is_standard_hosted_site', return_value=True), \
+                mock.patch.object(grow.site_languages, 'read_site_layout', return_value=(None, 'site-layout.json', None)), \
+                mock.patch.object(grow, 'sync_single_language_book', return_value={'result': 'ok'}) as sync, \
+                mock.patch.object(grow, 'transition_site_language_sync', return_value=True) as transition:
+            repo.has_open_upgrade.return_value = True
+            grow.sync_queued_site_languages('app', '7')
+            sync.assert_not_called()
+            self.assertEqual('open_pr_conflict', transition.call_args.args[-1]['site_languages_sync_error'])
+            repo.has_open_upgrade.return_value = False
+            grow.sync_queued_site_languages('app', '7')
+            self.assertEqual('synced', transition.call_args.args[2])
+            repo.create_upgrade_pr.assert_not_called()
+            repo.json.assert_not_called()
+            for field in ('language_upgrade_url', 'language_upgrade_head', 'language_upgrade_digest', 'language_upgrade_sync_state'):
+                self.assertEqual('', transition.call_args.args[-1][field])
+
+    def test_invalid_layout_ends_queue_even_if_withdrawal_check_fails(self):
+        grow = self.module
+        site = {'app_id': 'app', 'site_id': '7', 'site_languages_sync_status': 'queued',
+                'site_languages': {'overrides': {'ja': {}}}}
+        with mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'sync_hosted_languages', side_effect=grow.site_languages.SiteLayoutError('site-layout.json', 'languages')), \
+                mock.patch.object(grow, 'failed_language_additions', side_effect=AttributeError), \
+                mock.patch.object(grow, 'transition_site_language_sync') as transition:
+            grow.sync_queued_site_languages('app', '7')
+            transition.assert_called_once_with(site, 'queued', 'failed', {
+                'site_languages_sync_error': 'invalid_layout:site-layout.json:languages', 'site_languages_withdrawable': '[]'})
 
     def test_failed_collaborator_save_keeps_pending_language_sync(self):
         grow = self.module
@@ -851,7 +972,7 @@ class GrowAIPatchTest(unittest.TestCase):
         redis.transaction.side_effect = lambda fn, _key, **kwargs: fn(pipe)
         pipe.hget.side_effect = lambda _key, field: site.get(field)
         pipe.hmset.side_effect = lambda _key, fields: site.update(fields)
-        pipe.hdel.side_effect = lambda _key, field: site.pop(field, None)
+        pipe.hdel.side_effect = lambda _key, *fields: [site.pop(field, None) for field in fields]
         repo.request.return_value = {'object': {'sha': 'head'}}
         repo.json.return_value = repo.read.return_value = None
         book = {'title': 'Old title', 'plugins': ['lanying-grow-ai'], 'pluginsConfig': {'lanying-grow-ai': {}}}
@@ -905,6 +1026,56 @@ class GrowAIPatchTest(unittest.TestCase):
             enqueue.assert_called_once()
         self.assertEqual(now, stored['site_languages_sync_queued_at'])
         self.assertEqual(4, stored['agent_tools_revision'])
+
+    def test_upgrade_retry_recovers_a_pr_after_its_response_is_lost(self):
+        grow = self.module
+        url = 'https://github.com/org/site/pull/7'
+        site = {'app_id': 'app', 'site_id': '7', 'agent_tools_revision': '4', 'language': 'zh-hans',
+                'commit_type': 'pull_request', 'site_languages_sync_status': 'queued',
+                'site_languages_sync_pending': 'on', 'site_languages_adopt_revision': 4,
+                'site_languages': {'default_language': 'en', 'overrides': {'en': {}}}}
+        repo = mock.Mock()
+        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.open_upgrade.return_value = url
+        repo.upgrade_is_open.return_value = True
+        redis, pipe = mock.MagicMock(), mock.Mock()
+        redis.transaction.side_effect = lambda fn, *_a, **_kw: fn(pipe)
+        pipe.hget.side_effect = lambda _key, field: site.get(field)
+        pipe.hmset.side_effect = lambda _key, fields: site.update(fields)
+        pipe.hdel.side_effect = lambda _key, *fields: [site.pop(field, None) for field in fields]
+        def lose_response(*args, before_publish, upgrade_head, **kwargs):
+            before_publish()
+            self.assertEqual(upgrade_head, site['language_upgrade_head'])
+            raise TimeoutError()
+        with mock.patch.object(grow, 'get_site', side_effect=lambda *_: dict(site)), \
+                mock.patch.object(grow, 'is_standard_hosted_site', return_value=True), \
+                mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')), \
+                mock.patch.object(grow, 'site_book_baseline', return_value={}), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_redis, 'redis_hget', create=True, side_effect=lambda _pipe, _key, field: site.get(field)), \
+                mock.patch.object(grow.requests, 'RequestException', RuntimeError, create=True), \
+                mock.patch.object(grow.site_languages, 'read_site_layout', return_value=(None, '', None)), \
+                mock.patch.object(grow.site_languages, 'needs_growai_adoption', return_value=False), \
+                mock.patch.object(grow.site_languages, 'sync', side_effect=lose_response) as create, \
+                mock.patch.object(grow, 'enqueue_site_language_sync') as enqueue:
+            grow.sync_queued_site_languages('app', '7')
+            head = site['language_upgrade_head']
+            self.assertTrue(head)
+            self.assertEqual('network', site['site_languages_sync_error'])
+            for _ in range(2):
+                grow.retry_site_language_sync('app', '7', adopt_seenical=True)
+            enqueue.assert_called_once()
+            grow.sync_queued_site_languages('app', '7')
+            repo.open_upgrade.assert_called_once_with(head, 'master')
+            self.assertEqual(url, site['language_upgrade_url'])
+            self.assertEqual('synced', site['site_languages_sync_status'])
+            # Rechecking an already open PR uses the same saved configuration.
+            grow.retry_site_language_sync('app', '7', adopt_seenical=True)
+            grow.sync_queued_site_languages('app', '7')
+            self.assertEqual(url, site['language_upgrade_url'])
+            self.assertEqual('4', site['agent_tools_revision'])
+            create.assert_called_once()
+            redis.hset.assert_not_called()
 
     def test_first_language_upgrade_still_returns_its_pr(self):
         grow = self.module
@@ -984,7 +1155,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'transition_site_language_sync', return_value=True) as transition, \
                 self.assertLogs(level='WARNING'):
             grow.sync_queued_site_languages('app', '7')
-        transition.assert_called_once_with(site, 'queued', 'failed')
+        transition.assert_called_once_with(site, 'queued', 'failed', {'site_languages_sync_error': 'repository_sync'})
 
     def test_queued_sync_keeps_new_revision_pending_after_github_commit(self):
         grow = self.module
@@ -994,7 +1165,7 @@ class GrowAIPatchTest(unittest.TestCase):
         redis = mock.MagicMock()
         repository = mock.Mock()
         repository.request.return_value = {'object': {'sha': 'head'}}
-        repository.json.return_value = {'version': 2}
+        repository.json.return_value = grow.site_languages.layout_for('zh-hans', site['site_languages'])
         key = grow.get_site_key('app', '7')
         with mock.patch.object(grow, 'managed_site_repository', return_value=(repository, 'org', 'repo')), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
@@ -1002,13 +1173,65 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'get_site', return_value=site), \
                 mock.patch.object(grow.site_languages, 'sync', return_value='') as sync, \
                 mock.patch.object(grow, 'transition_site_language_sync', return_value=False) as transition:
-            with self.assertRaises(grow.WatchError):
-                grow.sync_hosted_languages(site, site, queued=True)
+            grow.sync_queued_site_languages('app', '7')
             sync.assert_called_once()
             redis.hset.assert_called_once_with(key, 'book_sync_state', json.dumps(grow.site_languages.book_sync_state(site)))
-            redis.hmset.assert_not_called()
+            self.assertNotIn('site_languages_published_default', transition.call_args.args[-1])
             transition.assert_called_once_with(site, 'queued', 'synced', mock.ANY)
             self.assertEqual('on', transition.call_args.args[-1]['site_languages_enabled'])
+
+    def test_superseded_sync_stops_before_git_and_redis_failures_still_retry(self):
+        grow = self.module
+        site = {'app_id': 'app', 'site_id': '7', 'agent_tools_revision': '4', 'site_languages_sync_status': 'queued'}
+        latest = dict(site, agent_tools_revision='5')
+        redis = mock.MagicMock()
+        repo = mock.Mock()
+        with mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')), \
+                mock.patch.object(grow, 'get_site', side_effect=[site, latest]), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'transition_site_language_sync') as transition:
+            grow.sync_queued_site_languages('app', '7')
+            repo.request.assert_not_called()
+            transition.assert_not_called()
+        with mock.patch.object(grow, 'get_site', return_value=latest), \
+                mock.patch.object(grow, 'sync_hosted_languages', side_effect=grow.RedisError):
+            with self.assertRaises(grow.RedisError):
+                grow.sync_queued_site_languages('app', '7')
+
+    def test_withdrawal_protects_published_and_proposed_languages(self):
+        grow = self.module
+        site = {'app_id': 'app', 'site_id': '7', 'agent_tools_revision': '5', 'site_languages_sync_status': 'queued',
+                'site_languages': {'overrides': {'ja': {}, 'en': {}, 'zh-hant': {}}},
+                'language_upgrade_url': 'https://github.com/org/site/pull/1'}
+        repo = mock.Mock()
+        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.has_open_upgrade.return_value = True
+        redis = mock.Mock()
+        redis.hget.return_value = '{"zh-hans": {}, "en": {}}'
+        layout = {'version': 2, 'default_language': 'ja', 'languages': {'zh-hans': {}, 'ja': {}}}
+        with mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'site_book_baseline', return_value={'zh-hans': {}}), \
+                mock.patch.object(grow.site_languages, 'read_site_layout', return_value=(layout, 'seenical.json', {})), \
+                mock.patch.object(grow.requests, 'RequestException', RuntimeError, create=True):
+            self.assertEqual(['zh-hant'], grow.failed_language_additions(site))
+            repo.has_open_upgrade.return_value = False
+            self.assertEqual(['en', 'zh-hant'], grow.failed_language_additions(site))
+            del site['language_upgrade_url']
+            repo.request.side_effect = TimeoutError()
+            redis.hget.return_value = '["zh-hant"]'
+            self.assertEqual(['zh-hant'], grow.failed_language_additions(site))
+            redis.hget.return_value = None
+            self.assertEqual([], grow.failed_language_additions(site))
+
+    def test_language_failures_explain_manual_repairs(self):
+        for message, expected in [
+                ('The site needs a root README.md and SUMMARY.md before adding a language.', 'missing_root_pages'),
+                ('The site is too large for an automatic language upgrade.', 'repository_too_large'),
+                ('The site is too large to check its language assets.', 'repository_too_large'),
+                ('The language homepage is missing: ja', 'missing_homepage:ja')]:
+            self.assertEqual(expected, self.module.site_language_sync_failure(ValueError(message)))
 
     def test_retry_queues_only_the_already_saved_revision(self):
         grow = self.module

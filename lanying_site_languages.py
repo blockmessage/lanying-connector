@@ -98,6 +98,32 @@ CSS_MEDIA_SUFFIXES = {'.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', 
                       '.woff', '.woff2', '.ttf', '.otf', '.eot'}
 
 
+class SiteLayoutError(ValueError):
+    def __init__(self, filename, reason):
+        self.filename = filename
+        self.reason = reason
+        super().__init__(f'{filename}: {reason}')
+
+
+def validate_language_layout(layout, filename):
+    languages = layout.get('languages')
+    if not isinstance(languages, dict) or not languages:
+        raise SiteLayoutError(filename, 'languages')
+    default = layout.get('default_language')
+    if not isinstance(default, str) or default not in languages:
+        raise SiteLayoutError(filename, 'default_language')
+    root = layout.get('legacy_root_language', '')
+    if not isinstance(root, str) or (root and root not in languages):
+        raise SiteLayoutError(filename, 'legacy_root_language')
+    for code, entry in languages.items():
+        if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9-]*', code) or not isinstance(entry, dict) or entry.get('source_dir') != code:
+            raise SiteLayoutError(filename, 'source_dir')
+        if entry.get('public_path') != ('/' if code == root else f'/{code}/'):
+            raise SiteLayoutError(filename, 'public_path')
+        if entry.keys() - {'source_dir', 'public_path'}:
+            raise SiteLayoutError(filename, 'language_fields')
+
+
 def read_repository_manifest(repository, parent, *, optional_identity=False):
     raw = repository.read('seenical.json', parent, optional=True)
     if raw is None:
@@ -107,17 +133,19 @@ def read_repository_manifest(repository, parent, *, optional_identity=False):
     except (ValueError, UnicodeDecodeError):
         if optional_identity:
             return {}
-        raise
+        raise SiteLayoutError('seenical.json', 'json') from None
     if optional_identity and (not isinstance(manifest, dict) or manifest.get('template') != 'seenical'):
         return {}
-    version = manifest.get('repository_version') if isinstance(manifest, dict) else None
+    if not isinstance(manifest, dict):
+        raise SiteLayoutError('seenical.json', 'object')
+    version = manifest.get('repository_version')
     if type(version) is not int or version < 0:
-        raise ValueError('Invalid repository_version in seenical.json.')
+        raise SiteLayoutError('seenical.json', 'repository_version')
     level = manifest.get('patch_level', 0)
     if type(level) is not int or level < 0:
-        raise ValueError('Invalid patch_level in seenical.json.')
+        raise SiteLayoutError('seenical.json', 'patch_level')
     if manifest.get('template') != 'seenical':
-        raise ValueError('Expected template "seenical" in seenical.json.')
+        raise SiteLayoutError('seenical.json', 'template')
     if version > REPOSITORY_VERSION:
         raise ValueError(f'This site needs a newer Connector (repository version {version}).')
     return manifest
@@ -125,7 +153,12 @@ def read_repository_manifest(repository, parent, *, optional_identity=False):
 
 def read_site_layout(repository, parent, site):
     # The template builder also reads site-layout.json first when both files exist.
-    legacy = repository.json('site-layout.json', parent, optional=True)
+    try:
+        legacy = repository.json('site-layout.json', parent, optional=True)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise SiteLayoutError('site-layout.json', 'json') from None
+    if legacy is not None and not isinstance(legacy, dict):
+        raise SiteLayoutError('site-layout.json', 'object')
     manifest = None
     if site.get('site_template') == 'seenical':
         manifest = read_repository_manifest(repository, parent)
@@ -138,17 +171,17 @@ def read_site_layout(repository, parent, site):
     elif (site.get('site_languages') or {}).get('overrides') and repository.read('seenical.json', parent, optional=True) is None:
         manifest = {}
     if legacy is not None:
-        if manifest and (not isinstance(legacy, dict) or legacy.get('version') != 2):
-            raise ValueError('This versioned Seenical site is missing its supported language layout.')
+        if type(legacy.get('version')) is not int or (manifest and legacy['version'] != 2):
+            raise SiteLayoutError('site-layout.json', 'version')
+        if legacy['version'] == 2:
+            validate_language_layout(legacy, 'site-layout.json')
         return legacy, 'site-layout.json', manifest
     if not manifest:
         return None, 'site-layout.json', manifest
-    languages = manifest.get('languages')
-    default = manifest.get('default_language')
-    if (manifest['repository_version'] != 1 or not isinstance(languages, dict)
-            or not isinstance(default, str) or default not in languages):
-        raise ValueError('This versioned Seenical site is missing its supported language layout.')
-    layout = {'version': 2, 'languages': languages, 'default_language': default,
+    if manifest['repository_version'] != 1:
+        raise SiteLayoutError('seenical.json', 'repository_version')
+    validate_language_layout(manifest, 'seenical.json')
+    layout = {'version': 2, 'languages': manifest['languages'], 'default_language': manifest['default_language'],
               'legacy_root_language': manifest.get('legacy_root_language', '')}
     return layout, 'seenical.json', manifest
 
@@ -614,7 +647,12 @@ class Repository:
 
     def json(self, path, commit, optional=False):
         data = self.read(path, commit, optional)
-        return json.loads(data) if data is not None else None
+        if data is None:
+            return None
+        parsed = json.loads(data)
+        if path == 'site-layout.json' and parsed is None:
+            raise SiteLayoutError(path, 'object')
+        return parsed
 
     def upgrade_is_open(self, url):
         if not url:
@@ -702,8 +740,10 @@ def legacy_upgrade_entries(repository, parent, primary, branch, template_ref, *,
     files = tree['tree']
     # Flat adoption enables only the primary language. Other folder names are still article paths.
     reserved = ({primary} if adopt else set(LANGUAGES)) | {'site-layout.json', '.bookignore', '.gitbook', '.gitbook.yaml'}
-    if any(item['path'].split('/')[0] in reserved for item in files):
-        raise ValueError('A language directory or site-layout.json already exists in this repository.')
+    for item in files:
+        folder = item['path'].split('/')[0]
+        if folder in reserved:
+            raise ValueError(f'The language path already exists: {folder}')
     paths = {item['path'] for item in files if item['type'] == 'blob'}
     if not {'README.md', 'SUMMARY.md'}.issubset(paths):
         raise ValueError('The site needs a root README.md and SUMMARY.md before adding a language.')

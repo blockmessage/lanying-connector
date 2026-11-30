@@ -186,6 +186,20 @@ class GrowAIPreviewTest(unittest.TestCase):
             lanying_grow_ai.sync_queued_site_languages('app', '7')
             sync.assert_called_once_with(data, data, queued=True, adopt_seenical=True)
 
+    def test_retry_language_upgrade_only_queues_the_saved_settings(self):
+        client = self.create_grow_ai_app().test_client()
+        payload = {'app_id': 'app', 'site_id': '7', 'site_template': 'seenical', 'retry_language_sync': True}
+        with patch.object(grow_ai_service, 'check_access_token_valid', return_value=True), \
+                patch.object(lanying_grow_ai, 'retry_site_language_sync', return_value={
+                    'result': 'ok', 'data': {'site_languages_sync_status': 'queued'}}) as retry, \
+                patch.object(lanying_grow_ai, 'configure_site') as save:
+            result = client.post('/service/grow_ai/configure_site', json=payload).get_json()
+            self.assertEqual('queued', result['data']['site_languages_sync_status'])
+            invalid = client.post('/service/grow_ai/configure_site', json={**payload, 'title': 'Unsaved'}).get_json()
+            self.assertEqual(400, invalid['code'])
+            retry.assert_called_once_with('app', '7', adopt_seenical=True)
+            save.assert_not_called()
+
     def test_hosted_language_save_preserves_omitted_credentials(self):
         app = self.create_grow_ai_app()
         settings = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'type': 'gitbook',
@@ -199,7 +213,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         old_site = dict(settings, github_token='stored-github', baidu_token='stored-baidu')
         redis = MagicMock()
         pipe = redis.pipeline.return_value.__enter__.return_value
-        pipe.hget.return_value = b'0'
+        pipe.hget.side_effect = lambda key, field: b'0' if field == 'agent_tools_revision' else None
 
         def sync(old, candidate, allow_upgrade, before_publish, adopt_seenical=False):
             self.assertEqual('stored-github', candidate['github_token'])

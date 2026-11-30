@@ -392,6 +392,23 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual(layout['languages'], migrated['languages'])
         self.assertEqual('en', languages.release_language(migrated, {'article_language': 'en'}, 'zh-hans'))
 
+    def test_invalid_layout_identifies_filename_and_field(self):
+        repo = languages.Repository('https://example.test', {})
+        manifest = {'template': 'seenical', 'repository_version': 1}
+        for path in ('seenical.json', 'site-layout.json'):
+            header = manifest if path == 'seenical.json' else {'version': 2}
+            extra_field = {'source_dir': 'en', 'public_path': '/en/', 'label': 'English'}
+            for raw, reason in ((json.dumps({**header, 'languages': {'en': extra_field}, 'default_language': 'en'}), 'language_fields'),
+                                (b'{', 'json'), (b'null', 'object'), (b'[]', 'object'),
+                                (json.dumps({**header, 'languages': ['en']}), 'languages'),
+                                (json.dumps({**header, 'languages': {'en': {}}, 'default_language': 'ja'}), 'default_language'),
+                                (json.dumps({**header, 'languages': {'en': []}, 'default_language': 'en'}), 'source_dir')):
+                with self.subTest(path=path, raw=raw), \
+                        patch.object(repo, 'read', side_effect=lambda name, *a, **kw: raw if name == path else None), \
+                        self.assertRaises(languages.SiteLayoutError) as failure:
+                    languages.read_site_layout(repo, 'base', {'site_template': 'seenical'})
+                self.assertEqual((path, reason), (failure.exception.filename, failure.exception.reason))
+
     def test_repository_manifest_rejects_unknown_or_invalid_versions(self):
         repo = Mock()
         for raw in (b'not json', b'null', b'{}', b'{"repository_version": true}', b'{"repository_version": -1}',
@@ -680,7 +697,7 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.read.side_effect = [None, b'make refine release_finish']
         repo.json.return_value = {'language': 'zh-hans'}
         repo.request.return_value = {'tree': [{'path': 'en/assets', 'type': 'tree'}]}
-        with self.assertRaisesRegex(ValueError, 'directory'):
+        with self.assertRaisesRegex(ValueError, 'path already exists: en'):
             languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', 'master')
         repo.blob.assert_not_called()
 
