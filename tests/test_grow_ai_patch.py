@@ -399,12 +399,24 @@ class GrowAIPatchTest(unittest.TestCase):
                     mock.patch.object(grow.site_languages, 'adopt_growai_repository', return_value='adopted') as adopt:
                 grow.do_deploy_task_run_internal('app', 'run', False)
                 adopt.assert_not_called()
-                for target, enabled, expected in [('58', 'on', True), ('59', 'on', False), ('58', 'off', False)]:
+                patches.return_value = {'book.json': grow.site_languages.entry('book.json', 'updated plugin')}
+                for initial, queued, source, enabled, patch_expected, adopt_expected in [
+                        ('58', '58', 'seenical', 'on', True, True),
+                        ('58', '58', 'legacy', 'on', True, False),
+                        ('57', '58', 'seenical', 'on', False, False),  # site changed during generation
+                        ('57', '57', 'seenical', 'on', False, False),  # site changed after enqueue
+                        ('58', '58', 'seenical', 'off', False, False)]:
+                    patches.reset_mock()
+                    repo.create_commit.reset_mock()
                     read_task.return_value['auto_deploy'] = enabled
-                    result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id=target)
+                    run.update(auto_publish_site_ids=[initial], auto_upgrade_site_ids=[initial] if source == 'seenical' else [])
+                    result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id=queued)
                     self.assertEqual('ok', result['result'])
-                    self.assertEqual(expected, adopt.called)
+                    self.assertEqual(patch_expected, patches.called)
+                    self.assertEqual(patch_expected, repo.create_commit.called)
+                    self.assertEqual(adopt_expected, adopt.called)
                     adopt.reset_mock()
+                patches.return_value = {}
                 result = grow.do_deploy_task_run_internal('app', 'run', False, 'preview-adopt', adopt_seenical=True)
                 adopt.assert_called_once()
                 self.assertEqual('ok', result['result'])
@@ -765,31 +777,73 @@ class GrowAIPatchTest(unittest.TestCase):
                'site_languages_adopt_revision': '4', 'site_languages_enabled': 'on', 'site_languages_sync_status': 'queued',
                'site_languages_sync_pending': 'on'}
         setting = mock.Mock(app_id='app', baidu_token=None, github_hosting='on')
-        setting.to_hmset_fields.return_value = {
+        setting.to_hmset_fields.side_effect = lambda: {
             'github_hosting': 'on', 'github_url': '', 'github_token': '',
             'github_base_branch': 'master', 'baidu_token': None, 'collaborator': 'maintainer',
         }
         redis = mock.MagicMock()
         pipe = redis.pipeline.return_value.__enter__.return_value
         pipe.hget.return_value = b'4'
-        stored = dict(old)
-        pipe.hmset.side_effect = lambda _key, fields: stored.update(fields)
         github = mock.Mock(get_repo=mock.Mock(side_effect=TimeoutError))
-        with mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
+        for default in ('en', 'zh-hans'):
+            stored = dict(old)
+            if default == 'zh-hans':
+                stored.pop('site_languages_enabled')
+                stored['site_languages'] = {'default_language': default, 'overrides': {}}
+            pipe.hmset.side_effect = lambda _key, fields: stored.update(fields)
+            with mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
+                    mock.patch.object(grow, 'get_github_org', return_value='org'), \
+                    mock.patch.object(grow, 'get_site', side_effect=lambda *_: dict(stored)), \
+                    mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                    mock.patch.object(grow, 'get_github', return_value=github):
+                with self.assertRaises(TimeoutError):
+                    grow.configure_site('7', setting)
+            self.assertNotEqual(str(stored['agent_tools_revision']), str(stored['site_languages_adopt_revision']))
+            self.assertEqual('maintainer', stored['collaborator'])
+            self.assertEqual('queued', stored['site_languages_sync_status'])
+            self.assertEqual('on', stored['site_languages_sync_pending'])
+            self.assertEqual(default, stored['site_languages']['default_language'])
+            with mock.patch.object(grow, 'get_site', return_value=stored), mock.patch.object(grow, 'sync_hosted_languages') as sync:
+                grow.sync_queued_site_languages('app', '7')
+                sync.assert_called_once_with(stored, stored, queued=True, adopt_seenical=False)
+
+    def test_retry_superseded_single_language_adoption_updates_only_the_legacy_book(self):
+        grow = self.module
+        url = 'https://github.com/org/site'
+        site = {'app_id': 'app', 'site_id': '7', 'github_hosting': 'on', 'github_url': url, 'github_hosting_url': url,
+                'language': 'zh-hans', 'agent_tools_revision': 5, 'site_languages_adopt_revision': '4',
+                'site_languages_sync_status': 'queued', 'site_languages_sync_queued_at': 1, 'title': 'New title'}
+        redis, pipe, repo = mock.MagicMock(), mock.Mock(), mock.Mock()
+        redis.transaction.side_effect = lambda fn, _key, **kwargs: fn(pipe)
+        pipe.hget.side_effect = lambda _key, field: site.get(field)
+        pipe.hmset.side_effect = lambda _key, fields: site.update(fields)
+        pipe.hdel.side_effect = lambda _key, field: site.pop(field, None)
+        repo.request.return_value = {'object': {'sha': 'head'}}
+        repo.json.return_value = repo.read.return_value = None
+        book = {'title': 'Old title', 'plugins': ['lanying-grow-ai'], 'pluginsConfig': {'lanying-grow-ai': {}}}
+        http = mock.Mock()
+        http.get.return_value.status_code = 200
+        http.get.return_value.json.return_value = {'sha': 'old', 'content': base64.b64encode(json.dumps(book).encode())}
+        http.put.side_effect = [mock.Mock(status_code=503), mock.Mock(status_code=200)]
+        with mock.patch.object(grow, 'get_site', side_effect=lambda *_: dict(site)), \
                 mock.patch.object(grow, 'get_github_org', return_value='org'), \
-                mock.patch.object(grow, 'get_site', side_effect=lambda *_: dict(stored)), \
+                mock.patch.object(grow, 'get_github_token', return_value='fixture'), \
+                mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')), \
+                mock.patch.object(grow, 'requests', http), mock.patch.object(grow, 'update_site_field'), \
+                mock.patch.object(grow, 'site_book_baseline', return_value=grow.site_languages.book_sync_state(dict(site, title='Old title'))), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
-                mock.patch.object(grow, 'get_github', return_value=github):
-            with self.assertRaises(TimeoutError):
-                grow.configure_site('7', setting)
-        self.assertNotEqual(str(stored['agent_tools_revision']), str(stored['site_languages_adopt_revision']))
-        with mock.patch.object(grow, 'get_site', return_value=stored), mock.patch.object(grow, 'sync_hosted_languages') as sync:
-            grow.sync_queued_site_languages('app', '7')
-            sync.assert_called_once_with(stored, stored, queued=True, adopt_seenical=False)
-        self.assertEqual('maintainer', stored['collaborator'])
-        self.assertEqual('queued', stored['site_languages_sync_status'])
-        self.assertEqual('on', stored['site_languages_sync_pending'])
-        self.assertEqual('en', stored['site_languages']['default_language'])
+                mock.patch.object(grow.lanying_redis, 'redis_hget', side_effect=lambda _p, _k, field: site.get(field), create=True), \
+                mock.patch.object(grow, 'enqueue_site_language_sync', side_effect=lambda _: grow.sync_queued_site_languages('app', '7')):
+            for status in ('failed', 'synced'):
+                grow.retry_site_language_sync('app', '7')
+                self.assertEqual(status, site['site_languages_sync_status'])
+        self.assertEqual('off', site['site_languages_sync_pending'])
+        self.assertEqual(2, http.put.call_count)
+        for call in http.put.call_args_list:
+            self.assertTrue(call.args[0].endswith('/contents/book.json'))
+            updated = json.loads(base64.b64decode(call.kwargs['json']['content']))
+            self.assertEqual(dict(book, title='New title'), updated)
+        repo.create_commit.assert_not_called()
 
     def test_stalled_language_sync_can_be_requeued_once_at_the_threshold(self):
         grow = self.module
@@ -882,13 +936,10 @@ class GrowAIPatchTest(unittest.TestCase):
                 grow.handle_schedule(schedule)
                 start.assert_called_with('app', 'task', adopt_seenical=seenical)
                 self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
-                if seenical:
-                    job.apply_async.assert_called_with(args=['app', 'run'], kwargs={'auto_upgrade_site_id': '7'}, countdown=5)
-                else:
-                    job.apply_async.assert_called_with(args=['app', 'run'], countdown=5)
+                job.apply_async.assert_called_with(args=['app', 'run'], kwargs={'auto_upgrade_site_id': '7'}, countdown=5)
             targets.return_value = [{'site_id': 8}]
             self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
-            job.apply_async.assert_called_with(args=['app', 'run'], countdown=5)
+            job.apply_async.assert_called_with(args=['app', 'run'], kwargs={'auto_upgrade_site_id': '8'}, countdown=5)
 
     def test_failed_queue_job_records_failure_for_its_revision(self):
         grow = self.module
@@ -1107,7 +1158,9 @@ class GrowAIPatchTest(unittest.TestCase):
                 current['auto_deploy'] = enabled
                 result = self.module.run_task('app', 'task', adopt_seenical=source)
                 self.assertEqual(result['result'], 'ok')
-                self.assertEqual(expected, json.loads(redis.hmset.call_args_list[0].args[1]['auto_upgrade_site_ids']))
+                fields = redis.hmset.call_args_list[0].args[1]
+                self.assertEqual(expected, json.loads(fields['auto_upgrade_site_ids']))
+                self.assertEqual(['7', '8'] if enabled == 'on' else [], json.loads(fields['auto_publish_site_ids']))
         self.assertEqual(result['result'], 'ok')
         self.assertEqual(events, ['acquire', 'queue'])
         materials.set_references.assert_called_once_with('app', 'run', 'run', ['1-1'], ready_only=True)

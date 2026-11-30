@@ -1504,11 +1504,12 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False):
             'file_list', 'word_count_min', 'word_count_max', 'image_count', 'article_count',
             'embedding_condition', 'reference_document_ids', 'title_reuse'] if key in task_info}
         notification_fields = _task_run_notification_route(app_id, task_info)
-        auto_upgrade_site_ids = []
-        if adopt_seenical and task_info.get('auto_deploy') == 'on':
-            auto_upgrade_site_ids = [str(site_id) for site_id in task_info['site_id_list']]
+        auto_publish_site_ids = []
+        if task_info.get('auto_deploy') == 'on':
+            auto_publish_site_ids = [str(site_id) for site_id in task_info.get('site_id_list', [])]
         redis.hmset(get_task_run_key(app_id, task_run_id), dict({
-            'auto_upgrade_site_ids': json.dumps(auto_upgrade_site_ids),
+            'auto_publish_site_ids': json.dumps(auto_publish_site_ids),
+            'auto_upgrade_site_ids': json.dumps(auto_publish_site_ids if adopt_seenical else []),
             'material_input_snapshot': json.dumps(material_snapshot, ensure_ascii=False),
             'task_run_id': task_run_id,
             'status': 'wait',
@@ -1934,10 +1935,8 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
         from lanying_tasks import grow_ai_deply_task_run
         update_task_run_field(app_id, task_run_id, "deploy_status", "pending")
         site_id = str(site_list[0]['site_id'])
-        if site_id in task_run.get('auto_upgrade_site_ids', []):
-            grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id], kwargs={'auto_upgrade_site_id': site_id}, countdown=5)
-        else:
-            grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id], countdown=5)
+        grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id],
+                                           kwargs={'auto_upgrade_site_id': site_id}, countdown=5)
     return {'result': 'ok'}
 
 
@@ -2281,8 +2280,14 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
     if site_list == []:
         return {'result': 'error', 'message': 'no site to deploy', 'retry': False}
     site = site_list[0]
+    allow_template_patch = True
     if auto_upgrade_site_id is not None:
-        adopt_seenical = str(site['site_id']) == auto_upgrade_site_id and task.get('auto_deploy') == 'on'
+        # Older batches only recorded the targets authorized for Seenical adoption.
+        adoption_targets = task_run.get('auto_upgrade_site_ids', [])
+        initial_targets = task_run.get('auto_publish_site_ids', adoption_targets)
+        allow_template_patch = (str(site['site_id']) == auto_upgrade_site_id
+                                and auto_upgrade_site_id in initial_targets and task.get('auto_deploy') == 'on')
+        adopt_seenical = allow_template_patch and auto_upgrade_site_id in adoption_targets
     max_latest_num = site['max_latest_num']
     github_url = site.get('github_url', '')
     result = parse_github_url(github_url)
@@ -2515,8 +2520,10 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         # after both commits exist, so preview/PR publication never patches the live branch.
         article_parent = commit_sha
         try:
-            patches = site_languages.repository_patches(repository, commit_sha, base_branch, site,
-                                                        layout, layout_path, manifest, root_tree=root_tree)
+            patches = {}
+            if allow_template_patch:
+                patches = site_languages.repository_patches(repository, commit_sha, base_branch, site,
+                                                            layout, layout_path, manifest, root_tree=root_tree)
             if patches:
                 if any(item['path'] in patches for item in tree):
                     return {'result': 'error', 'message': 'Article files overlap site configuration.', 'retry': False}
@@ -3911,7 +3918,7 @@ def get_task_run(app_id, task_run_id):
                 dto[key] = int(value)
             elif key in ["text_message_quota_usage", "image_message_quota_usage"]:
                 dto[key] = float(value)
-            elif key == 'auto_upgrade_site_ids':
+            elif key in ('auto_publish_site_ids', 'auto_upgrade_site_ids'):
                 dto[key] = json.loads(value)
             else:
                 dto[key] = value
@@ -4548,8 +4555,6 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             queue_sync = False
     sync_status = site_info.get('site_languages_sync_status')
     keep_pending_sync = (sync_status in ('queued', 'failed') and language_settings is None
-                         and (enabled_overrides or site_info.get('site_languages_enabled') == 'on'
-                              or str(site_info.get('site_languages_adopt_revision')) != str(current_revision))
                          and is_standard_hosted_site(candidate))
     if queue_sync:
         if adopting:
@@ -4794,6 +4799,14 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         upgrade_url = ''
         adopt_book = repository.json('book.json', parent) if adopt else None
         needs_adoption = adopt and site_languages.needs_growai_adoption(adopt_book, manifest)
+        if queued and layout is None and not adopt and not (site.get('site_languages') or {}).get('overrides'):
+            # A legacy Console save superseded the first adoption request. Sync the flat book at this revision.
+            result = sync_single_language_book(old_site, site, before_write=lambda: before_publish(''))
+            if result['result'] != 'ok':
+                raise ValueError(result['message'])
+            if not transition_site_language_sync(site, 'queued', 'synced'):
+                raise WatchError('Site revision changed.')
+            return {'upgrade_url': ''}
         if layout is None or (needs_adoption and site.get('commit_type') == 'pull_request'):
             if not allow_upgrade and not needs_adoption:
                 return None
@@ -4879,6 +4892,10 @@ def sync_to_github(old_site, site):
         except (RedisError, ValueError, requests.RequestException) as error:
             logging.warning('Site language sync failed for site %s: %s', site['site_id'], error)
             return {'result': 'error', 'message': 'Could not synchronize the site languages.'}
+    return sync_single_language_book(old_site, site)
+
+
+def sync_single_language_book(old_site, site, before_write=None):
     github_url = site.get('github_url', '')
     github_token = site.get('github_token', '')
     if site['github_hosting'] == 'on' and github_url.startswith(f'https://github.com/{get_github_org()}/'):
@@ -4893,6 +4910,8 @@ def sync_to_github(old_site, site):
     changed = site_languages.changed_fields(state, previous, primary)
     download_url = site.get('hook_sentence_image', '')
     if download_url and (directory_changed or 'hook_sentence_image' in changed):
+        if before_write:
+            before_write()
         try:
             upload = upload_file_to_github(site, download_url, "Update hook sentence image from LanyingIM Console")
         except requests.RequestException:
@@ -4935,6 +4954,8 @@ def sync_to_github(old_site, site):
             "encoding": "base64",
             "sha": sha
         }
+        if before_write:
+            before_write()
         response = requests.put(book_url, headers=headers, json=update_data, timeout=25)
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
