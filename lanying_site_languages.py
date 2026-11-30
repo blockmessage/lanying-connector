@@ -1,4 +1,5 @@
 """Site language configuration and GitBook repository updates."""
+import ast
 import base64
 import copy
 import hashlib
@@ -13,6 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 import requests
 
 REPOSITORY_VERSION = 1
+TEMPLATE_PATCH_MESSAGE = 'Update Seenical site template'
 SEENICAL_PLUGIN = 'seenical@^1.0.2'
 LANGUAGES = {'zh-hans': '简体中文', 'en': 'English'}
 SEENICAL_HOME_LABELS = {'zh-hans': '首页', 'en': 'Home'}
@@ -33,6 +35,42 @@ LEGACY_LAYOUT_BUILDERS = {
 }
 COMBINED_LAYOUT_BUILDER = '496b254c1f6296760bde64ac56d8c61cc7b19be975d634ac27f614ca80c46760'
 TEMPLATE_MAKEFILE_SHA256 = '9c29425a7cea3dfe52ffc1791748d8f20e94976ced0a92c7713c82bb41d97a4a'
+# Both official floating renderers share this function, including after the manifest migration.
+FLOATING_NAVIGATION = 'acc5cc272385775a00454a047e496aefcd95b85b8dc8f32f544d0b3e41b54260'
+SELECTOR_RENDERER = '38fd0851464ce992813e8bf1fcd5b1bb6706b78f61974c168c18c26ba82e4ae0'
+SELECTOR_PLUGIN = 'versions-select@^0.1.1'
+FLOATING_CALL = b'page = add_language_navigation(page, new, canonical_path, languages, site_url)'
+SELECTOR_CALL = FLOATING_CALL.replace(b'canonical_path, languages,', b'canonical_path, {},')
+COPY_CALL = b'shutil.copy2(src, dst)'
+SELECTOR_COPY = b'copy_language_selector_asset(src, dst)'
+# Keep versions-select's own choice of destination, including its includeFilepath option.
+SELECTOR_ASSET_HELPER = b'''
+
+def copy_language_selector_asset(src, dst):
+    shutil.copy2(src, dst)
+    if src.parts[-3:] != ('gitbook', 'gitbook-plugin-versions-select', 'plugin.js'):
+        return
+    script = dst.read_text()
+    assignment = 'window.location.href = version.includeFilepath ? (version.value + filePath) : version.value;'
+    if script.count(assignment) != 1:
+        return
+    redirect = assignment.replace('window.location.href =', 'var target =', 1) + """
+      var token = new URLSearchParams(window.location.search).get('cdn_token');
+      if (token) {
+        var url = new URL(target, window.location.href);
+        if (url.origin === window.location.origin) {
+          if (url.searchParams.get('cdn_token') !== token) {
+            url.searchParams.set('cdn_token', token);
+            target = url.href;
+          }
+        } else if (version.includeFilepath && url.searchParams.get('cdn_token') === token) {
+          url.searchParams.delete('cdn_token');
+          target = url.href;
+        }
+      }
+      window.location.href = target;"""
+    dst.write_text(script.replace(assignment, redirect))
+'''
 TOOLING = {'.github', '.gitignore', '.bookignore', 'Makefile', 'book.json', 'scripts', 'tests', 'README-GrowAI.md'}
 CSS_RELATIVE_MEDIA = re.compile(
     r'''/\*.*?\*/|url\(\s*(['"]?)(\.\./\.\./[^'")]+?)\1\s*\)''', re.IGNORECASE | re.DOTALL)
@@ -82,7 +120,7 @@ def read_site_layout(repository, parent, site):
     return layout, 'seenical.json', manifest
 
 
-def patch_deployment_workflow(repository, workflow, branch, put):
+def updated_deployment_workflow(repository, workflow, branch):
     path = '.github/workflows/build.yml'
     if not workflow:
         return
@@ -94,22 +132,21 @@ def patch_deployment_workflow(repository, workflow, branch, put):
     updated = Repository(TEMPLATE_API, repository.headers).read(path, WAIT_WORKFLOW_REF)
     if normalized != workflow:
         updated = updated.replace(master_trigger, site_trigger, 2)
-    put(path, updated)
+    return updated
 
 
 def json_bytes(value):
     return (json.dumps(value, indent=4, ensure_ascii=False) + '\n').encode()
 
 
-def layout_patch_v1(repository, parent, manifest, layout, workflow, *, upgrade_builder=False):
+def layout_patch_v1(repository, parent, manifest, layout, workflow, script, *, upgrade_builder=False):
     ignore = repository.read('.bookignore', parent, optional=True)
     if ignore is None:
         # Creating a new ignore file could change the build rules of a customized repository.
         logging.info('Skipping repository patch 1: the template .bookignore is missing.')
         return {}
     script_path = 'scripts/language_layout.py'
-    script = repository.read(script_path, parent, optional=True) or b''
-    digest = hashlib.sha256(script).hexdigest()
+    digest = hashlib.sha256(original_selector_renderer(script)).hexdigest()
     makefile = repository.read('Makefile', parent, optional=True) or b''
     if ((digest != COMBINED_LAYOUT_BUILDER and not (upgrade_builder and digest in LEGACY_LAYOUT_BUILDERS))
             or hashlib.sha256(makefile).hexdigest() != TEMPLATE_MAKEFILE_SHA256
@@ -124,7 +161,7 @@ def layout_patch_v1(repository, parent, manifest, layout, workflow, *, upgrade_b
     entries = {}
 
     def put(path, content):
-        entries[path] = entry(path, repository.blob(content))
+        entries[path] = content
 
     if digest in LEGACY_LAYOUT_BUILDERS:
         official = Repository(TEMPLATE_API, repository.headers).read(script_path, COMBINED_LAYOUT_REF)
@@ -135,31 +172,129 @@ def layout_patch_v1(repository, parent, manifest, layout, workflow, *, upgrade_b
         separator = b'\n' if ignore and not ignore.endswith(b'\n') else b''
         put('.bookignore', ignore + separator + b'/seenical.json\n')
     put('seenical.json', json_bytes({**manifest, 'template': 'seenical', 'repository_version': 1, **fields}))
-    entries['site-layout.json'] = entry('site-layout.json', None)
+    entries['site-layout.json'] = None
     return entries
 
 
-def repository_patch_v1(repository, parent, book, manifest, branch, legacy_layout):
-    """Build the patch on top of the book with the user's settings already applied."""
-    plugins = book.get('plugins', [])
-    footer = [item for item in plugins if item.split('@', 1)[0].lstrip('-') in ('seenical', 'lanying-grow-ai')]
-    if footer not in (['seenical@1.0.0'], ['seenical@1.0.1'], [SEENICAL_PLUGIN]):
-        logging.info('Skipping repository patch 1: custom footer plugin.')
+def managed_versions(book):
+    versions = book.get('pluginsConfig', {}).get('versions', {})
+    if not isinstance(versions, dict) or versions.keys() - {'type', 'options'} or versions.get('type', 'languages') != 'languages':
+        return False
+    options = versions.get('options', [])
+    if not isinstance(options, list):
+        return False
+    paths = {label: ('/', f'/{code}/') for code, label in LANGUAGES.items()}
+    for option in options:
+        if not isinstance(option, dict) or option.keys() != {'text', 'value'}:
+            return False
+        if not isinstance(option['text'], str) or option['value'] not in paths.get(option['text'], ()):
+            return False
+    return True
+
+
+def original_selector_renderer(script):
+    if SELECTOR_ASSET_HELPER not in script:
+        return script
+    return script.replace(SELECTOR_ASSET_HELPER, b'', 1).replace(SELECTOR_COPY, COPY_CALL).replace(SELECTOR_CALL, FLOATING_CALL)
+
+
+def upgraded_selector_renderer(script):
+    original = original_selector_renderer(script)
+    renderer = original.partition(b'\ndef main():')[0]
+    if hashlib.sha256(renderer).hexdigest() == SELECTOR_RENDERER:
+        return script
+    start = renderer.find(b'\ndef add_language_navigation(')
+    end = renderer.find(b'\ndef ', start + 1)
+    if start < 0 or end < 0 or hashlib.sha256(renderer[start:end]).hexdigest() != FLOATING_NAVIGATION:
+        return None
+    try:
+        module = ast.parse(original)
+    except (SyntaxError, ValueError):
+        return None
+    functions = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == 'finalize']
+    if len(functions) != 1 or b'copy_language_selector_asset' in original:
+        return None
+    # Match executable, standalone statements; comments, strings and inline suites are not patch sites.
+    lines = original.splitlines(keepends=True)
+    statements = [node for node in ast.walk(functions[0]) if isinstance(node, (ast.Assign, ast.Expr))
+                  and node.lineno == node.end_lineno]
+    for old, new in ((FLOATING_CALL, SELECTOR_CALL), (COPY_CALL, SELECTOR_COPY)):
+        matches = [node for node in statements if lines[node.lineno - 1].strip() == old]
+        if len(matches) != 1 or original.count(old) != 1:
+            return None
+        index = matches[0].lineno - 1
+        lines[index] = lines[index].replace(old, new)
+    return b''.join(lines).replace(b'\ndef add_language_navigation(', SELECTOR_ASSET_HELPER + b'\ndef add_language_navigation(', 1)
+
+
+def patch_language_selector(book, local_books, layout, primary, script, changes):
+    """Update the official selector and retire the old floating UI as one patch."""
+    if len(layout['languages']) < 2 or not layout['languages'].keys() <= LANGUAGES.keys():
+        return
+    plugins = book.get('plugins')
+    if not isinstance(plugins, list):
+        return
+    selectors = [p for p in plugins if p.split('@', 1)[0].lstrip('-') == 'versions-select']
+    if selectors not in ([], [SELECTOR_PLUGIN]) or not all(managed_versions(b) for b in [book, *local_books.values()]):
+        logging.info('Preserving custom site language selector.')
+        return
+    updated_script = upgraded_selector_renderer(script)
+    if updated_script is None:
+        logging.info('Preserving language navigation in a custom site renderer.')
+        return
+    if updated_script != script:
+        changes['scripts/language_layout.py'] = updated_script
+    if not selectors:
+        plugins.append(SELECTOR_PLUGIN)
+    book.setdefault('pluginsConfig', {})['versions'] = {'type': 'languages', 'options': language_options(layout, primary)}
+    for code, local in local_books.items():
+        config = local.get('pluginsConfig', {})
+        versions = config.get('versions', {})
+        options = language_options(layout, code)
+        if versions.get('options') != options:
+            updated_config = {**config, 'versions': {**versions, 'options': options}}
+            changes[f'{code}/book.json'] = json_bytes({**local, 'pluginsConfig': updated_config})
+
+
+def repository_patches(repository, parent, branch, site, layout, layout_path, manifest, *, book=None, local_books=None):
+    """Inspect the effective repository files for this save or publication, without moving any ref."""
+    if manifest is None or not layout or layout.get('version') != 2:
         return {}
-    entries = {}
+    if book is None:
+        book = repository.json('book.json', parent)
+    if book.get('root', '.') != '.' or book.get('structure', {}).get('readme', 'README.md') != 'README.md':
+        return {}
+    seenical = site.get('site_template') == 'seenical' and site_plugin_key(book) != 'lanying-grow-ai'
+    legacy = layout_path == 'site-layout.json'
+    if not seenical and not (legacy and len(layout['languages']) > 1 and site_plugin_key(book) == 'lanying-grow-ai'):
+        return {}
 
-    def put(path, content):
-        entries[path] = entry(path, repository.blob(content))
-
-    if legacy_layout is not None:
-        workflow = repository.read('.github/workflows/build.yml', parent, optional=True) or b''
-        entries.update(layout_patch_v1(repository, parent, manifest, legacy_layout, workflow, upgrade_builder=True))
-        if entries:
-            patch_deployment_workflow(repository, workflow, branch, put)
-    if footer != [SEENICAL_PLUGIN]:
-        plugins = [SEENICAL_PLUGIN if item == footer[0] else item for item in plugins]
-        put('book.json', json_bytes({**book, 'plugins': plugins}))
-    return entries
+    workflow = repository.read('.github/workflows/build.yml', parent, optional=True) or b''
+    script_path = 'scripts/language_layout.py'
+    script = repository.read(script_path, parent, optional=True) or b''
+    changes = {}
+    if legacy and (seenical or workflow):
+        changes = layout_patch_v1(repository, parent, manifest, layout, workflow, script, upgrade_builder=seenical)
+    if seenical:
+        updated_workflow = updated_deployment_workflow(repository, workflow, branch)
+        if updated_workflow is not None:
+            changes['.github/workflows/build.yml'] = updated_workflow
+        if local_books is None:
+            local_books = {code: repository.json(f'{code}/book.json', parent, optional=True) or {}
+                           for code in layout['languages']}
+        if not any('plugins' in local for local in local_books.values()):
+            updated = copy.deepcopy(book)
+            plugins = updated.get('plugins', [])
+            footer = [p for p in plugins if p.split('@', 1)[0].lstrip('-') in ('seenical', 'lanying-grow-ai')]
+            if footer in (['seenical@1.0.0'], ['seenical@1.0.1']):
+                plugins[plugins.index(footer[0])] = SEENICAL_PLUGIN
+            patch_language_selector(updated, local_books, layout, site['language'], changes.get(script_path, script), changes)
+            if updated != book:
+                changes['book.json'] = json_bytes(updated)
+        else:
+            logging.info('Preserving language-specific plugin declarations.')
+    return {path: entry(path, repository.blob(content) if content is not None else None)
+            for path, content in changes.items()}
 
 
 def site_plugin_key(book):
@@ -340,6 +475,11 @@ class Repository:
             return True
         return self.upgrade_is_open(site.get('language_upgrade_url'))
 
+    def create_commit(self, parent, base_tree, entries, message):
+        tree = self.request('POST', 'git/trees', json={'base_tree': base_tree, 'tree': list(entries.values())})['sha']
+        commit = self.request('POST', 'git/commits', json={'message': message, 'parents': [parent], 'tree': tree})['sha']
+        return commit, tree
+
     def commit(self, parent, entries, branch, upgrade_head, patch_entries=None):
         if upgrade_head and self.request('GET', f'git/ref/heads/{upgrade_head}', missing_ok=True):
             # GitHub accepted this branch on a previous attempt, but the PR may not exist yet.
@@ -349,12 +489,9 @@ class Repository:
         base = self.request('GET', f'git/commits/{parent}')['tree']['sha']
         # Publish only the tip, even when settings and a reversible template patch both changed.
         for changes, message in ((entries, 'Configure Seenical site languages'),
-                                 (patch_entries, 'Upgrade Seenical site template to v1')):
+                                 (patch_entries, TEMPLATE_PATCH_MESSAGE)):
             if changes:
-                base = self.request('POST', 'git/trees', json={'base_tree': base, 'tree': list(changes.values())})['sha']
-                parent = self.request('POST', 'git/commits', json={
-                    'message': message, 'parents': [parent], 'tree': base,
-                })['sha']
+                parent, base = self.create_commit(parent, base, changes, message)
         if upgrade_head:
             self.request('POST', 'git/refs', json={'ref': f'refs/heads/{upgrade_head}', 'sha': parent})
             return self.create_upgrade_pr(upgrade_head, branch)
@@ -618,18 +755,23 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     primary_changes = changed_fields(state, previous, primary)
     common = transform(dict(site), original, primary_changes)
     plugin_key = site_plugin_key(original)
-    if not plugin_key:
+    if not plugin_key and (manifest is None or site.get('site_template') != 'seenical' or upgrade):
         raise ValueError('This repository does not declare a supported site plugin.')
-    if not previous or upgrade:
+    if plugin_key and (not previous or upgrade):
         common['pluginsConfig'][plugin_key]['sitemap_default_language'] = ''
-    has_selector = any(name.split('@', 1)[0] == 'versions-select' for name in common.get('plugins', []))
-    if upgrade and 'plugins' in common and not has_selector:
-        common['plugins'].append('versions-select@^0.1.1')
+    selectors = [p for p in common.get('plugins', []) if p.split('@', 1)[0].lstrip('-') == 'versions-select']
+    local_books = {code: repository.json(path(f'{code}/book.json'), parent, optional=True) or {}
+                   for code in layout['languages']}
+    manage_selector = managed_versions(common) and all(
+        'plugins' not in local and managed_versions(local) for local in local_books.values())
+    has_selector = selectors == [SELECTOR_PLUGIN]
+    if upgrade and 'plugins' in common and not selectors and manage_selector:
+        common['plugins'].append(SELECTOR_PLUGIN)
         has_selector = True
-    versions = common['pluginsConfig'].get('versions', {})
-    language_selector = has_selector and (upgrade or versions.get('type') == 'languages')
+    versions = common.get('pluginsConfig', {}).get('versions', {})
+    language_selector = has_selector and manage_selector and (upgrade or versions.get('type') == 'languages')
     if language_selector:
-        common['pluginsConfig']['versions'] = {**versions, 'type': 'languages', 'options': language_options(layout, primary)}
+        common.setdefault('pluginsConfig', {})['versions'] = {**versions, 'type': 'languages', 'options': language_options(layout, primary)}
     edit_link_base = common.get('pluginsConfig', {}).get('edit-link', {}).get('base', '')
     effective_layout = {**(current or {}), **layout}
     if current != effective_layout:
@@ -639,7 +781,6 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             put_json(layout_path, effective_layout)
     if not current or current_languages.keys() != layout['languages'].keys():
         put('LANGS.md', ''.join(f'* [{LANGUAGES[code]}]({code}/)\n' for code in layout['languages']).encode())
-    has_local_plugins = False
     for code in layout['languages']:
         home = f'{code}/README.md'
         summary = f'{code}/SUMMARY.md'
@@ -671,16 +812,15 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         localized = localized_settings(site, code)
         new_language = code not in previous or not current or code not in current['languages']
         changed = changed_fields(state, {} if new_language else previous, code)
-        overrides = repository.json(path(f'{code}/book.json'), parent, optional=True) or {}
-        if 'plugins' in overrides:
-            has_local_plugins = True
+        overrides = local_books[code]
         local_edit = overrides.get('pluginsConfig', {}).get('edit-link', {})
         localize_edit_label = (plugin_key == 'seenical' and code == 'en' and 'label' not in local_edit
                                and common['pluginsConfig'].get('edit-link', {}).get('label') == '在GitHub上编辑')
         current_edit_link = local_edit.get('base')
         repair_edit_link = bool(edit_link_base and current_edit_link == f'{edit_link_base}/{code}')
         selector_options = language_options(layout, code) if language_selector else None
-        selector_changed = language_selector and overrides.get('pluginsConfig', {}).get('versions', {}).get('options') != selector_options
+        selector_changed = (language_selector and
+                            overrides.get('pluginsConfig', {}).get('versions', {}).get('options') != selector_options)
         if not changed and not repair_edit_link and not localize_edit_label and not selector_changed:
             continue
         language_book = transform({**localized, 'copyright': localized.get('copyright') or ' '}, common, changed)
@@ -691,7 +831,7 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         if 'title' in changed:
             overrides['title'] = localized.get('title') or site['name']
         plugins = overrides.setdefault('pluginsConfig', {})
-        rendered = language_book['pluginsConfig']
+        rendered = language_book.get('pluginsConfig', {})
         if selector_changed:
             plugins.setdefault('versions', {})['options'] = selector_options
         if localize_edit_label:
@@ -708,39 +848,35 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             plugins.setdefault('logo', {})['url'] = localized.get('official_website_url') or '/'
         if 'meta_keywords' in changed:
             update_keywords(plugins, localized.get('meta_keywords', ''), common['pluginsConfig'].get('meta', {}).get('data', []))
-        grow = plugins.get(plugin_key, {}).copy()
-        for field in ('footer_note', 'lanying_link', 'hook_sentence_slogan'):
-            if field in changed:
-                grow[field] = localized.get(field, '')
-        if 'canonical_link' in changed and 'sitemap_hostname' in rendered[plugin_key]:
-            grow['sitemap_hostname'] = rendered[plugin_key]['sitemap_hostname']
-        if 'hook_sentence_image' in changed:
-            image = localized.get('hook_sentence_image', '')
-            if image:
-                data, filename = image_bytes(image)
-                relative = f'assets/hook-sentence/{filename}'
-                put(f'{code}/{relative}', data)
-                grow['hook_sentence_image'] = relative
-            else:
-                grow['hook_sentence_image'] = ''
-        if grow:
-            plugins[plugin_key] = grow
+        if plugin_key:
+            grow = plugins.get(plugin_key, {}).copy()
+            for field in ('footer_note', 'lanying_link', 'hook_sentence_slogan'):
+                if field in changed:
+                    grow[field] = localized.get(field, '')
+            if 'canonical_link' in changed and 'sitemap_hostname' in rendered[plugin_key]:
+                grow['sitemap_hostname'] = rendered[plugin_key]['sitemap_hostname']
+            if 'hook_sentence_image' in changed:
+                image = localized.get('hook_sentence_image', '')
+                if image:
+                    data, filename = image_bytes(image)
+                    relative = f'assets/hook-sentence/{filename}'
+                    put(f'{code}/{relative}', data)
+                    grow['hook_sentence_image'] = relative
+                else:
+                    grow['hook_sentence_image'] = ''
+            if grow:
+                plugins[plugin_key] = grow
         if not plugins and 'pluginsConfig' not in original_overrides:
             overrides.pop('pluginsConfig')
         if overrides != original_overrides:
             put_json(f'{code}/book.json', overrides)
+            local_books[code] = overrides
     if common != original:
         put_json('book.json', common)
     patch_entries = {}
-    if (manifest is not None and not upgrade
-            and original.get('root', '.') == '.' and original.get('structure', {}).get('readme', 'README.md') == 'README.md'):
-        if site.get('site_template') == 'seenical' and plugin_key == 'seenical' and not has_local_plugins:
-            legacy_layout = effective_layout if layout_path == 'site-layout.json' else None
-            patch_entries = repository_patch_v1(repository, parent, common, manifest, branch, legacy_layout)
-        elif layout_path == 'site-layout.json' and plugin_key == 'lanying-grow-ai' and len(current_languages) > 1:
-            workflow = repository.read('.github/workflows/build.yml', parent, optional=True)
-            if workflow:
-                patch_entries = layout_patch_v1(repository, parent, manifest, effective_layout, workflow)
+    if not upgrade:
+        patch_entries = repository_patches(repository, parent, branch, site, effective_layout, layout_path, manifest,
+                                           book=common, local_books=local_books)
     if before_publish:
         before_publish()
     return repository.commit(parent, entries, branch, upgrade_head, patch_entries=patch_entries)

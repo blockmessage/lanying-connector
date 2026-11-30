@@ -6,6 +6,7 @@ import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from contextlib import nullcontext
 from unittest import mock
 
@@ -311,6 +312,78 @@ class GrowAIPatchTest(unittest.TestCase):
         github.post.assert_not_called()
         github.patch.assert_not_called()
         repo.commit.assert_not_called()
+
+    def test_article_publication_keeps_template_patch_on_the_selected_branch(self):
+        grow = self.module
+        url = 'https://github.com/org/site'
+        site = {'site_id': 58, 'language': 'zh-hans', 'max_latest_num': 5, 'site_template': 'seenical',
+                'github_hosting': 'on', 'github_url': url, 'github_hosting_url': url}
+        run = {'status': 'success', 'task_id': 'task', 'zip_file': 'result.zip', 'article_language': 'en'}
+        redis = mock.Mock()
+        redis.lock.side_effect = lambda *args, **kwargs: nullcontext()
+        repo = mock.Mock()
+        repo.create_commit.return_value = ('patch', 'patch-tree')
+        repo.request.return_value = None  # target navigation pages do not exist yet
+        layout = grow.site_languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {'en': {}}}, 'zh-hans')
+        repo.json.return_value = None
+        repo.read.return_value = grow.site_languages.json_bytes({
+            'template': 'seenical', 'repository_version': 1, **{k: v for k, v in layout.items() if k != 'version'}})
+        github = mock.Mock()
+        github.RequestException = RuntimeError
+        def response(code, data):
+            obj = mock.Mock(status_code=code)
+            obj.json.return_value = data
+            return obj
+        github.get.side_effect = lambda path, **kwargs: response(200,
+            {'content': base64.b64encode(b'# Summary\n* [Home](README.md)\n')} if '/contents/en/SUMMARY.md' in path
+            else {'sha': 'base-tree'} if '/git/trees/' in path else {'object': {'sha': 'base'}})
+        github.post.return_value = response(201, {'sha': 'tip', 'number': 7, 'html_url': 'pr'})
+        github.patch.return_value = response(200, {})
+        with tempfile.NamedTemporaryFile(suffix='.zip') as archive, \
+                mock.patch.object(grow, 'get_task', return_value=task()), \
+                mock.patch.object(grow, 'get_task_run', return_value=run), \
+                mock.patch.object(grow, 'get_task_site_list', return_value=[site]), \
+                mock.patch.object(grow, 'get_github_org', return_value='org'), \
+                mock.patch.object(grow, 'get_github_token', return_value='fixture'), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_utils, 'get_temp_filename', return_value=archive.name, create=True), \
+                mock.patch.object(grow.lanying_file_storage, 'download', return_value={'result': 'ok'}, create=True), \
+                mock.patch.object(grow, 'update_task_run_field'), \
+                mock.patch.object(grow.site_languages, 'Repository', return_value=repo), \
+                mock.patch.object(grow.site_languages, 'repository_patches') as patches, \
+                mock.patch.object(grow, 'requests', github):
+            with zipfile.ZipFile(archive.name, 'w') as zipped:
+                zipped.writestr('article.md', '# Article')
+            for mode, preview, pending in [('branch', None, True), ('pull_request', None, True),
+                                           ('branch', 'preview-58', True), ('branch', None, False)]:
+                site['commit_type'] = mode
+                patches.return_value = {'book.json': grow.site_languages.entry('book.json', 'config')} if pending else {}
+                repo.create_commit.reset_mock()
+                github.reset_mock()
+                result = grow.do_deploy_task_run_internal('app', 'run', False, preview)
+                self.assertEqual('ok', result['result'])
+                patches.assert_called_with(repo, 'base', 'master', site, layout, 'seenical.json', mock.ANY)
+                self.assertEqual(int(pending), repo.create_commit.call_count)
+                posted = {c.args[0].split(url.replace('github.com', 'api.github.com/repos'))[-1]: c.kwargs['json']
+                          for c in github.post.call_args_list}
+                self.assertEqual(['patch' if pending else 'base'], posted['/git/commits']['parents'])
+                self.assertEqual('patch-tree' if pending else 'base-tree', posted['/git/trees']['base_tree'])
+                self.assertIn('en/articles/article.md', [item['path'] for item in posted['/git/trees']['tree']])
+                branch = result['data']['branch']
+                self.assertEqual('base', result['data']['base_commit_sha'])
+                self.assertTrue(github.patch.call_args.args[0].endswith('/refs/heads/' + branch))
+                if preview or mode == 'pull_request':
+                    self.assertNotEqual('master', branch)
+                    self.assertEqual('refs/heads/' + branch, posted['/git/refs']['ref'])
+                else:
+                    self.assertEqual('master', branch)
+                self.assertEqual(mode == 'pull_request', '/pulls' in posted)
+            github.reset_mock()
+            patches.side_effect = ValueError('repository read failed')
+            result = grow.do_deploy_task_run_internal('app', 'run', False, 'preview-58')
+            self.assertEqual('error', result['result'])
+            github.patch.assert_not_called()
+            self.assertFalse(any(c.args[0].endswith('/git/refs') for c in github.post.call_args_list))
 
     def test_repository_manifest_is_checked_only_for_owned_seenical_sites(self):
         grow = self.module

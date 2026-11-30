@@ -2309,9 +2309,10 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         language = ''
         reserved_directories = ()
         repository = site_languages.Repository(github_api_url, headers)
+        layout, layout_path, manifest = None, '', None
         if is_standard_hosted_site(site):
             try:
-                layout, _, _ = site_languages.read_site_layout(repository, commit_sha, site)
+                layout, layout_path, manifest = site_languages.read_site_layout(repository, commit_sha, site)
                 language = site_languages.release_language(layout, task_run, site['language'])
                 if language and language == layout.get('legacy_root_language'):
                     reserved_directories = layout['languages']
@@ -2362,16 +2363,6 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             return {'result': 'error', 'message': 'github SUMMARY.md not found'}
         file_info = response.json()
         summary_text = base64.b64decode(file_info['content']).decode('utf-8')
-        if preview_branch or commit_type == 'pull_request':
-            # 创建新分支
-            data = {
-                "ref": f"refs/heads/{new_branch}",
-                "sha": commit_sha
-            }
-            response = requests.post(f"{github_api_url}/git/refs", headers=headers, json=data)
-            if response.status_code != 201:
-                logging.info(f"github response | {response.content}")
-                return {'result': 'error', 'message': 'github create branch failed'}
         # 获取基础分支的树对象SHA
         response = requests.get(f"{github_api_url}/git/trees/{commit_sha}", headers=headers)
         if response.status_code != 200:
@@ -2480,6 +2471,19 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             "type": "blob",
             "sha": blob_sha
         })
+        # Build the patch on the same snapshot as the article. Move only the requested ref,
+        # after both commits exist, so preview/PR publication never patches the live branch.
+        article_parent = commit_sha
+        try:
+            patches = site_languages.repository_patches(repository, commit_sha, base_branch, site,
+                                                        layout, layout_path, manifest)
+            if patches:
+                if any(item['path'] in patches for item in tree):
+                    return {'result': 'error', 'message': 'Article files overlap site configuration.', 'retry': False}
+                article_parent, base_tree_sha = repository.create_commit(
+                    commit_sha, base_tree_sha, patches, site_languages.TEMPLATE_PATCH_MESSAGE)
+        except (ValueError, requests.RequestException) as error:
+            return {'result': 'error', 'message': str(error)}
         # 创建新的树对象
         data = {
             "base_tree": base_tree_sha,
@@ -2494,7 +2498,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         commit_message = f"Grow AI deploy: {task_run_id}"
         data = {
             "message": commit_message,
-            "parents": [commit_sha],
+            "parents": [article_parent],
             "tree": new_tree_sha
         }
         response = requests.post(f"{github_api_url}/git/commits", headers=headers, json=data)
@@ -2507,6 +2511,16 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             "sha": new_commit_sha
         }
         conversation_deletion.check_run(app_id, task_run_id)
+        if preview_branch or commit_type == 'pull_request':
+            # 创建新分支
+            branch_data = {
+                "ref": f"refs/heads/{new_branch}",
+                "sha": commit_sha
+            }
+            response = requests.post(f"{github_api_url}/git/refs", headers=headers, json=branch_data)
+            if response.status_code != 201:
+                logging.info(f"github response | {response.content}")
+                return {'result': 'error', 'message': 'github create branch failed'}
         redis.set(f'lanying_connector:grow_ai:commit_task:{app_id}:{new_commit_sha}', task_id)
         response = requests.patch(f"{github_api_url}/git/refs/heads/{new_branch}", headers=headers, json=data)
         if response.status_code != 200:
