@@ -539,11 +539,11 @@ def normalize(value, primary):
 
 def upgrade_digest(site):
     # Identify the proposed configuration even if an ordinary settings save intervenes.
-    fields = (*COPY_FIELDS, 'name', 'language', 'site_languages', 'canonical_link', 'icp_number',
+    fields = (*COPY_FIELDS, 'language', 'site_languages', 'canonical_link', 'icp_number',
               'google_token', 'baidu_token', 'github_base_dir', 'github_base_branch',
               'max_latest_num', 'commit_type', 'collaborator')
     payload = json.dumps({key: site.get(key, '') for key in fields}, sort_keys=True)
-    return hashlib.sha256(payload.encode()).hexdigest()
+    return 'v2:' + hashlib.sha256(payload.encode()).hexdigest()
 
 
 def layout_for(primary, settings, legacy_root=''):

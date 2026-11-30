@@ -941,6 +941,7 @@ class SiteLanguagesTest(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertNotEqual(digest, languages.upgrade_digest({**saved, field: 'changed'}))
         self.assertEqual(digest, languages.upgrade_digest({**saved, 'agent_tools_revision': 2}))
+        self.assertEqual(digest, languages.upgrade_digest({**saved, 'name': 'Renamed'}))
 
     def test_pending_upgrade_can_be_found_before_receipt_is_saved(self):
         repo = languages.Repository('https://api.github.test/repos/owner/site', {})

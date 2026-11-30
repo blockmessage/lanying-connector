@@ -548,7 +548,8 @@ class GrowAIPatchTest(unittest.TestCase):
         with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
                 mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')), \
                 mock.patch.object(languages, 'sync') as sync:
-            for _ in range(2):
+            for name in ('Original', 'Renamed'):
+                site['name'] = name
                 self.assertEqual({'upgrade_url': url}, grow.sync_hosted_languages(
                     site, site, allow_upgrade=True, before_publish=persist))
                 site.update(redis.hmset.call_args.args[1])
@@ -558,6 +559,33 @@ class GrowAIPatchTest(unittest.TestCase):
         self.assertEqual([mock.call('')] * 2, persist.call_args_list)
         repo.upgrade_is_open.assert_called_with(url)
         sync.assert_not_called()
+        repo.commit.assert_not_called()
+
+    def test_renamed_site_reuses_legacy_upgrade_pr_and_checks_its_proposal(self):
+        grow = self.module
+        url = 'https://github.test/org/site/pull/7'
+        site = {'app_id': 'app', 'site_id': 7, 'name': 'New name', 'commit_type': 'pull_request',
+                'language': 'zh-hans', 'site_languages': {'default_language': 'en', 'overrides': {'en': {}}},
+                'language_upgrade_url': url,
+                # Digest from the previous Connector for this proposal under "Original name".
+                'language_upgrade_digest': '9a9b82e645ecc2214e9e57d136470100332395f85c0045417d3bf2102c25559a'}
+        repo = mock.Mock()
+        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.json.return_value = repo.read.return_value = None
+        repo.upgrade_is_open.return_value = True
+        redis = mock.Mock()
+        redis.lock.side_effect = lambda *_a, **_kw: nullcontext()
+        redis.hget.return_value = json.dumps(grow.site_languages.book_sync_state(site))
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')):
+            self.assertEqual({'upgrade_url': url}, grow.sync_hosted_languages(site, site, allow_upgrade=True))
+            self.assertEqual(grow.site_languages.upgrade_digest(site), redis.hmset.call_args.args[1]['language_upgrade_digest'])
+            for field, value in [('collaborator', 'new-owner'), ('site_languages', {**site['site_languages'], 'default_language': 'zh-hans'})]:
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'existing language upgrade'):
+                    grow.sync_hosted_languages(site, {**site, field: value}, allow_upgrade=True)
+            redis.hget.return_value = json.dumps(grow.site_languages.book_sync_state({**site, 'title': 'Different proposal'}))
+            with self.assertRaisesRegex(ValueError, 'existing language upgrade'):
+                grow.sync_hosted_languages(site, site, allow_upgrade=True)
         repo.commit.assert_not_called()
 
     def test_closed_upgrade_pr_does_not_mark_canonical_as_synced(self):
@@ -711,8 +739,9 @@ class GrowAIPatchTest(unittest.TestCase):
             github_hosting='on', github_url='', github_token='', github_base_branch='master',
             baidu_token=None, name='Edited name')
         change = {'default_language': 'en', 'overrides': original['site_languages']['overrides']}
-        for language_payload in (change, None):
-            with self.subTest(language_payload=language_payload):
+        original['name'] = 'Renamed by another administrator'
+        for language_payload, seenical in ((change, True), (None, True), (change, False), (None, False)):
+            with self.subTest(language_payload=language_payload, seenical=seenical):
                 redis = mock.MagicMock()
                 pipe = redis.pipeline.return_value.__enter__.return_value
                 pipe.hget.return_value = b'4'
@@ -724,12 +753,17 @@ class GrowAIPatchTest(unittest.TestCase):
                         mock.patch.object(grow, 'enqueue_site_language_sync') as enqueue:
                     def verify_persisted(site):
                         self.assertEqual(5, site['agent_tools_revision'])
+                        self.assertEqual(original['name'] if seenical else 'Edited name', site['name'])
                         pipe.execute.assert_called_once()
                     enqueue.side_effect = verify_persisted
-                    self.assertEqual('ok', grow.configure_site('7', site_setting, language_payload)['result'])
+                    self.assertEqual('ok', grow.configure_site('7', site_setting, language_payload, adopt_seenical=seenical)['result'])
                     sync.assert_not_called()
                     enqueue.assert_called_once()
                     fields = pipe.hmset.call_args.args[1]
+                    if seenical:
+                        self.assertNotIn('name', fields)
+                    else:
+                        self.assertEqual('Edited name', fields['name'])
                     self.assertEqual('queued', fields['site_languages_sync_status'])
                     self.assertEqual('on', fields['site_languages_sync_pending'])
                     if language_payload is None:

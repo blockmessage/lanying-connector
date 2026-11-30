@@ -4494,6 +4494,9 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
         return {'result': 'error', 'message': 'The site is being initialized. Save its settings again shortly.'}
     redis = lanying_redis.get_redis_connection()
     fields = site_setting.to_hmset_fields()
+    if adopt_seenical:
+        # Only the separate rename request writes the Seenical management name.
+        fields.pop('name', None)
     fields['update_time'] = now
     if site_setting.baidu_token is None:
         del fields['baidu_token']
@@ -4814,26 +4817,25 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                           if old_site.get('site_languages_sync_pending') == 'on' else '')
             use_pr = site.get('commit_type') == 'pull_request'
             digest = site_languages.upgrade_digest(site)
-            saved_digest = old_site.get('language_upgrade_digest')
+            saved_digest = old_site.get('language_upgrade_digest') or ''
+            saved_url = old_site.get('language_upgrade_url')
+            matches = digest == saved_digest
+            if (saved_head or saved_url) and not saved_digest.startswith('v2:'):
+                # Legacy digests included the name. Check the persisted settings and PR snapshot instead.
+                proposed = redis.hget(site_key, 'language_upgrade_sync_state')
+                matches = (digest == site_languages.upgrade_digest(old_site)
+                           and (not proposed or json.loads(proposed) == site_languages.book_sync_state(site)))
             if saved_head:
                 upgrade_url = repository.open_upgrade(saved_head, branch)
-                if upgrade_url or (use_pr and digest == saved_digest):
+                if upgrade_url or (use_pr and matches):
                     upgrade_head = saved_head
-            saved_url = old_site.get('language_upgrade_url')
             if not upgrade_url and saved_url and repository.upgrade_is_open(saved_url):
                 upgrade_url = saved_url
-            if upgrade_url:
-                matches = digest == saved_digest
-                if not saved_digest:
-                    # Older completed requests kept the proposed book state and PR URL.
-                    proposed = redis.hget(site_key, 'language_upgrade_sync_state')
-                    matches = (digest == site_languages.upgrade_digest(old_site)
-                               and (not proposed or json.loads(proposed) == site_languages.book_sync_state(site)))
-                if not matches:
-                    if upgrade_url != saved_url:
-                        update_site_field(site['app_id'], site['site_id'], 'language_upgrade_url', upgrade_url)
-                    raise ValueError('Close the existing language upgrade before changing its settings.')
-            elif use_pr and not upgrade_head:
+            if upgrade_url and not matches:
+                if upgrade_url != saved_url:
+                    update_site_field(site['app_id'], site['site_id'], 'language_upgrade_url', upgrade_url)
+                raise ValueError('Close the existing language upgrade before changing its settings.')
+            if not upgrade_url and use_pr and not upgrade_head:
                 upgrade_head = 'seenical-language-upgrade-' + uuid.uuid4().hex[:12]
         elif layout.get('version') != 2:
             if allow_upgrade:
