@@ -1151,6 +1151,11 @@ def _site_update(app_id, arguments, request_info):
         if 'language' in normalized and (old_site.get('site_languages_enabled') or old_site.get('site_languages')
                                          or old_site.get('site_language_seed_pending') == 'on'):
             normalized['language'] = old_site['language']
+        if request_info.get('adopt_seenical') and set(normalized) == {'name'}:
+            # The Console management name is independent of the repository and its sync revision.
+            redis.hset(key, 'name', normalized['name'])
+            return {'result': 'ok', 'data': {
+                'id': site_id, 'changed_fields': ['name'], 'resource': _safe_site({**old_site, **normalized})}}
         if normalized.get('language', old_site.get('language', 'zh-hans')) not in LANGUAGES:
             return {'result': 'error', 'message': 'language has an invalid value'}
         if normalized.get('commit_type', old_site.get('commit_type', 'branch')) not in ['branch', 'pull_request']:

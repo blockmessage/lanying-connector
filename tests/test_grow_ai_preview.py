@@ -161,6 +161,31 @@ class GrowAIPreviewTest(unittest.TestCase):
             call('app', 'run', 'failed')
         ], notify.call_args_list)
 
+    def test_seenical_rename_only_writes_name_and_preserves_sync(self):
+        app = self.create_grow_ai_app()
+        redis = MagicMock()
+        data = {'app_id': 'app', 'site_id': '7', 'name': 'Old', 'agent_tools_revision': '4',
+                'site_languages_adopt_revision': '4', 'site_languages_sync_queued_at': 123}
+        key = lanying_grow_ai.get_site_key('app', '7')
+        with patch.object(grow_ai_service, 'check_access_token_valid', return_value=True), \
+                patch.object(lanying_grow_ai, 'get_site', return_value=data), \
+                patch.object(lanying_grow_ai.lanying_redis, 'get_redis_connection', return_value=redis), \
+                patch.object(lanying_grow_ai, 'maybe_sync_to_github') as submit, \
+                patch.object(lanying_grow_ai, 'sync_hosted_languages', return_value={}) as sync:
+            for status in ('', 'queued', 'failed'):
+                with self.subTest(status=status):
+                    data['site_languages_sync_status'] = status
+                    redis.reset_mock()
+                    response = app.test_client().post('/service/grow_ai/configure_site', json={
+                        'site_template': 'seenical', 'app_id': 'app', 'site_id': '7', 'name': 'New'})
+                    self.assertEqual(200, response.get_json()['code'])
+                    self.assertEqual([call.hset(key, 'name', 'New')], redis.method_calls)
+                    submit.assert_not_called()
+                    sync.assert_not_called()
+            data['site_languages_sync_status'] = 'queued'
+            lanying_grow_ai.sync_queued_site_languages('app', '7')
+            sync.assert_called_once_with(data, data, queued=True, adopt_seenical=True)
+
     def test_hosted_language_save_preserves_omitted_credentials(self):
         app = self.create_grow_ai_app()
         settings = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'type': 'gitbook',
