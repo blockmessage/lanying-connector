@@ -31,7 +31,7 @@ class SiteLanguagesTest(unittest.TestCase):
         languages.sync(repo, 'main', '', 'head', current, new_site, lambda s, b, c: b, None,
                        previous=languages.book_sync_state(site), manifest=manifest, layout_path=path)
         plugin_patch = repo.commit.call_args.kwargs['patch_entries']
-        self.assertEqual({'book.json'}, set(plugin_patch))
+        self.assertEqual({'book.json', 'seenical.json'}, set(plugin_patch))
         books['book.json'] = json.loads(plugin_patch['book.json']['sha'])
         self.assertEqual(['seenical@^1.0.2'], books['book.json']['plugins'])
         entries = repo.commit.call_args.args[1]
@@ -41,17 +41,22 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertNotIn('version', updated)
         self.assertEqual('seenical', updated['template'])
         self.assertEqual(1, updated['repository_version'])
-        with patch.object(languages, 'read_repository_manifest', return_value=updated):
+        stamped = json.loads(plugin_patch['seenical.json']['sha'])
+        self.assertEqual({**updated, 'patch_level': 1}, stamped)
+        with patch.object(languages, 'read_repository_manifest', return_value=stamped):
             current, path, _ = languages.read_site_layout(repo, 'head', site)
         languages.sync(repo, 'main', '', 'head', current, new_site, lambda s, b, c: b, None,
-                       previous=languages.book_sync_state(new_site), manifest=updated, layout_path=path)
+                       previous=languages.book_sync_state(new_site), manifest=stamped, layout_path=path)
         self.assertEqual({}, repo.commit.call_args.args[1])
         self.assertEqual({}, repo.commit.call_args.kwargs['patch_entries'])
         self.assertEqual('/', current['languages']['en']['public_path'])
         self.assertEqual('zh-hans', languages.release_language(current, {'article_language': 'zh-hans'}, 'en'))
         books['site-layout.json'] = layout
-        with patch.object(languages, 'read_repository_manifest', return_value=updated):
-            self.assertEqual((layout, 'site-layout.json', updated), languages.read_site_layout(repo, 'head', site))
+        with patch.object(languages, 'read_repository_manifest', return_value=stamped):
+            effective, path, loaded = languages.read_site_layout(repo, 'head', site)
+        self.assertEqual((layout, 'site-layout.json', stamped), (effective, path, loaded))
+        self.assertEqual('zh-hans', effective['default_language'])
+        self.assertEqual('en', stamped['default_language'])
 
     def test_patch_only_replaces_the_known_deployment_workflow(self):
         path = '.github/workflows/build.yml'
@@ -131,7 +136,7 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual('Original title', json.loads(settings['zh-hans/book.json'])['title'])
         self.assertEqual(b'/private\n/seenical.json\n', upgrade['.bookignore'])
         expected_layout = {key: value for key, value in layout.items() if key != 'version'}
-        self.assertEqual({'template': 'seenical', 'repository_version': 1, **expected_layout},
+        self.assertEqual({'template': 'seenical', 'repository_version': 1, 'patch_level': 1, **expected_layout},
                          json.loads(upgrade['seenical.json']))
         self.assertIsNone(upgrade['site-layout.json'])
         self.assertEqual(b'old renderer\ndef main():\ncombined reader', upgrade[script_path])
@@ -166,7 +171,7 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual('en', migrated['default_language'])
         self.assertEqual('/', migrated['languages']['en']['public_path'])
         self.assertEqual({k: v for k, v in configured_layout.items() if k != 'version'},
-                         {k: v for k, v in migrated.items() if k not in ('repository_version', 'template')})
+                         {k: v for k, v in migrated.items() if k not in ('repository_version', 'patch_level', 'template')})
 
     @patch.object(languages, 'COMBINED_LAYOUT_BUILDER', hashlib.sha256(b'combined reader').hexdigest())
     @patch.object(languages, 'TEMPLATE_MAKEFILE_SHA256', hashlib.sha256(b'make').hexdigest())
@@ -199,10 +204,45 @@ class SiteLanguagesTest(unittest.TestCase):
             migrated = languages.repository_patches(repo, 'head', 'main', site, layout, 'seenical.json',
                                                     {'template': 'seenical', 'repository_version': 1},
                                                     book={'plugins': ['seenical@file:custom']}, local_books={})
-            self.assertEqual({workflow_path}, set(migrated))
+            self.assertEqual({workflow_path, 'seenical.json'}, set(migrated))
+            stamped = json.loads(migrated['seenical.json']['sha'])
+            repo.read.reset_mock()
+            repo.json.reset_mock()
+            repo.json.return_value = {'plugins': ['seenical@file:custom']}
+            self.assertEqual({}, languages.repository_patches(repo, 'next', 'main', site, layout, 'seenical.json', stamped))
+            repo.read.assert_not_called()
+            repo.json.assert_called_once_with('book.json', 'next')
         for path in ('scripts/language_layout.py', 'Makefile', '.github/workflows/build.yml'):
             with self.subTest(path=path), patch.dict(files, {path: b'custom build using site-layout.json'}):
                 self.assertEqual({}, run_patch(book))
+
+    def test_removing_locale_plugin_override_upgrades_official_pin_on_save_or_publication(self):
+        site = {'site_template': 'seenical', 'language': 'zh-hans'}
+        layout = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}}, 'zh-hans')
+        repo = Mock()
+        repo.blob.side_effect = lambda data: data
+        # Settings saves pass the edited books. Article publication reads them from the commit.
+        for save, pin in ((True, 'seenical@1.0.0'), (False, 'seenical@1.0.1')):
+            with self.subTest(save=save):
+                books = {'book.json': {'plugins': ['other', pin]}, 'zh-hans/book.json': {'plugins': ['custom']}}
+                repo.json.side_effect = lambda path, *args, **kw: books[path]
+                repo.read.return_value = None
+                def patches(manifest):
+                    inputs = {'book': books['book.json'], 'local_books': {'zh-hans': books['zh-hans/book.json']}} if save else {}
+                    return languages.repository_patches(repo, 'head', 'main', site, layout, 'seenical.json', manifest, **inputs)
+                initial = patches({'template': 'seenical', 'repository_version': 1})
+                self.assertEqual({'seenical.json'}, set(initial))
+                stamped = json.loads(initial['seenical.json']['sha'])
+                self.assertEqual(1, stamped['patch_level'])
+                repo.read.reset_mock()
+                self.assertEqual({}, patches(stamped))
+                del books['zh-hans/book.json']['plugins']
+                changes = patches(stamped)
+                self.assertEqual({'book.json'}, set(changes))
+                books['book.json'] = json.loads(changes['book.json']['sha'])
+                self.assertEqual(['other', languages.SEENICAL_PLUGIN], books['book.json']['plugins'])
+                self.assertEqual({}, patches(stamped))
+                repo.read.assert_not_called()
 
     def test_migrated_site_repairs_selector_once_without_overwriting_custom_configuration(self):
         site = {'site_template': 'seenical', 'language': 'zh-hans'}
@@ -216,9 +256,10 @@ class SiteLanguagesTest(unittest.TestCase):
         set_repository_files(repo, files)
         repo.blob.side_effect = lambda data: data
         repo.json.side_effect = lambda name, *args, **kw: json.loads(files[name]) if name in files else None
+        files['seenical.json'] = b'{"template":"seenical","repository_version":1,"patch_level":1}'
         def patch_site():
             return languages.repository_patches(repo, 'head', 'master', site, layout, 'seenical.json',
-                                                {'template': 'seenical', 'repository_version': 1})
+                                                json.loads(files['seenical.json']))
         with patch.object(languages, 'FLOATING_NAVIGATION', hashlib.sha256(navigation).hexdigest()):
             for overrides in ({'plugins': ['-versions-select']},
                               {'pluginsConfig': {'versions': {'type': 'branches'}}},
@@ -233,8 +274,16 @@ class SiteLanguagesTest(unittest.TestCase):
                 with self.subTest(custom=custom), patch.dict(files, {
                         'scripts/language_layout.py': script.replace(languages.FLOATING_CALL, custom)}):
                     self.assertEqual({}, patch_site())
+            # GitHub returns the subtree SHA for the current snapshot and the post-patch tree.
+            def tree_request(method, path, **kwargs):
+                if method == 'POST':
+                    self.assertEqual('language_layout.py', kwargs['json']['tree'][0]['path'])
+                    return {'sha': 'patched-scripts'}
+                tree_sha = 'original-scripts' if files['scripts/language_layout.py'] == script else 'patched-scripts'
+                return {'tree': [{'path': 'scripts', 'type': 'tree', 'sha': tree_sha}]}
+            repo.request.side_effect = tree_request
             changes = patch_site()
-            self.assertEqual({'book.json', 'zh-hans/book.json', 'en/book.json', 'scripts/language_layout.py'}, set(changes))
+            self.assertEqual({'book.json', 'zh-hans/book.json', 'en/book.json', 'scripts/language_layout.py', 'seenical.json'}, set(changes))
             files.update({path: entry['sha'] for path, entry in changes.items()})
             self.assertEqual(['seenical@file:custom', languages.SELECTOR_PLUGIN], json.loads(files['book.json'])['plugins'])
             patched = files['scripts/language_layout.py']
@@ -244,8 +293,21 @@ class SiteLanguagesTest(unittest.TestCase):
             self.assertEqual('My EN', json.loads(files['en/book.json'])['title'])
             self.assertEqual(['/', '/en/'], [x['value'] for x in json.loads(files['en/book.json'])['pluginsConfig']['versions']['options']])
             repo.blob.reset_mock()
+            repo.read.reset_mock()
             self.assertEqual({}, patch_site())
             repo.blob.assert_not_called()
+            repo.read.assert_not_called()
+            files['en/book.json'] = json.dumps({**json.loads(files['en/book.json']), 'title': 'New copy'}).encode()
+            self.assertEqual({}, patch_site())
+            repo.read.assert_not_called()
+            # Restoring the old script alone or removing only the plugin triggers a recheck.
+            with patch.dict(files, {'scripts/language_layout.py': script}):
+                self.assertIn('scripts/language_layout.py', patch_site())
+            book = json.loads(files['book.json'])
+            book['plugins'].remove(languages.SELECTOR_PLUGIN)
+            with patch.dict(files, {'book.json': json.dumps(book).encode()}):
+                self.assertIn('book.json', patch_site())
+            self.assertTrue(all(c.args[0] == 'scripts/language_layout.py' for c in repo.read.call_args_list))
 
     @patch.object(languages, 'COMBINED_LAYOUT_BUILDER', hashlib.sha256(b'combined reader').hexdigest())
     @patch.object(languages, 'TEMPLATE_MAKEFILE_SHA256', hashlib.sha256(b'make').hexdigest())
@@ -302,7 +364,9 @@ class SiteLanguagesTest(unittest.TestCase):
         repo = Mock()
         for raw in (b'not json', b'null', b'{}', b'{"repository_version": true}', b'{"repository_version": -1}',
                     b'{"template": "seenical", "repository_version": 2}', b'{"repository_version": 1}',
-                    b'{"template": "other", "repository_version": 0}'):
+                    b'{"template": "other", "repository_version": 0}',
+                    b'{"template":"seenical","repository_version":1,"patch_level":-1}',
+                    b'{"template":"seenical","repository_version":1,"patch_level":true}'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 repo.read.return_value = raw
                 languages.read_repository_manifest(repo, 'head')

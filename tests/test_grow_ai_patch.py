@@ -362,7 +362,8 @@ class GrowAIPatchTest(unittest.TestCase):
                 github.reset_mock()
                 result = grow.do_deploy_task_run_internal('app', 'run', False, preview)
                 self.assertEqual('ok', result['result'])
-                patches.assert_called_with(repo, 'base', 'master', site, layout, 'seenical.json', mock.ANY)
+                patches.assert_called_with(repo, 'base', 'master', site, layout, 'seenical.json', mock.ANY,
+                                           root_tree={'sha': 'base-tree'})
                 self.assertEqual(int(pending), repo.create_commit.call_count)
                 posted = {c.args[0].split(url.replace('github.com', 'api.github.com/repos'))[-1]: c.kwargs['json']
                           for c in github.post.call_args_list}

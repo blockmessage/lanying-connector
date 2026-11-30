@@ -14,6 +14,7 @@ from urllib.parse import quote, unquote, urlsplit
 import requests
 
 REPOSITORY_VERSION = 1
+PATCH_LEVEL = 1
 TEMPLATE_PATCH_MESSAGE = 'Update Seenical site template'
 SEENICAL_PLUGIN = 'seenical@^1.0.2'
 LANGUAGES = {'zh-hans': '简体中文', 'en': 'English'}
@@ -86,6 +87,9 @@ def read_repository_manifest(repository, parent):
     version = manifest.get('repository_version') if isinstance(manifest, dict) else None
     if type(version) is not int or version < 0:
         raise ValueError('Invalid repository_version in seenical.json.')
+    level = manifest.get('patch_level', 0)
+    if type(level) is not int or level < 0:
+        raise ValueError('Invalid patch_level in seenical.json.')
     if manifest.get('template') != 'seenical':
         raise ValueError('Expected template "seenical" in seenical.json.')
     if version > REPOSITORY_VERSION:
@@ -94,6 +98,7 @@ def read_repository_manifest(repository, parent):
 
 
 def read_site_layout(repository, parent, site):
+    # The template builder also reads site-layout.json first when both files exist.
     legacy = repository.json('site-layout.json', parent, optional=True)
     manifest = None
     if site.get('site_template') == 'seenical':
@@ -154,7 +159,7 @@ def layout_patch_v1(repository, parent, manifest, layout, workflow, script, *, u
         logging.info('Skipping repository patch 1: nonstandard layout build.')
         return {}
     fields = {key: value for key, value in layout.items() if key != 'version'}
-    if {'template', 'repository_version'} & fields.keys() or any(
+    if {'template', 'repository_version', 'patch_level', 'language_selector_signature'} & fields.keys() or any(
             fields[key] != manifest[key] for key in fields.keys() & manifest.keys()):
         logging.info('Skipping repository patch 1: conflicting layout and manifest fields.')
         return {}
@@ -256,9 +261,23 @@ def patch_language_selector(book, local_books, layout, primary, script, changes)
             changes[f'{code}/book.json'] = json_bytes({**local, 'pluginsConfig': updated_config})
 
 
-def repository_patches(repository, parent, branch, site, layout, layout_path, manifest, *, book=None, local_books=None):
+def selector_signature(scripts_tree, layout, primary, book, local_books):
+    # Article files, localized titles and other copy do not affect the language selector.
+    def config(book):
+        return [book.get('plugins'), book.get('pluginsConfig', {}).get('versions')]
+    inputs = [scripts_tree, primary, layout['default_language'], layout.get('legacy_root_language'),
+              config(book), [(code, config(local_books[code])) for code in layout['languages']]]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def repository_patches(repository, parent, branch, site, layout, layout_path, manifest, *,
+                       book=None, local_books=None, root_tree=None):
     """Inspect the effective repository files for this save or publication, without moving any ref."""
     if manifest is None or not layout or layout.get('version') != 2:
+        return {}
+    level = manifest.get('patch_level', 0)
+    multilingual = len(layout['languages']) > 1
+    if level > PATCH_LEVEL:
         return {}
     if book is None:
         book = repository.json('book.json', parent)
@@ -266,35 +285,76 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
         return {}
     seenical = site.get('site_template') == 'seenical' and site_plugin_key(book) != 'lanying-grow-ai'
     legacy = layout_path == 'site-layout.json'
-    if not seenical and not (legacy and len(layout['languages']) > 1 and site_plugin_key(book) == 'lanying-grow-ai'):
+    if not seenical and not (legacy and multilingual and site_plugin_key(book) == 'lanying-grow-ai'):
         return {}
 
-    workflow = repository.read('.github/workflows/build.yml', parent, optional=True) or b''
+    footer = [p for p in book.get('plugins', []) if p.split('@', 1)[0].lstrip('-') in ('seenical', 'lanying-grow-ai')]
+    upgrade_footer = seenical and footer in (['seenical@1.0.0'], ['seenical@1.0.1'])
+    if level == PATCH_LEVEL and not multilingual and not upgrade_footer:
+        return {}
+
     script_path = 'scripts/language_layout.py'
-    script = repository.read(script_path, parent, optional=True) or b''
+    script = None
     changes = {}
-    if legacy and (seenical or workflow):
-        changes = layout_patch_v1(repository, parent, manifest, layout, workflow, script, upgrade_builder=seenical)
-    if seenical:
-        updated_workflow = updated_deployment_workflow(repository, workflow, branch)
-        if updated_workflow is not None:
-            changes['.github/workflows/build.yml'] = updated_workflow
-        if local_books is None:
-            local_books = {code: repository.json(f'{code}/book.json', parent, optional=True) or {}
-                           for code in layout['languages']}
-        if not any('plugins' in local for local in local_books.values()):
-            updated = copy.deepcopy(book)
-            plugins = updated.get('plugins', [])
-            footer = [p for p in plugins if p.split('@', 1)[0].lstrip('-') in ('seenical', 'lanying-grow-ai')]
-            if footer in (['seenical@1.0.0'], ['seenical@1.0.1']):
-                plugins[plugins.index(footer[0])] = SEENICAL_PLUGIN
+    entries = {}
+    updated_manifest = manifest.copy()
+    updated = copy.deepcopy(book)
+    if seenical and local_books is None:
+        local_books = {code: repository.json(f'{code}/book.json', parent, optional=True) or {}
+                       for code in layout['languages']}
+    managed_plugins = seenical and not any('plugins' in local for local in local_books.values())
+
+    if level < 1:
+        workflow = repository.read('.github/workflows/build.yml', parent, optional=True) or b''
+        if legacy and (seenical or workflow):
+            script = repository.read(script_path, parent, optional=True) or b''
+            changes = layout_patch_v1(repository, parent, manifest, layout, workflow, script, upgrade_builder=seenical)
+            if 'seenical.json' in changes:
+                updated_manifest = json.loads(changes['seenical.json'])
+        if seenical:
+            updated_workflow = updated_deployment_workflow(repository, workflow, branch)
+            if updated_workflow is not None:
+                changes['.github/workflows/build.yml'] = updated_workflow
+            # A custom/unmigrated legacy layout stays eligible on the next save.
+            if not legacy or 'seenical.json' in changes:
+                updated_manifest['patch_level'] = 1
+
+    # Removing a language override can reactivate an old root plugin at any patch level we support.
+    if managed_plugins and upgrade_footer:
+        plugins = updated['plugins']
+        plugins[plugins.index(footer[0])] = SEENICAL_PLUGIN
+
+    if managed_plugins and multilingual:
+        if root_tree is None:
+            root_tree = repository.request('GET', f'git/trees/{parent}')
+        scripts_tree = next((item['sha'] for item in root_tree['tree']
+                             if item['path'] == 'scripts' and item['type'] == 'tree'), None)
+        signature = selector_signature(scripts_tree, layout, site['language'], updated, local_books)
+        if (not scripts_tree or script_path in changes or
+                signature != manifest.get('language_selector_signature')):
+            if script is None:
+                script = repository.read(script_path, parent, optional=True) or b''
             patch_language_selector(updated, local_books, layout, site['language'], changes.get(script_path, script), changes)
-            if updated != book:
-                changes['book.json'] = json_bytes(updated)
-        else:
-            logging.info('Preserving language-specific plugin declarations.')
-    return {path: entry(path, repository.blob(content) if content is not None else None)
-            for path, content in changes.items()}
+            if scripts_tree and updated_manifest.get('patch_level') == PATCH_LEVEL:
+                if script_path in changes:
+                    # This subtree SHA must describe the patched commit, not the input commit.
+                    script_sha = repository.blob(changes.pop(script_path))
+                    entries[script_path] = entry(script_path, script_sha)
+                    scripts_tree = repository.request('POST', 'git/trees', json={
+                        'base_tree': scripts_tree, 'tree': [entry('language_layout.py', script_sha)]})['sha']
+                final_books = dict(local_books)
+                for code in final_books:
+                    if f'{code}/book.json' in changes:
+                        final_books[code] = json.loads(changes[f'{code}/book.json'])
+                updated_manifest['language_selector_signature'] = selector_signature(
+                    scripts_tree, layout, site['language'], updated, final_books)
+    if updated != book:
+        changes['book.json'] = json_bytes(updated)
+    if updated_manifest != manifest:
+        changes['seenical.json'] = json_bytes(updated_manifest)
+    for path, content in changes.items():
+        entries[path] = entry(path, repository.blob(content) if content is not None else None)
+    return entries
 
 
 def site_plugin_key(book):
@@ -776,7 +836,8 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     effective_layout = {**(current or {}), **layout}
     if current != effective_layout:
         if layout_path == 'seenical.json':
-            put_json(layout_path, {**manifest, **{key: value for key, value in layout.items() if key != 'version'}})
+            manifest = {**manifest, **{key: value for key, value in layout.items() if key != 'version'}}
+            put_json(layout_path, manifest)
         else:
             put_json(layout_path, effective_layout)
     if not current or current_languages.keys() != layout['languages'].keys():

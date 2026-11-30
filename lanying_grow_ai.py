@@ -2368,7 +2368,8 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github get sha failed'}
-        base_tree_sha = response.json()["sha"]
+        root_tree = response.json()
+        base_tree_sha = root_tree["sha"]
         tree = []
         summary_link_list = []
         with zipfile.ZipFile(zip_filename, 'r') as zip_ref:
@@ -2476,7 +2477,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         article_parent = commit_sha
         try:
             patches = site_languages.repository_patches(repository, commit_sha, base_branch, site,
-                                                        layout, layout_path, manifest)
+                                                        layout, layout_path, manifest, root_tree=root_tree)
             if patches:
                 if any(item['path'] in patches for item in tree):
                     return {'result': 'error', 'message': 'Article files overlap site configuration.', 'retry': False}
