@@ -94,14 +94,14 @@ class SiteLanguagesTest(unittest.TestCase):
     def test_patch_only_replaces_the_known_deployment_workflow(self):
         path = '.github/workflows/build.yml'
         old = b'push:\n      - master\npull_request:\n      - master\nold callback\n'
-        new = old.replace(b'old callback', b'wait for deployment')
+        new = old.replace(b'old callback', b'deployment request submitted')
         repo = Mock()
         with patch.object(languages, 'LEGACY_WORKFLOW_SHA256', hashlib.sha256(old).hexdigest()), \
                 patch.object(languages, 'Repository') as official:
             official.return_value.request.return_value = {'content': base64.b64encode(new)}
             updated = languages.updated_deployment_workflow(repo, old.replace(b'master', b'main'), 'main')
             official.return_value.request.assert_called_once_with(
-                'GET', f'git/blobs/{languages.CONNECTOR_WAIT_WORKFLOW_BLOB}', missing_ok=True)
+                'GET', f'git/blobs/{languages.SUBMIT_WORKFLOW_BLOB}', missing_ok=True)
             self.assertEqual(new.replace(b'master', b'main'), updated)
             for content in (new, old + b'custom step', old.replace(b'master', b'main', 1), None):
                 self.assertIsNone(languages.updated_deployment_workflow(repo, content, 'main'))
@@ -120,7 +120,7 @@ class SiteLanguagesTest(unittest.TestCase):
             repo.read.return_value = b'old wait'
             template.return_value.request.return_value = None
             self.assertEqual({}, apply())
-            template.return_value.request.return_value = {'content': base64.b64encode(b'connector wait')}
+            template.return_value.request.return_value = {'content': base64.b64encode(b'submission accepted')}
             updated = apply()
             self.assertEqual({path}, set(updated))
             repo.read.return_value = updated[path]['sha']
@@ -253,9 +253,9 @@ class SiteLanguagesTest(unittest.TestCase):
         with patch.dict(files, {workflow_path: b'old build'}), \
                 patch.object(languages, 'LEGACY_WORKFLOW_SHA256', hashlib.sha256(b'old build').hexdigest()), \
                 patch.object(languages, 'Repository') as official:
-            official.return_value.request.return_value = {'content': base64.b64encode(b'wait for deployment')}
+            official.return_value.request.return_value = {'content': base64.b64encode(b'deployment request submitted')}
             changes = run_patch(book)
-            self.assertEqual(b'wait for deployment', changes[workflow_path]['sha'])
+            self.assertEqual(b'deployment request submitted', changes[workflow_path]['sha'])
             self.assertEqual({'seenical.json', 'site-layout.json', workflow_path}, set(changes))
             migrated = languages.repository_patches(repo, 'head', 'main', site, layout, 'seenical.json',
                                                     {'template': 'seenical', 'repository_version': 1},

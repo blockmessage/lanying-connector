@@ -49,7 +49,9 @@ GITHUB_WAIT_WORKFLOW_SHA256 = '77b689a22915a53587eb1d50b42c6689d9defd4bb31d5ab39
 # Immutable file object from seenical-gitbook, independent of the template branch tip.
 CONNECTOR_WAIT_WORKFLOW_SHA256 = '6aebd29f63297cb83d24259c4f763bd7daeb3fc64006a754728786d2e2b37ab4'
 QUEUED_WAIT_WORKFLOW_SHA256 = '89b580d066372ffdd11dd742243dc9a58cbc295e990733f25ecacfc27a9529f9'
-CONNECTOR_WAIT_WORKFLOW_BLOB = '76132091830feb329bbb82edb52d86e53c45fdf8'
+LONG_WAIT_WORKFLOW_SHA256 = 'f59e594889807f1d41e50ca1ae704bbd4af70c3d1360045e0ab7935eeca3525a'
+SUBMIT_ONLY_WORKFLOW_SHA256 = '910fb9c040671e341d87f18e06558745b711f39e445dff83d43d999985744aca'
+SUBMIT_WORKFLOW_BLOB = 'a30e95a81b642ad6c9f698e0004c3767df4ebecd'
 COMBINED_LAYOUT_REF = '6b9463cc777603edf4577b4406d2d594f81fb307'
 # The three official pre-manifest builders share main(), but render different public URLs.
 LEGACY_LAYOUT_BUILDERS = {
@@ -199,10 +201,11 @@ def updated_deployment_workflow(repository, workflow, branch):
     if normalized != workflow and normalized.replace(master_trigger, site_trigger, 2) != workflow:
         return
     if hashlib.sha256(normalized).hexdigest() not in (LEGACY_WORKFLOW_SHA256, GITHUB_WAIT_WORKFLOW_SHA256,
-                                                       CONNECTOR_WAIT_WORKFLOW_SHA256, QUEUED_WAIT_WORKFLOW_SHA256):
+                                                       CONNECTOR_WAIT_WORKFLOW_SHA256, QUEUED_WAIT_WORKFLOW_SHA256,
+                                                       LONG_WAIT_WORKFLOW_SHA256, SUBMIT_ONLY_WORKFLOW_SHA256):
         return
     blob = Repository(TEMPLATE_API, repository.headers).request(
-        'GET', f'git/blobs/{CONNECTOR_WAIT_WORKFLOW_BLOB}', missing_ok=True)
+        'GET', f'git/blobs/{SUBMIT_WORKFLOW_BLOB}', missing_ok=True)
     if blob is None:
         # Connector can be deployed before the new template. Recheck on the next sync.
         return

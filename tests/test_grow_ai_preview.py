@@ -24,11 +24,13 @@ class GrowAIPreviewTest(unittest.TestCase):
     def test_deployment_status_is_read_only_and_uncached(self):
         client = self.create_grow_ai_app().test_client()
         path = '/grow_ai/deployment_status/' + 'a' * 32
-        with patch.object(lanying_grow_ai, 'get_deployment_status', side_effect=['pending', 'succeeded', None]):
+        with patch.object(lanying_grow_ai, 'get_deployment_status', side_effect=['pending', 'succeeded', 'superseded', None]):
             for state in ('pending', 'succeeded'):
                 response = client.get(path)
                 self.assertEqual({'code': 200, 'data': {'status': state}}, response.get_json())
                 self.assertEqual('no-store', response.headers['Cache-Control'])
+            self.assertEqual({'status': 'failed', 'outcome': 'superseded', 'message': '已被更新的部署替代'},
+                             client.get(path).get_json()['data'])
             self.assertEqual(404, client.get(path).status_code)
             self.assertEqual(405, client.post(path).status_code)
         with patch.object(lanying_grow_ai, 'get_deployment_status', side_effect=lanying_grow_ai.requests.Timeout):

@@ -1936,11 +1936,10 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     conversation_deletion.check_run(app_id, task_run_id)
     site_list = get_auto_deploy_site_list(app_id, task_id)
     if site_list:
-        from lanying_tasks import grow_ai_deply_task_run
-        update_task_run_field(app_id, task_run_id, "deploy_status", "pending")
         site_id = str(site_list[0]['site_id'])
-        grow_ai_deply_task_run.apply_async(args=[app_id, task_run_id],
-                                           kwargs={'auto_upgrade_site_id': site_id}, countdown=5)
+        update_task_run_field(app_id, task_run_id, 'publication_site_id', site_id)
+        enqueue_task_run_publication(app_id, task_run_id, [app_id, task_run_id],
+                                     kwargs={'auto_upgrade_site_id': site_id}, countdown=5)
     return {'result': 'ok'}
 
 
@@ -2097,6 +2096,19 @@ def get_task_result_list(app_id, task_id, limit=50, cursor=''):
         'data': {'list': results, 'has_more': False, 'next': ''}
     }
 
+def enqueue_task_run_publication(app_id, task_run_id, args, **options):
+    from lanying_tasks import grow_ai_deply_task_run
+    # A reader can see the accepted state as soon as the broker receives the task.
+    update_task_run_field(app_id, task_run_id, 'publication_requested_at', int(time.time()))
+    update_task_run_field(app_id, task_run_id, 'deploy_status', 'pending')
+    try:
+        grow_ai_deply_task_run.apply_async(args=args, **options)
+    except Exception:
+        update_task_run_field(app_id, task_run_id, 'deploy_error_message', 'Could not queue publication.')
+        update_task_run_field(app_id, task_run_id, 'deploy_status', 'error')
+        raise
+
+
 @conversation_deletion.guarded('run')
 def deploy_task_run(app_id, task_run_id, adopt_seenical=False):
     task_run = get_task_run(app_id, task_run_id)
@@ -2105,7 +2117,9 @@ def deploy_task_run(app_id, task_run_id, adopt_seenical=False):
     if task_run['status'] != 'success':
         if 'zip_file' not in task_run:
             return {'result': 'error', 'message': 'task_run status cannot deploy'}
-    if task_run['deploy_status'] not in ["wait", "error", "success", "pending"]:
+    if task_run['deploy_status'] in ('pending', 'running', 'retry'):
+        return {'result': 'ok', 'data': {'success': True}}
+    if task_run['deploy_status'] not in ('wait', 'error', 'success'):
         return {'result': 'error', 'message': 'task_run deploy_status cannot deploy'}
     if 'zip_file' not in task_run:
         return {'result': 'error', 'message': 'zip file not exist'}
@@ -2117,16 +2131,21 @@ def deploy_task_run(app_id, task_run_id, adopt_seenical=False):
         redis = lanying_redis.get_redis_connection()
         lock_key = f'lanying-connector-grow-ai-preview-site-lock:{app_id}:{site_id}'
         with redis.lock(lock_key, timeout=120):
+            # The optional conversation store may be disabled. Recheck inside the site lock.
+            latest = get_task_run(app_id, task_run_id)
+            if not latest:
+                return {'result': 'error', 'message': 'task_run not exist'}
+            if latest['deploy_status'] in ('pending', 'running', 'retry'):
+                return {'result': 'ok', 'data': {'success': True}}
             site = get_site(app_id, site_id)
             if site and (site.get('active_preview_id', '') or site.get('pending_preview_id', '')):
                 discard_result = discard_site_previews_for_direct_publish(app_id, site)
                 if discard_result['result'] == 'error':
                     return discard_result
-            from lanying_tasks import grow_ai_deply_task_run
-            grow_ai_deply_task_run.apply_async(args=deploy_args)
+            update_task_run_field(app_id, task_run_id, 'publication_site_id', site_id)
+            enqueue_task_run_publication(app_id, task_run_id, deploy_args)
     else:
-        from lanying_tasks import grow_ai_deply_task_run
-        grow_ai_deply_task_run.apply_async(args=deploy_args)
+        return {'result': 'error', 'message': 'no site to deploy'}
     return {'result': 'ok', 'data':{
         'success': True
     }}
@@ -2280,7 +2299,11 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
     task = get_task(app_id, task_id)
     if task is None:
         return {'result': 'error', 'message': 'task not exist', 'retry': False}
-    site_list = get_task_site_list(task)
+    if task_run.get('publication_site_id') and not preview_branch:
+        target = get_site(app_id, task_run['publication_site_id'])
+        site_list = [target] if target else []
+    else:
+        site_list = get_task_site_list(task)
     if site_list == []:
         return {'result': 'error', 'message': 'no site to deploy', 'retry': False}
     site = site_list[0]
@@ -2581,6 +2604,10 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github fail to move commit'}
+        if not preview_branch and commit_type != 'pull_request':
+            repository = f'{github_owner}/{github_repo}'
+            receipt_id = track_site_build(app_id, site, repository, new_commit_sha)
+            update_task_run_field(app_id, task_run_id, 'publication_receipt', receipt_id)
         if commit_type == 'pull_request' and not preview_branch:
             # 提交Pull Request
             title = f"Grow AI PR: {task_run_id}"
@@ -2599,9 +2626,12 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             pr = response.json()
             redis.set(pull_request_task_key(app_id, f'{github_owner}/{github_repo}', pr['number']), task_id)
             pr_url = pr.get("html_url")
-            update_task_run_field(app_id, task_run_id, "pr_url", pr_url)
+            redis.setex(pull_request_task_key(app_id, f'{github_owner}/{github_repo}', pr['number']) + ':state', 86400, 'open')
+            redis.hset(get_task_run_key(app_id, task_run_id), mapping={'pr_url': pr_url, 'pr_site_id': site['site_id']})
         else:
             pr_url = ''
+            if not preview_branch and task_run.get('pr_url'):
+                redis.hdel(get_task_run_key(app_id, task_run_id), 'pr_url', 'pr_site_id')
         logging.info(f"deploy task_run success | app_id:{app_id}, task_run_id:{task_run_id}, has_retry_times:{has_retry_times}, pr_url:{pr_url}")
         return {'result': 'ok', 'data':{
             'pr_url': pr_url,
@@ -2664,6 +2694,7 @@ def resolve_release_task(app_id, repository, commit_sha, site):
             task_id = lanying_redis.redis_get(redis,
                 f"lanying_connector:grow_ai:commit_task:{app_id}:{pr['head']['sha']}")
         if task_id:
+            redis.set(pull_request_task_key(app_id, repository, pr['number']) + ':state', 'merged')
             task_ids.add(task_id)
     if len(task_ids) > 1:
         return {'result': 'error', 'message': 'release task lookup ambiguous'}
@@ -2705,6 +2736,15 @@ def get_preview(app_id, preview_id):
     site = get_site(app_id, dto['site_id'])
     if site:
         maybe_add_site_url(site)
+        if dto.get('status') == 'publishing' and dto.get('publish_commit_sha'):
+            deployment_id = dto.pop('publication_receipt', '')
+            if not deployment_id:
+                repository = site_repository_name(site.get('github_url', ''))
+                source_key = site_build_key(repository, site.get('github_base_branch') or 'master', dto['publish_commit_sha'])
+                deployment_id = lanying_redis.redis_get(redis, source_key)
+            stage = publication_stage(redis, deployment_id)
+            if stage in ('superseded', 'site_failed', 'build_failed', 'build_cancelled', 'deployed'):
+                dto['status'] = 'published' if stage == 'deployed' else stage
         site_name = site.get('site_name', '')
         preview_site_name = f'preview-{site_name}'
         dto['url'] = make_site_full_url(preview_site_name)
@@ -3055,6 +3095,7 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
     preview = get_preview(app_id, preview_id)
     if preview is None or preview.get('status') != 'ready':
         return {'result': 'error', 'message': 'preview cannot publish'}
+    update_preview_field(app_id, preview_id, 'publish_requested_at', int(time.time()))
     context = get_preview_github_context(preview)
     if context['result'] == 'error':
         return context
@@ -3122,6 +3163,8 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
         update_preview_field(app_id, preview_id, 'status', 'publishing')
         update_preview_field(app_id, preview_id, 'publish_commit_sha', preview['preview_commit_sha'])
         redis.set(preview_publish_commit_key(context['repository'], preview['preview_commit_sha']), f'{app_id}:{preview_id}')
+        receipt_id = track_site_build(app_id, site, context['repository'], preview['preview_commit_sha'])
+        update_preview_field(app_id, preview_id, 'publication_receipt', receipt_id)
         return {'result': 'ok', 'data': {'success': True}}
 
 
@@ -3402,6 +3445,8 @@ def reconcile_preview_pull_requests():
                               commit_sha)
             update_site_field(app_id, preview['site_id'], 'pending_deploy_commit_sha', '')
             redis.set(preview_publish_commit_key(context['repository'], commit_sha), f'{app_id}:{preview_id}')
+            receipt_id = track_site_build(app_id, context['site'], context['repository'], commit_sha)
+            update_preview_field(app_id, preview_id, 'publication_receipt', receipt_id)
             redis.srem(preview_pr_set_key(), item)
         elif pr.get('state') == 'closed':
             site = context['site']
@@ -3460,9 +3505,9 @@ def rollback_site_deployment(app_id, site_id):
         if response.status_code != 200:
             return {'result': 'error', 'message': 'github deployment rollback failed'}
         update_site_field(app_id, site_id, 'current_deploy_commit_sha', previous_commit)
+        track_site_build(app_id, site, context['repository'], previous_commit, rollback=True)
         update_site_field(app_id, site_id, 'previous_deploy_commit_sha', current_commit)
         update_site_field(app_id, site_id, 'pending_deploy_commit_sha', '')
-        update_site_field(app_id, site_id, 'deploy_result', 'pending')
     return {'result': 'ok', 'data': {
         'success': True, 'site_id': site_id,
         'commit_sha': previous_commit,
@@ -3941,6 +3986,47 @@ def get_task_run(app_id, task_run_id):
         return dto
     return None
 
+def publication_pr_state(redis, app_id, url, sites, site_id, *, track_build=False):
+    match = re.fullmatch(r'https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9][0-9]*)', url)
+    if not match:
+        return 'unknown', site_id
+    repository, number = match.groups()
+    matches = [site for site in sites if (not site_id or str(site['site_id']) == str(site_id))
+               and site_repository_name(site.get('github_url', '')) == repository.lower()]
+    if len(matches) != 1:
+        return 'unknown', site_id
+    site = matches[0]
+    key = pull_request_task_key(app_id, repository, number) + ':state'
+    state = lanying_redis.redis_get(redis, key)
+    needs_receipt = track_build and state == 'merged' and not redis.get(key + ':receipt')
+    if (state != 'merged' or needs_receipt) and redis.set(key + ':refresh', 1, nx=True, ex=60):
+        def refresh():
+            hosted = site.get('github_hosting') == 'on' and repository.split('/')[0].lower() == get_github_org().lower()
+            token = get_github_token() if hosted else site.get('github_token')
+            try:
+                response = requests.get(f'https://api.github.com/repos/{repository}/pulls/{number}',
+                                        headers={'Authorization': f'Bearer {token}'}, timeout=(3, 5))
+                response.raise_for_status()
+                pr = response.json()
+                if pr.get('merged'):
+                    if pr.get('merge_commit_sha'):
+                        sha = pr['merge_commit_sha']
+                        if track_build:
+                            receipt_id = track_site_build(app_id, site, repository, sha)
+                        else:
+                            alias = site_build_key(repository, site.get('github_base_branch') or 'master', sha)
+                            receipt_id = lanying_redis.redis_get(redis, alias)
+                        if receipt_id:
+                            redis.set(key + ':receipt', receipt_id)
+                    redis.set(key, 'merged')
+                elif pr.get('state') in ('open', 'closed'):
+                    redis.setex(key, 86400, pr['state'])
+            except (requests.RequestException, ValueError):
+                logging.warning('Could not refresh publication PR %s/%s', repository, number)
+        executor.submit(refresh)
+    return state or 'unknown', site['site_id']
+
+
 def get_task_run_list(app_id, task_id):
     redis = lanying_redis.get_redis_connection()
     task_run_ids = reversed(lanying_redis.redis_lrange(redis, get_task_run_list_key(app_id, task_id), 0, -1))
@@ -3948,6 +4034,7 @@ def get_task_run_list(app_id, task_id):
     task = get_task(app_id, task_id)
     sites = get_task_site_list(task) if task else []
     site_has_preview = any(site.get('active_preview_id', '') or site.get('pending_preview_id', '') for site in sites)
+    app_sites = None
     for task_run_id in task_run_ids:
         task_run_info = get_task_run(app_id, task_run_id)
         if task_run_info:
@@ -3957,6 +4044,23 @@ def get_task_run_list(app_id, task_id):
                 preview = get_preview(app_id, preview_id)
                 if preview:
                     task_run_info['preview'] = preview
+            receipt_id = task_run_info.pop('publication_receipt', '')
+            if task_run_info.get('pr_url'):
+                if app_sites is None:
+                    app_sites = get_site_list(app_id)['data']['list']
+                task_run_info['pr_state'], task_run_info['pr_site_id'] = publication_pr_state(
+                    redis, app_id, task_run_info['pr_url'], app_sites, task_run_info.get('pr_site_id'),
+                    track_build=bool(task_run_info.get('publication_requested_at')))
+                receipt_id = ''
+                if task_run_info['pr_state'] == 'merged':
+                    parts = task_run_info['pr_url'].split('/')
+                    repository = '/'.join(parts[3:5])
+                    pr_key = pull_request_task_key(app_id, repository, parts[-1])
+                    receipt_id = lanying_redis.redis_get(redis, pr_key + ':state:receipt')
+                    if not receipt_id and task_run_info.get('publication_requested_at'):
+                        task_run_info['publication_stage'] = 'building'
+            if receipt_id and task_run_info.get('deploy_status') == 'success':
+                task_run_info['publication_stage'] = publication_stage(redis, receipt_id)
             task_run_list.append(task_run_info)
     return {
         'result': 'ok',
@@ -4025,11 +4129,10 @@ def get_dummy_lanying_connector(app_id):
 def admin_token_key(app_id):
     return f"lanying_connector:grow_ai:admin_token:{app_id}"
 
-def release_finish(repository, release, *, return_run_details=False, return_deployment_id=False):
-    logging.info(f"release_finish | repository={repository}, release:{release}")
+def publication_owner(repository):
     fields = repository.split('/')
-    if len(fields) < 2:
-        return {'result': 'error', 'message': 'bad repository'}
+    if len(fields) != 2:
+        return None
     github_owner = fields[0]
     github_repo = fields[1]
     site_id_list = get_github_site_id_list(github_owner, github_repo)
@@ -4050,6 +4153,15 @@ def release_finish(repository, release, *, return_run_details=False, return_depl
                     owner_site_id = site_id
                     owner_app_id = app_id
     if owner_site_id is not None:
+        return owner_app_id, owner_site_id
+
+
+def release_finish(repository, release, *, return_run_details=False, return_deployment_id=False):
+    logging.info(f"release_finish | repository={repository}, release:{release}")
+    owner = publication_owner(repository)
+    if owner:
+        owner_app_id, owner_site_id = owner
+        github_owner, github_repo = repository.split('/')
         preview_id = ''
         commit_sha = resolve_release_commit(repository, release)
         if not commit_sha:
@@ -4144,6 +4256,8 @@ def start_deploy_github_action(app_id, task_id, site_id, github_owner, github_re
     receipt.update(deployment_id=uuid.uuid4().hex, verify_workflow_run=True, release=release,
                    site_name=site_name, cdn_url=cdn_url, site_queue=f'lanying_connector:grow_ai:deploy_fifo:{site_name}')
     release_key = receipt['site_queue'] + ':release:' + hashlib.sha256(release.encode()).hexdigest()
+    if release_commit:
+        receipt.update(source_sha=release_commit, source_branch=(site or {}).get('github_base_branch') or 'master')
     deployment_id = reserve_site_deployment(receipt, release_key)
     result = {'success': True, 'deployment_id': deployment_id}
     if return_run_details and not return_deployment_id:
@@ -4162,9 +4276,26 @@ def dispatch_site_queue_head(deployment_id):
 
     def claim(pipe):
         receipt = json.loads(pipe.get(run_key) or '{}')
-        if (not receipt.get('release') or receipt.get('dispatch_started_at') or pipe.get(key) != b'pending'
-                or pipe.lindex(receipt['site_queue'], 0) != deployment_id.encode()):
+        if (not receipt.get('release') or receipt.get('dispatch_started_at') is not None
+                or receipt.get('run_id') or pipe.get(key) != b'pending'):
             return receipt.get('run_id'), None
+        queue = receipt['site_queue']
+        pipe.watch(queue)
+        if pipe.lindex(queue, 0) != deployment_id.encode():
+            return None, None
+        # An older Connector may have left several undispatched releases in the FIFO.
+        waiting = pipe.lrange(queue, 0, -1)
+        if len(waiting) > 1:
+            pipe.multi()
+            supersede_waiting_deployments(pipe, waiting[:-1])
+            pipe.ltrim(queue, -1, -1)
+            pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {waiting[-1]: time.time()})
+            return None, None
+        if receipt.get('source_sha') and not source_is_branch_head(receipt):
+            pipe.multi()
+            supersede_waiting_deployments(pipe, [deployment_id.encode()])
+            pipe.lpop(queue)
+            return None, None
         # Mark the attempt before the POST. An ambiguous response must never trigger another dispatch.
         receipt['dispatch_started_at'] = time.time()
         receipt['dispatch_ref'] = 'Site deployment ' + uuid.uuid4().hex
@@ -4256,7 +4387,7 @@ def make_site_full_url(site_name):
 
 DEPLOY_ACTIONS_API = 'https://api.github.com/repos/maxim-top/im.gitbook/actions'
 DEPLOYMENT_RECEIPT_TTL = 3600
-SITE_DEPLOYMENT_TIMEOUT_SECONDS = 30 * 60
+SITE_DEPLOYMENT_TIMEOUT_SECONDS = 60 * 60
 UNNUMBERED_DEPLOYMENT = -(1 << 63)
 DEPLOYMENT_VERIFICATION_QUEUE = 'lanying_connector:grow_ai:pending_verifications'
 
@@ -4265,40 +4396,273 @@ def deployment_status_key(deployment_id):
     return f'lanying_connector:grow_ai:deployment_status:{deployment_id}'
 
 
+def site_build_key(repository, branch, sha):
+    return f'lanying_connector:grow_ai:source_build:{repository.lower()}:{branch}:{sha}'
+
+
+def publication_stage(redis, deployment_id):
+    if not deployment_id:
+        return ''
+    key = deployment_status_key(deployment_id)
+    state, raw = redis.mget([key, key + ':run'])
+    receipt = json.loads(raw or '{}')
+    if state == b'superseded':
+        return 'superseded'
+    if state == b'succeeded':
+        return 'deployed'
+    if state == b'failed':
+        if receipt.get('build_failed'):
+            return 'build_cancelled' if receipt.get('failure_reason') == 'Site build was cancelled.' else 'build_failed'
+        return 'site_failed'
+    if state != b'pending':
+        return ''
+    if not receipt.get('release'):
+        return 'building'
+    return 'site_running' if receipt.get('dispatch_started_at') is not None else 'site_queued'
+
+
+def track_site_build(app_id, site, repository, sha, build_run=None, *, release_key=None, rollback=False):
+    """Persist the source before doing GitHub I/O. The existing verification worker picks it up."""
+    owner, repo = repository.split('/')
+    branch = site.get('github_base_branch') or 'master'
+    alias = site_build_key(repository, branch, sha)
+    redis = lanying_redis.get_redis_connection()
+    site_name = get_github_site(owner, repo)
+    source = dict(app_id=app_id, site_id=site['site_id'], github_owner=owner, github_repo=repo,
+                  source_sha=sha, source_branch=branch, source_created=time.time(), awaiting_branch=True,
+                  site_queue=f'lanying_connector:grow_ai:deploy_fifo:{site_name}', deployment_id=uuid.uuid4().hex)
+    if build_run:
+        source.update(build_run_id=build_run['id'], build_attempt=build_run['run_attempt'])
+
+    def remember(pipe):
+        if release_key:
+            accepted = pipe.get(release_key)
+            if accepted:
+                return accepted.decode()
+        existing = pipe.get(alias)
+        if existing:
+            deployment_id = existing.decode()
+            key = deployment_status_key(deployment_id)
+            pipe.watch(key, key + ':run')
+            previous = json.loads(pipe.get(key + ':run') or '{}')
+            state = pipe.get(key)
+            newer_attempt = build_run and (source['build_run_id'], source['build_attempt']) > (
+                previous.get('build_run_id', 0), previous.get('build_attempt', 0))
+            if state == b'pending' and newer_attempt and not previous.get('release'):
+                previous.update(build_run_id=source['build_run_id'], build_attempt=source['build_attempt'])
+                pipe.multi()
+                pipe.set(key + ':run', json.dumps(previous))
+                return deployment_id
+            # An older template can report the successful rerun only after packaging.
+            if state == b'pending' or not (release_key or newer_attempt or rollback):
+                return deployment_id
+            if not release_key and not rollback and state == b'succeeded' and not previous.get('build_run_id'):
+                return deployment_id
+            # A rollback can put the same SHA on the branch again. Keep the old receipt immutable.
+            if not rollback and not source_is_branch_head(source):
+                return deployment_id
+        key = deployment_status_key(source['deployment_id'])
+        pipe.multi()
+        pipe.set(alias, source['deployment_id'])
+        pipe.set(key, 'pending')
+        pipe.set(key + ':run', json.dumps(source))
+        pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {source['deployment_id']: time.time()})
+        return source['deployment_id']
+
+    keys = (alias, release_key) if release_key else (alias,)
+    return redis.transaction(remember, *keys, value_from_callable=True)
+
+
+def source_repository(receipt):
+    site = get_site(receipt['app_id'], receipt['site_id'])
+    repository = receipt['github_owner'] + '/' + receipt['github_repo']
+    if (not site or site_repository_name(site.get('github_url', '')) != repository.lower()
+            or (site.get('github_base_branch') or 'master') != receipt['source_branch']):
+        return None
+    token = (get_github_token() if site.get('github_hosting') == 'on' and
+             receipt['github_owner'].lower() == get_github_org().lower() else site.get('github_token'))
+    return site_languages.Repository('https://api.github.com/repos/' + repository,
+                                     {'Authorization': f'Bearer {token}'} if token else {})
+
+
+def source_is_branch_head(receipt):
+    repository = source_repository(receipt)
+    if repository is None:
+        return False
+    ref = repository.request('GET', 'git/ref/heads/' + quote(receipt['source_branch'], safe='/'), missing_ok=True)
+    return bool(ref and ref['object']['sha'] == receipt['source_sha'])
+
+
+def site_build_started(repository, run_id):
+    # The public notification is a hint. Trust the source repo's push workflow, never caller-supplied state.
+    owner = publication_owner(repository)
+    if not owner or type(run_id) is not int or run_id <= 0:
+        raise ValueError('Unknown site build.')
+    app_id, site_id = owner
+    site = get_site(app_id, site_id)
+    github_owner, github_repo = repository.split('/')
+    if not site:
+        raise ValueError('Site repository has changed.')
+    branch = site.get('github_base_branch') or 'master'
+    api = source_repository(dict(app_id=app_id, site_id=site_id, github_owner=github_owner,
+                                 github_repo=github_repo, source_branch=branch))
+    if api is None:
+        raise ValueError('Site repository has changed.')
+    run = api.request('GET', f'actions/runs/{run_id}')
+    if (run.get('event') != 'push' or run.get('head_branch') != branch or run.get('id') != run_id
+            or run.get('path') != '.github/workflows/build.yml'
+            or not re.fullmatch(r'[a-f0-9]{40}', run.get('head_sha', ''))):
+        raise ValueError('Unknown site build.')
+    track_site_build(app_id, site, repository, run['head_sha'], run)
+
+
+def verify_site_build(receipt, key):
+    if time.time() - receipt['source_created'] > 86400:
+        reason = 'Could not confirm the site build within 24 hours.'
+    elif receipt.get('awaiting_branch'):
+        reserve_site_deployment(receipt, None)
+        return lanying_redis.redis_get(lanying_redis.get_redis_connection(), key)
+    else:
+        repo = source_repository(receipt)
+        if repo is None:
+            reason = 'Site repository has changed.'
+        else:
+            params = {'event': 'push', 'branch': receipt['source_branch'], 'head_sha': receipt['source_sha'],
+                      'per_page': 1}
+            if receipt.get('build_run_id'):
+                run = repo.request('GET', f"actions/runs/{receipt['build_run_id']}", missing_ok=True)
+                runs = [run] if run else []
+            else:
+                result = repo.request('GET', 'actions/workflows/build.yml/runs', params=params, missing_ok=True)
+                runs = (result or {}).get('workflow_runs', [])
+            if not runs or runs[0].get('status') != 'completed':
+                return 'pending'
+            run = runs[0]
+            if (run.get('head_sha') != receipt['source_sha'] or run.get('event') != 'push'
+                    or run.get('head_branch') != receipt['source_branch']):
+                return 'pending'
+            reason = {'cancelled': 'Site build was cancelled.', 'success': 'Build finished without a deployment request.'}.get(
+                run.get('conclusion'), 'Site build failed.')
+            receipt.update(build_run_id=run['id'], build_attempt=run['run_attempt'])
+    status, _ = record_deployment_result(receipt, 'failed', key, reason, only_if_build=True)
+    return status
+
+
+def supersede_waiting_deployments(pipe, waiting):
+    # Keep each release-to-receipt mapping so retries observe the same terminal result.
+    for member in waiting:
+        pipe.set(deployment_status_key(member.decode()), 'superseded')
+    pipe.zrem(DEPLOYMENT_VERIFICATION_QUEUE, *waiting)
+
+
 def reserve_site_deployment(receipt, release_key):
     redis = lanying_redis.get_redis_connection()
     queue = receipt['site_queue']
-    deployment_id = receipt['deployment_id']
-    key = deployment_status_key(deployment_id)
     site_key = get_site_key(receipt['app_id'], receipt['site_id'])
-
-    def reserve(pipe):
-        existing = pipe.get(release_key)
+    if release_key:
+        existing = redis.get(release_key)
         if existing:
             return existing.decode()
+    if receipt.get('source_sha') and release_key:
+        site = {'site_id': receipt['site_id'], 'github_base_branch': receipt['source_branch']}
+        receipt['deployment_id'] = track_site_build(receipt['app_id'], site, receipt['github_owner'] + '/' +
+                                                   receipt['github_repo'], receipt['source_sha'], release_key=release_key)
+    deployment_id = receipt['deployment_id']
+    key = deployment_status_key(deployment_id)
+
+    def reserve(pipe):
+        existing = pipe.get(release_key) if release_key else None
+        if existing:
+            return existing.decode()
+        if receipt.get('source_sha'):
+            state = pipe.get(key)
+            prior = json.loads(pipe.get(key + ':run') or '{}')
+            if state != b'pending' or prior.get('release') or (not release_key and not prior.get('awaiting_branch')):
+                if release_key:
+                    pipe.multi()
+                    pipe.set(release_key, deployment_id)
+                return deployment_id
+            # WATCH queue, site and receipt before reading the branch. A racing admission retries this read.
+            if not source_is_branch_head(receipt):
+                successor = pipe.lindex(queue, 1) if pipe.lindex(queue, 0) == deployment_id.encode() else None
+                pipe.multi()
+                supersede_waiting_deployments(pipe, [deployment_id.encode()])
+                pipe.lrem(queue, 0, deployment_id)
+                if successor:
+                    pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {successor: time.time()})
+                if release_key:
+                    pipe.set(release_key, deployment_id)
+                return deployment_id
+            if not prior.get('awaiting_branch'):
+                # Same commit, now packaged. Retain its position and sequence even when another head is running.
+                pipe.multi()
+                pipe.set(release_key, deployment_id)
+                pipe.set(key + ':run', json.dumps({**prior, **receipt, 'dispatch_sequence': prior['dispatch_sequence']}))
+                pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {deployment_id: time.time()})
+                return deployment_id
+            for field in ('build_run_id', 'build_attempt', 'source_created'):
+                if field in prior:
+                    receipt[field] = prior[field]
+            receipt.pop('awaiting_branch', None)
         receipt['dispatch_sequence'] = redis.incr('lanying_connector:grow_ai:deploy_sequence')
         exists = pipe.hexists(site_key, 'create_time')
-        idle = not pipe.llen(queue)
+        waiting = pipe.lrange(queue, 0, -1)
+        keep_head = False
+        if waiting:
+            head_key = deployment_status_key(waiting[0].decode()) + ':run'
+            # Race the dispatch claim atomically, including the interval before GitHub returns a run ID.
+            pipe.watch(head_key)
+            head = json.loads(pipe.get(head_key) or '{}')
+            keep_head = head.get('dispatch_started_at') is not None or bool(head.get('run_id'))
+        replaced = waiting[1:] if keep_head else waiting
         pipe.multi()
-        pipe.set(release_key, deployment_id)
+        if replaced:
+            supersede_waiting_deployments(pipe, replaced)
+            if keep_head:
+                pipe.ltrim(queue, 0, 0)
+            else:
+                pipe.delete(queue)
+        if release_key:
+            pipe.set(release_key, deployment_id)
         pipe.set(key, 'pending')
         pipe.set(key + ':run', json.dumps(receipt))
         pipe.rpush(queue, deployment_id)
-        if idle:
+        if not keep_head or not release_key:
             pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {deployment_id: time.time()})
         if exists:
             pipe.hset(site_key, mapping={'latest_deploy_sequence': receipt['dispatch_sequence'],
-                                         'deploy_result': 'pending', 'deploy_failed_reason': ''})
+                                         'deploy_result': 'pending', 'deploy_failed_reason': '',
+                                         'latest_deploy_id': deployment_id, 'deploy_updated_at': int(time.time())})
         return deployment_id
 
-    return redis.transaction(reserve, release_key, queue, site_key, value_from_callable=True)
+    keys = [queue, site_key, key, key + ':run']
+    if release_key:
+        keys.append(release_key)
+    return redis.transaction(reserve, *keys, value_from_callable=True)
 
 
 def expire_site_deployment(receipt, status_key):
     started = receipt.get('dispatch_started_at')
     if receipt.get('site_queue') and started is not None and time.time() >= started + SITE_DEPLOYMENT_TIMEOUT_SECONDS:
-        status, _ = record_deployment_result(receipt, 'failed', status_key, 'Site deployment timed out after 30 minutes.')
+        status, _ = record_deployment_result(receipt, 'failed', status_key, 'Site deployment timed out after 1 hour.')
         return status
+
+
+def deployment_workflow_failure(run):
+    fallback = f"Deployment workflow ended with {run['conclusion']}."
+    if run['conclusion'] != 'failure' or not run.get('run_attempt'):
+        return fallback
+    url = f"{DEPLOY_ACTIONS_API}/runs/{run['id']}/attempts/{run['run_attempt']}/jobs"
+    try:
+        response = requests.get(url, headers=get_grow_ai_workflow_headers(), timeout=(2, 5))
+        response.raise_for_status()
+        for job in response.json().get('jobs', []):
+            for step in job.get('steps', []):
+                if step.get('conclusion') == 'failure' and step.get('name'):
+                    return f"Deployment step failed: {step['name']}"
+    except (requests.RequestException, ValueError):
+        logging.warning('Could not read failed deployment steps for run %s', run['id'])
+    return fallback
 
 
 def get_deployment_status(deployment_id, *, recover_dispatch=False):
@@ -4313,6 +4677,8 @@ def get_deployment_status(deployment_id, *, recover_dispatch=False):
     if not record:  # In-flight receipts issued before server-side verification.
         return status
     receipt = json.loads(record)
+    if receipt.get('source_sha') and not receipt.get('release'):
+        return verify_site_build(receipt, key) if recover_dispatch else 'pending'
     expired = expire_site_deployment(receipt, key)
     if expired:
         return expired
@@ -4331,18 +4697,27 @@ def get_deployment_status(deployment_id, *, recover_dispatch=False):
     if run['status'] != 'completed' or not run.get('conclusion'):
         return 'pending'
     final = 'succeeded' if run['conclusion'] == 'success' else 'failed'
-    saved, current_site = record_deployment_result(receipt, final, key)
+    if final == 'failed':
+        reason = lanying_redis.redis_get(redis, key + ':check_error') or deployment_workflow_failure(run)
+        saved, current_site = record_deployment_result(receipt, final, key, reason)
+    else:
+        saved, current_site = record_deployment_result(receipt, final, key)
     if current_site and saved == 'succeeded' and receipt.get('preview_id'):
         executor.submit(cleanup_deployed_preview, receipt['app_id'], receipt['site_id'], receipt['preview_id'])
     return saved
 
 
 def record_deployment_result(receipt, final, status_key=None, failure_reason='deploy workflow failed', *,
-                             only_if_unbound=False):
+                             only_if_unbound=False, only_if_build=False):
     site_key = get_site_key(receipt['app_id'], receipt['site_id'])
     sequence = receipt.get('dispatch_sequence', UNNUMBERED_DEPLOYMENT)
     redis = lanying_redis.get_redis_connection()
 
+    if receipt.get('site_queue') and not status_key and final == 'failed':
+        # Preflight knows the cause. The verified workflow result finishes the deployment.
+        redis.setex(deployment_status_key(receipt['deployment_id']) + ':check_error',
+                    SITE_DEPLOYMENT_TIMEOUT_SECONDS + 300, failure_reason)
+        return final, False
     queue = receipt.get('site_queue') if status_key else None
 
     def record(pipe):
@@ -4350,6 +4725,11 @@ def record_deployment_result(receipt, final, status_key=None, failure_reason='de
             current = lanying_redis.redis_get(pipe, status_key)
             if current != 'pending':
                 return current, False
+        if only_if_build:
+            current_build = json.loads(pipe.get(status_key + ':run'))
+            if current_build.get('release') or (current_build.get('build_run_id', 0), current_build.get('build_attempt', 0)) > (
+                    receipt.get('build_run_id', 0), receipt.get('build_attempt', 0)):
+                return 'pending', False
         if only_if_unbound and json.loads(pipe.get(status_key + ':run')).get('run_id'):
             return 'pending', False
         exists = pipe.hexists(site_key, 'create_time')
@@ -4358,23 +4738,34 @@ def record_deployment_result(receipt, final, status_key=None, failure_reason='de
         fields = {}
         if current_site:
             fields.update(latest_deploy_sequence=sequence, deploy_result='success' if final == 'succeeded' else 'failed',
-                          deploy_failed_reason='' if final == 'succeeded' else failure_reason)
+                          deploy_failed_reason='' if final == 'succeeded' else failure_reason, deploy_updated_at=int(time.time()))
         if exists and final == 'succeeded':
             published = int(pipe.hget(site_key, 'latest_published_sequence') or UNNUMBERED_DEPLOYMENT)
             if sequence >= published:
                 fields['latest_published_sequence'] = sequence
+                if receipt.get('release'):
+                    fields['published_release'] = receipt['release']
                 if 'default_language' in receipt or pipe.hexists(site_key, 'site_languages_published_default'):
                     fields['site_languages_published_default'] = receipt.get('default_language', '')
-        successor = pipe.lindex(queue, 1) if queue else None
+        is_head = queue and pipe.lindex(queue, 0) == receipt['deployment_id'].encode()
+        successor = pipe.lindex(queue, 1) if is_head else None
         pipe.multi()
         if fields:
             pipe.hset(site_key, mapping=fields)
         if queue:
-            pipe.lpop(queue)
+            if is_head:
+                pipe.lpop(queue)
+            else:
+                pipe.lrem(queue, 0, receipt['deployment_id'])
             if successor:
                 pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {successor: time.time()})
             pipe.set(status_key, final)
             result = {'run_id': receipt.get('run_id')}
+            if receipt.get('build_run_id'):
+                result.update(build_run_id=receipt['build_run_id'], build_attempt=receipt.get('build_attempt', 0))
+            if only_if_build:
+                result.update(build_failed=True, build_run_id=receipt.get('build_run_id', 0),
+                              build_attempt=receipt.get('build_attempt', 0))
             if final == 'failed':
                 result['failure_reason'] = failure_reason
             pipe.set(status_key + ':run', json.dumps(result))
@@ -4385,7 +4776,7 @@ def record_deployment_result(receipt, final, status_key=None, failure_reason='de
     keys = (site_key, status_key) if status_key else (site_key,)
     if queue:
         keys += (queue,)
-    if only_if_unbound:
+    if only_if_unbound or only_if_build:
         keys += (status_key + ':run',)
     return redis.transaction(record, *keys, value_from_callable=True)
 
@@ -4480,6 +4871,8 @@ def check_deploy(deploy_code, release_size):
         record_deployment_result(code_info, 'failed', failure_reason='service status not found')
         return {'result': 'error', 'message': 'service status not found'}
     if service_status.get('status') == 'stopped':
+        if code_info.get('site_queue'):
+            record_deployment_result(code_info, 'failed', failure_reason='service_is_expired')
         return {'result': 'error', 'message': 'service_is_expired'}
     website_storage_limit = service_status['website_storage_limit']
     product_id = service_status['product_id']
@@ -5777,8 +6170,20 @@ def get_site(app_id, site_id):
     info = lanying_redis.redis_hgetall(redis, key)
     if "create_time" in info:
         dto = {}
+        deployment_id = info.pop('latest_deploy_id', '')
+        if deployment_id and info.get('deploy_result') == 'pending':
+            status_key = deployment_status_key(deployment_id)
+            status, record = redis.mget([status_key, status_key + ':run'])
+            receipt = json.loads(record or '{}')
+            if status in (b'superseded', b'failed', b'succeeded'):
+                info['deploy_result'] = 'success' if status == b'succeeded' else status.decode()
+                info['deploy_failed_reason'] = receipt.get('failure_reason', '')
+            elif receipt.get('source_sha') and not receipt.get('release'):
+                dto['deploy_stage'] = 'building'
+            else:
+                dto['deploy_stage'] = 'running' if receipt.get('dispatch_started_at') is not None else 'queued'
         for key,value in info.items():
-            if key in ['create_time', 'update_time', 'website_storage', 'max_latest_num', 'baidu_index_pages', 'google_index_pages']:
+            if key in ['create_time', 'update_time', 'deploy_updated_at', 'website_storage', 'max_latest_num', 'baidu_index_pages', 'google_index_pages']:
                 dto[key] = int(value)
             elif key in ('book_sync_state', 'language_upgrade_sync_state', 'site_languages_sync_queued_at',
                           'latest_deploy_sequence', 'latest_published_sequence', 'github_repository_id', 'github_repository_id_url'):

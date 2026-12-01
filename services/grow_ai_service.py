@@ -527,6 +527,18 @@ def download_task_run_result():
         resp = make_response({'code':200, 'data':result["data"]})
     return resp
 
+@bp.route("/grow_ai/site_build", methods=["POST"])
+def site_build():
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict) or not isinstance(data.get('repository'), str):
+        return make_response({'code': 400, 'message': 'Invalid build notification.'}, 400)
+    try:
+        lanying_grow_ai.site_build_started(data['repository'], data.get('run_id'))
+    except (requests.RequestException, ValueError):
+        return make_response({'code': 503, 'message': 'Build could not be verified.'}, 503)
+    return make_response({'code': 200})
+
+
 @bp.route("/grow_ai/release_finish", methods=["POST"])
 def release_finish():
     text = request.get_data(as_text=True)
@@ -552,6 +564,10 @@ def deployment_status(deployment_id):
         return resp
     if status is None:
         resp = make_response({'code': 404, 'message': 'Unknown or expired deployment ID.'}, 404)
+    elif status == 'superseded':
+        # Older polling workflows only recognize failed and succeeded as terminal.
+        resp = make_response({'code': 200, 'data': {'status': 'failed', 'outcome': status,
+                                                     'message': '已被更新的部署替代'}})
     else:
         resp = make_response({'code': 200, 'data': {'status': status}})
     resp.headers['Cache-Control'] = 'no-store'

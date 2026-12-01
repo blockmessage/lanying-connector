@@ -293,6 +293,7 @@ class PreviewDeletionRegressionTest(unittest.TestCase):
 
     def test_reconciled_merge_survives_removal_of_temporary_mapping(self):
         self.preview.update(pr_number=1, status='pr_open')
+        self.grow.track_site_build = mock.Mock()
         self.redis.smembers.return_value = ['a:preview']
         self.grow.requests.get.return_value = mock.Mock(
             status_code=200, json=lambda: {'merged': True, 'merge_commit_sha': 'merged'})
