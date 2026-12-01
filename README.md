@@ -9,40 +9,22 @@
 1. openai：通过调用[OpenAI API](https://beta.openai.com)来实现一个ChatGPT Chatbot。
 2. openai-xiaolan：蓝莺IM中的小蓝AI设置，仅为演示智能客服功能用；
 
-### 公开网页读取插件
+### 网页阅读 / Webpage Reader
 
-部署包含 `/v1/webpages/read` 的 Connector 后，在 AI 插件中导入
-[`configs/plugins/read-public-webpage.json`](configs/plugins/read-public-webpage.json)，
-再将插件绑定到 Paige 模板胶囊的源 Chatbot。聊天通过现有胶囊关系加载源 Chatbot 绑定的插件；
-需要等待插件函数索引完成，并确认模型支持工具调用。不会自动绑定到所有 Agent。
+读取公开网页正文，帮助 AI 总结内容、提取信息和回答问题。
 
-插件通过现有 `ai_api_key` 系统变量认证，不需要在 JSON 内填写密钥。
-默认 endpoint 是蓝莺 Connector 的 HTTPS 地址；私有部署需要将其改成自己的可信 Connector 地址。
-不要把 endpoint 改成要阅读的网站地址，否则会将 API 凭据发送给该网站。
+支持无需登录的网页正文，不支持依赖 JavaScript 加载的内容，不自动加入知识库。
 
-绑定后可以发送“读取 https://example.com/ 并总结主要内容”。工具返回标题、最终 URL、正文和
-`truncated` 标志，不自动写入知识库。失败时返回明确错误，不用模型推测的内容代替读取结果。
+1. 在“创建/导入插件 → 公共插件”中选择“网页阅读 / Webpage Reader”导入；也可以通过“文件导入”上传
+   [`read-public-webpage.json`](configs/plugins/read-public-webpage.json)。公共列表需由管理员先完成发布。
+2. 将插件绑定到需要读取网页的 Chatbot，确认所选模型支持工具调用，并等待函数索引完成。
+   使用 Paige 模板胶囊时，将插件绑定到该胶囊的源 Chatbot。
+3. 发送“阅读这个网页，提取主要观点并注明来源：https://example.com/”，将示例地址换成需要阅读的链接。
 
-支持 HTTP 80、HTTPS 443 的公开 HTML/纯文本页面，最多 3 次重定向、下载 1 MiB、返回 24,000 个字符。
-不支持登录、执行 JavaScript、文件下载或强制压缩响应。连接超时为 5 秒、读取等待超时为 8 秒，
-响应头和正文的每次底层 socket 读取都受共享的 25 秒截止时间约束，重定向不会重置该截止时间；
-持续慢速发送也会超时并关闭连接。系统 DNS 解析仍使用操作系统的超时机制。
-每次跳转都重新检查全部 DNS 地址，并固定到已验证的公网 IP 发起连接；HTTPS 保留原域名的
-SNI 和证书验证。禁用代理、自动跳转和重试，不向目标网站转发 Cookie、Authorization 或调用方请求头。
-不会请求页面的脚本、图片、iframe 或刷新跳转。网页正文仅作为不可信参考资料。
+每应用每自然分钟最多请求 30 次，单次最多返回 24,000 个字符；服务繁忙或调用过于频繁时，请稍后重试。
+读取失败或内容截断时，AI 应说明情况。需要登录或动态加载的内容，可直接提供需要分析的文字。
 
-调用限制按认证后的应用 ID 计算：每自然分钟最多 30 次，每应用同时读取最多 2 个网页，
-共享 Redis 的整个集群同时读取最多 20 个。超限立即返回 HTTP 429 和 `Retry-After`，不排队；
-Redis 不可用时返回 HTTP 503，不发起网页请求。频率统计包含读取失败和 Redis 并发检查拒绝的请求。
-计数使用 Redis 时间及单 key 事务，不使用 Lua；请求结束后释放自身占用，进程异常退出时由 120 秒租约回收。
-这些分布式并发上限在租约有效期内生效：系统 DNS 若阻塞超过 120 秒，旧请求可能仍占用线程。
-因此每个 worker 另有最多 2 个请求的本地上限，覆盖限流、DNS、读取和释放全过程；租约过期不会释放本地名额。
-所有服务节点需要更新后，集群限制才完整生效。此限制不替代网关对未认证请求的流量保护。
-
-连接方式使用 [urllib3 的固定 IP 与自定义 SNI 支持](https://urllib3.readthedocs.io/en/1.26.13/advanced-usage.html#custom-sni-hostname)；
-DNS 与重定向边界参照 [OWASP SSRF 防护说明](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)。
-
-测试：`venv/bin/python -m unittest discover -s tests -p 'test_webpage*.py'`。
+管理员的部署要求、统一发布文案、发布示例和安全边界见[网页阅读插件部署与发布](configs/plugins/README.md)。
 
 ### 系统要求
 
