@@ -9,6 +9,33 @@
 1. openai：通过调用[OpenAI API](https://beta.openai.com)来实现一个ChatGPT Chatbot。
 2. openai-xiaolan：蓝莺IM中的小蓝AI设置，仅为演示智能客服功能用；
 
+### 公开网页读取插件
+
+部署包含 `/v1/webpages/read` 的 Connector 后，在 AI 插件中导入
+[`configs/plugins/read-public-webpage.json`](configs/plugins/read-public-webpage.json)，
+再将插件绑定到 Paige 模板胶囊的源 Chatbot。聊天通过现有胶囊关系加载源 Chatbot 绑定的插件；
+需要等待插件函数索引完成，并确认模型支持工具调用。不会自动绑定到所有 Agent。
+
+插件通过现有 `ai_api_key` 系统变量认证，不需要在 JSON 内填写密钥。
+默认 endpoint 是蓝莺 Connector 的 HTTPS 地址；私有部署需要将其改成自己的可信 Connector 地址。
+不要把 endpoint 改成要阅读的网站地址，否则会将 API 凭据发送给该网站。
+
+绑定后可以发送“读取 https://example.com/ 并总结主要内容”。工具返回标题、最终 URL、正文和
+`truncated` 标志，不自动写入知识库。失败时返回明确错误，不用模型推测的内容代替读取结果。
+
+支持 HTTP 80、HTTPS 443 的公开 HTML/纯文本页面，最多 3 次重定向、下载 1 MiB、返回 24,000 个字符。
+不支持登录、执行 JavaScript、文件下载或强制压缩响应。连接超时为 5 秒、读取等待超时为 8 秒，
+响应头和正文的每次底层 socket 读取都受共享的 25 秒截止时间约束，重定向不会重置该截止时间；
+持续慢速发送也会超时并关闭连接。系统 DNS 解析仍使用操作系统的超时机制。
+每次跳转都重新检查全部 DNS 地址，并固定到已验证的公网 IP 发起连接；HTTPS 保留原域名的
+SNI 和证书验证。禁用代理、自动跳转和重试，不向目标网站转发 Cookie、Authorization 或调用方请求头。
+不会请求页面的脚本、图片、iframe 或刷新跳转。网页正文仅作为不可信参考资料。
+
+连接方式使用 [urllib3 的固定 IP 与自定义 SNI 支持](https://urllib3.readthedocs.io/en/1.26.13/advanced-usage.html#custom-sni-hostname)；
+DNS 与重定向边界参照 [OWASP SSRF 防护说明](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)。
+
+测试：`venv/bin/python -m unittest discover -s tests -p 'test_webpage.py'`。
+
 ### 系统要求
 
 [Python 3.7](https://www.python.org/downloads/)

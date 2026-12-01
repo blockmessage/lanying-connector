@@ -10,6 +10,21 @@ import lanying_utils
 
 
 class LoggingRedactionTests(unittest.TestCase):
+    def test_webpage_request_and_response_content_are_not_logged(self):
+        app = Flask(__name__)
+        lanying_logging.register_http_logging(app)
+
+        @app.post('/v1/webpages/read')
+        def read():
+            return {'content': 'private-page-text'}
+
+        with self.assertLogs(level='INFO') as captured:
+            app.test_client().post('/v1/webpages/read', json={'url': 'https://example.com/private-path'})
+        logs = '\n'.join(captured.output)
+        self.assertNotIn('private-path', logs)
+        self.assertNotIn('private-page-text', logs)
+        self.assertIn('webpage URL and content', logs)
+
     def test_inherited_history_bodies_are_not_logged(self):
         app = Flask(__name__)
         lanying_logging.register_http_logging(app)

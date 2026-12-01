@@ -117,6 +117,8 @@ def format_log_value(value, max_chars=HTTP_LOG_MAX_CHARS):
 
 
 def _omitted_body_for_log(path):
+    if path == '/v1/webpages/read':
+        return {'_omitted': 'webpage URL and content'}
     if path in _GROW_AI_TASK_PATHS:
         return {'_omitted': 'Grow AI task content'}
     if path == '/service/openai/sync_messages' or path.startswith((

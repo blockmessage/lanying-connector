@@ -8,6 +8,7 @@ import unittest
 from contextlib import ExitStack
 from unittest import mock
 from pathlib import Path
+from flask import Flask
 
 
 def _load_real_openai_compat():
@@ -342,6 +343,49 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         service_dir = str(Path(__file__).resolve().parents[1] / 'services')
         if service_dir not in sys.path:
             sys.path.insert(0, service_dir)
+
+    def test_webpage_endpoint_authenticates_and_only_accepts_url(self):
+        m = importlib.import_module('openai_service')
+        app = Flask(__name__)
+        app.register_blueprint(m.bp)
+        client = app.test_client()
+        with mock.patch.object(m, 'check_authorization', return_value={'result': 'error'}), \
+                mock.patch.object(m.lanying_webpage, 'read_webpage') as read:
+            self.assertEqual(401, client.post('/v1/webpages/read', json={'url': 'https://example.com'}).status_code)
+            read.assert_not_called()
+        with mock.patch.object(m, 'check_authorization', return_value={'result': 'ok', 'app_id': 'app'}), \
+                mock.patch.object(m.lanying_webpage, 'read_webpage', return_value={'result': 'ok', 'content': 'Facts'}) as read:
+            for body in [None, [], {}, {'url': 'https://example.com', 'headers': {'Cookie': 'secret'}}]:
+                self.assertEqual(400, client.post('/v1/webpages/read', json=body).status_code)
+            read.assert_not_called()
+            result = client.post('/v1/webpages/read', json={'url': 'https://example.com'})
+            self.assertEqual(200, result.status_code)
+            self.assertEqual('Facts', result.get_json()['content'])
+            read.assert_called_once_with('https://example.com')
+
+    def test_webpage_http_plugin_result_continues_model_reply(self):
+        m = importlib.import_module('openai_service')
+        plugin = json.loads((Path(__file__).resolve().parents[1] / 'configs/plugins/read-public-webpage.json').read_text())
+        function = plugin['functions'][0]
+        function['function_call']['url'] = plugin['endpoint'] + function['function_call']['url']
+        preset = {'functions': [function], 'messages': []}
+        call = {'id': 'web-call', 'type': 'function', 'function': {
+            'name': 'read_public_webpage', 'arguments': json.dumps({'url': 'https://example.com'})}}
+        result = {'result': 'ok', 'url': 'https://example.com/', 'content': 'Actual webpage facts'}
+        tool_messages = []
+        with mock.patch.object(m.lanying_ai_plugin, 'fill_function_info', create=True, side_effect=lambda app, info, *_args: info), \
+                mock.patch.object(m.lanying_utils, 'is_valid_public_url', return_value=True), \
+                mock.patch.object(m.lanying_utils, 'url_for_log', create=True, return_value='https://example.com'), \
+                mock.patch.object(m.requests, 'request', return_value=mock.Mock(text=json.dumps(result), status_code=200)) as request, \
+                mock.patch.object(m, 'add_debug_message'), \
+                mock.patch.object(m, 'append_message', side_effect=lambda app, preset, model, message: preset['messages'].append(message)), \
+                mock.patch.object(m, 'maybe_transform_preset_to_vision_preset', side_effect=lambda config, app, model, preset: preset), \
+                mock.patch.object(m, 'chat_or_force_function_call', return_value={'result': 'ok', 'reply': 'Grounded answer'}) as complete:
+            reply = m.handle_function_call('app', {}, call, preset, '', {}, 'openai', {}, tool_messages, [], {})
+        self.assertEqual('Grounded answer', reply['reply'])
+        self.assertEqual({'url': 'https://example.com'}, request.call_args.kwargs['json'])
+        self.assertEqual(result, json.loads(complete.call_args.args[-1]['messages'][-1]['content']))
+        self.assertEqual('web-call', tool_messages[-1]['tool_call_id'])
 
     def test_sync_messages_suppress_content_even_for_legacy_runs_without_a_run_id(self):
         from lanying_logging import RedactingFormatter

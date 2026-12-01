@@ -19,6 +19,7 @@ import lanying_token_budget
 import re
 import lanying_command
 import lanying_url_loader
+import lanying_webpage
 import lanying_vendor
 import lanying_utils
 import lanying_masked_config
@@ -760,6 +761,20 @@ def check_authorization(request):
     except Exception as e:
         logging.exception(e)
     return {'result':'error', 'msg':'bad_authorization', 'code':'bad_authorization'}
+
+@bp.route('/v1/webpages/read', methods=['POST'])
+def read_public_webpage():
+    auth = check_authorization(request)
+    if auth['result'] != 'ok':
+        return make_response({'result': 'error', 'message': 'Invalid API authorization.'}, 401)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or set(data) != {'url'}:
+        return make_response({'result': 'error', 'message': 'Provide a JSON object containing only url.'}, 400)
+    result = lanying_webpage.read_webpage(data['url'])
+    logging.info('Read public webpage | app_id:%s result:%s code:%s',
+                 auth['app_id'], result['result'], result.get('code', ''))
+    return make_response(result, 200 if result['result'] == 'ok' else 400)
+
 
 def check_embedding_authorization(request):
     try:
