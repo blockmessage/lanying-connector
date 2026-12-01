@@ -45,7 +45,9 @@ URL_FIELDS = {'hook_sentence_image', 'official_website_url', 'lanying_link'}
 TEMPLATE_API = 'https://api.github.com/repos/maxim-top/seenical-gitbook'
 # Official build.yml before and after the deployment-wait change.
 LEGACY_WORKFLOW_SHA256 = '64e2d51eb76f81357df9cd3d8a812cce493a0c849187d93eb30c4928cca2cc3b'
-WAIT_WORKFLOW_REF = 'c1aa9a803a5e2986ee3e35df5109edf1612a2a05'
+GITHUB_WAIT_WORKFLOW_SHA256 = '77b689a22915a53587eb1d50b42c6689d9defd4bb31d5ab395b62915080a2548'
+# Immutable file object from seenical-gitbook, independent of the template branch tip.
+CONNECTOR_WAIT_WORKFLOW_BLOB = '67aa552926ba30ce5b218cd43219aa19d0db63f5'
 COMBINED_LAYOUT_REF = '6b9463cc777603edf4577b4406d2d594f81fb307'
 # The three official pre-manifest builders share main(), but render different public URLs.
 LEGACY_LAYOUT_BUILDERS = {
@@ -187,15 +189,21 @@ def read_site_layout(repository, parent, site):
 
 
 def updated_deployment_workflow(repository, workflow, branch):
-    path = '.github/workflows/build.yml'
     if not workflow:
         return
     master_trigger = b'      - master\n'
     site_trigger = f'      - {branch}\n'.encode()
     normalized = workflow.replace(site_trigger, master_trigger, 2)
-    if hashlib.sha256(normalized).hexdigest() != LEGACY_WORKFLOW_SHA256:
+    if normalized != workflow and normalized.replace(master_trigger, site_trigger, 2) != workflow:
         return
-    updated = Repository(TEMPLATE_API, repository.headers).read(path, WAIT_WORKFLOW_REF)
+    if hashlib.sha256(normalized).hexdigest() not in (LEGACY_WORKFLOW_SHA256, GITHUB_WAIT_WORKFLOW_SHA256):
+        return
+    blob = Repository(TEMPLATE_API, repository.headers).request(
+        'GET', f'git/blobs/{CONNECTOR_WAIT_WORKFLOW_BLOB}', missing_ok=True)
+    if blob is None:
+        # Connector can be deployed before the new template. Recheck on the next sync.
+        return
+    updated = base64.b64decode(blob['content'])
     if normalized != workflow:
         updated = updated.replace(master_trigger, site_trigger, 2)
     return updated
@@ -351,13 +359,18 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
 
     footer = [p for p in book.get('plugins', []) if p.split('@', 1)[0].lstrip('-') in ('seenical', 'lanying-grow-ai')]
     upgrade_footer = seenical and footer in (['seenical@1.0.0'], ['seenical@1.0.1'])
+    workflow_path = '.github/workflows/build.yml'
+    workflow = repository.read(workflow_path, parent, optional=True) if seenical or level < 1 else None
+    replacement = updated_deployment_workflow(repository, workflow, branch) if seenical else None
+    entries = {}
+    if replacement is not None:
+        entries[workflow_path] = entry(workflow_path, repository.blob(replacement))
     if level >= 1 and not multilingual and not upgrade_footer:
-        return {}
+        return entries
 
     script_path = 'scripts/language_layout.py'
     script = None
     changes = {}
-    entries = {}
     updated_manifest = manifest.copy()
     updated = copy.deepcopy(book)
     if seenical and local_books is None:
@@ -366,16 +379,13 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
     managed_plugins = seenical and not any('plugins' in local for local in local_books.values())
 
     if level < 1:
-        workflow = repository.read('.github/workflows/build.yml', parent, optional=True) or b''
+        workflow = workflow or b''
         if legacy and (seenical or workflow):
             script = repository.read(script_path, parent, optional=True) or b''
             changes = layout_patch_v1(repository, parent, manifest, layout, workflow, script, upgrade_builder=seenical)
             if 'seenical.json' in changes:
                 updated_manifest = json.loads(changes['seenical.json'])
         if seenical:
-            updated_workflow = updated_deployment_workflow(repository, workflow, branch)
-            if updated_workflow is not None:
-                changes['.github/workflows/build.yml'] = updated_workflow
             # A custom/unmigrated legacy layout stays eligible on the next save.
             if not legacy or 'seenical.json' in changes:
                 updated_manifest['patch_level'] = 1

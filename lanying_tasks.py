@@ -42,6 +42,10 @@ slow_queue = Celery('slow_queue',
              broker=lanying_redis.get_slow_task_redis_server())
 slow_queue.conf.timezone = 'Asia/Shanghai'
 slow_queue.conf.beat_schedule = {
+    'verify_notified_site_deployments': {
+        'task': 'lanying_tasks.verify_notified_site_deployments',
+        'schedule': 10.0
+    },
     'seenical_conversation_cleanup_sweep': {
         'task': 'lanying_tasks.seenical_conversation_cleanup_sweep',
         'schedule': crontab(minute='*')
@@ -781,6 +785,11 @@ def grow_ai_deply_task_run(self, app_id, task_run_id, adopt_seenical=False, auto
                                            auto_upgrade_site_id=auto_upgrade_site_id)
     except Exception as e:
         raise self.retry(exc=e, countdown=10)
+
+@slow_queue.task
+def verify_notified_site_deployments():
+    lanying_grow_ai.verify_notified_deployments()
+
 
 @slow_queue.task(bind=True, max_retries=None, acks_late=True, reject_on_worker_lost=True)
 def grow_ai_site_language_sync_task(self, app_id, site_id):

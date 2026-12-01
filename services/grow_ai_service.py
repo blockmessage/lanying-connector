@@ -1,3 +1,4 @@
+import requests
 from flask import Blueprint, request, make_response, send_file, abort
 import logging
 import os
@@ -532,12 +533,30 @@ def release_finish():
     data = json.loads(text)
     repository = str(data['repository'])
     release = str(data['release'])
-    result = lanying_grow_ai.release_finish(repository, release, return_run_details=data.get('return_run_details') is True)
+    result = lanying_grow_ai.release_finish(repository, release,
+                                           return_run_details=data.get('return_run_details') is True,
+                                           return_deployment_id=data.get('return_deployment_id') is True)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
         resp = make_response({'code':200, 'data':result["data"]})
     return resp
+
+@bp.route("/grow_ai/deployment_status/<deployment_id>", methods=["GET"])
+def deployment_status(deployment_id):
+    try:
+        status = lanying_grow_ai.get_deployment_status(deployment_id)
+    except (requests.RequestException, ValueError):
+        resp = make_response({'code': 503, 'message': 'Deployment status is temporarily unavailable.'}, 503)
+        resp.headers['Cache-Control'] = 'no-store'
+        return resp
+    if status is None:
+        resp = make_response({'code': 404, 'message': 'Unknown or expired deployment ID.'}, 404)
+    else:
+        resp = make_response({'code': 200, 'data': {'status': status}})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
 
 @bp.route("/grow_ai/check_deploy", methods=["POST"])
 def check_deploy():

@@ -142,7 +142,7 @@ class GrowAIPatchTest(unittest.TestCase):
         response.json.return_value = {'workflow_run_id': 731}
         with mock.patch.object(grow, 'get_github_site', return_value='fixture'), \
                 mock.patch.object(grow, 'get_site', return_value={}), \
-                mock.patch.object(grow, 'set_deploy_code'), \
+                mock.patch.object(grow, 'set_deploy_code'), mock.patch.object(grow, 'record_accepted_deployment'), \
                 mock.patch.object(grow.lanying_utils, 'get_internet_connector_server', return_value='https://example.test', create=True), \
                 mock.patch.object(grow.requests, 'post', return_value=response, create=True) as dispatch:
             for requested, http_status, expected in (
@@ -161,7 +161,144 @@ class GrowAIPatchTest(unittest.TestCase):
                     self.assertEqual(result['result'], 'error' if expected is None else 'ok')
                     self.assertEqual(result.get('data'), expected)
 
-    def test_only_successful_deployment_records_language_from_release_commit(self):
+    def test_tracked_deployments_verify_only_the_dispatched_run(self):
+        grow = self.module
+        records, sites, queued = {}, {}, {}
+        redis = mock.MagicMock()
+        redis.pipeline.return_value.__enter__.return_value = redis
+        redis.setex.side_effect = lambda key, ttl, value: records.update({key: value.encode()})
+        redis.get.side_effect = records.get
+        redis.delete.side_effect = lambda key: records.pop(key, None)
+        redis.incr.side_effect = iter(range(1, 20))
+        redis.hget.side_effect = lambda key, field: sites.get(key, {}).get(field)
+        redis.transaction.side_effect = lambda fn, *keys, **kwargs: fn(redis)
+        redis.hexists.return_value = True
+        redis.hset.side_effect = lambda key, mapping: sites.setdefault(key, {}).update(mapping)
+
+        def zadd(key, mapping, nx=False):
+            for member, score in mapping.items():
+                if not nx or member not in queued:
+                    queued[member] = score
+
+        redis.zadd.side_effect = zadd
+        post_result = mock.Mock(status_code=200)
+        get_result = mock.Mock()
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_redis, 'redis_get', create=True,
+                                  side_effect=lambda client, key: client.get(key).decode() if client.get(key) else None), \
+                mock.patch.object(grow, 'get_site', return_value={}), \
+                mock.patch.object(grow, 'get_github_site', return_value='site'), \
+                mock.patch.object(grow.lanying_utils, 'get_internet_connector_server', create=True, return_value='https://example.test'), \
+                mock.patch.object(grow.requests, 'post', create=True, return_value=post_result) as dispatch, \
+                mock.patch.object(grow.requests, 'get', create=True, return_value=get_result) as check:
+            def submit(run_id):
+                post_result.json.return_value = {'workflow_run_id': run_id}
+                result = grow.start_deploy_github_action('app', '', 'site', 'owner', 'docs', 'tag', return_deployment_id=True)
+                body = dispatch.call_args.kwargs['json']
+                self.assertTrue(body['return_run_details'])
+                self.assertTrue(body['inputs']['callback_url'].endswith('&notify_only=1'))
+                return result['data'], body['inputs']['check_url'].split('code=')[1]
+
+            first, code = submit(731)
+            middle, _ = submit(798)
+            second, second_code = submit(812)
+            self.assertEqual({'success', 'deployment_id'}, set(first))
+            first_id, second_id = first['deployment_id'], second['deployment_id']
+            self.assertNotEqual(first_id, second_id)
+            self.assertEqual('error', grow.deploy_finish(first_id, 'ok')['result'])
+            self.assertIsNone(grow.get_deployment_status(code))
+            # Retry both a rejected enqueue and a lost acknowledgement after Redis added the ID.
+            with mock.patch.object(redis, 'zadd', side_effect=ConnectionError('unavailable')):
+                with self.assertRaises(ConnectionError):
+                    grow.deploy_finish(code, 'finished')
+            self.assertFalse(queued)
+            def lost_ack(*args, **kwargs):
+                zadd(*args, **kwargs)
+                raise ConnectionError('acknowledgement lost')
+            with mock.patch.object(redis, 'zadd', side_effect=lost_ack):
+                with self.assertRaises(ConnectionError):
+                    grow.deploy_finish(code, 'finished')
+            initial_score = queued[first_id]
+            for notice in ('finished', 'ok', 'error'):
+                self.assertTrue(grow.deploy_finish(code, notice)['data']['success'])
+            self.assertEqual('pending', sites[grow.get_site_key('app', 'site')]['deploy_result'])
+            self.assertEqual({first_id: initial_score}, queued)
+            check.assert_not_called()
+            get_result.json.return_value = {'id': 731, 'status': 'in_progress'}
+            self.assertEqual('pending', grow.get_deployment_status(first_id))
+            get_result.json.return_value = {'id': 812, 'status': 'completed', 'conclusion': 'success'}
+            with self.assertRaises(ValueError):
+                grow.get_deployment_status(first_id)
+            self.assertEqual('pending', sites[grow.get_site_key('app', 'site')]['deploy_result'])
+            check.side_effect = TimeoutError('network')
+            with self.assertRaises(TimeoutError):
+                grow.get_deployment_status(first_id)
+            check.side_effect = None
+            # Stop polling. The completion notice schedules the same verifier for the newer run.
+            grow.deploy_finish(second_code, 'finished')
+            self.assertEqual({first_id, second_id}, set(queued))
+            site_key = grow.get_site_key('app', 'site')
+            for did, lang in ((first_id, 'en'), (second_id, 'ja')):
+                key = grow.deployment_status_key(did) + ':run'
+                record = json.loads(records[key])
+                records[key] = json.dumps({**record, 'default_language': lang}).encode()
+            get_result.json.return_value = {'id': 812, 'status': 'completed', 'conclusion': 'success'}
+            self.assertEqual('succeeded', grow.get_deployment_status(second_id))
+            self.assertTrue(check.call_args.args[0].endswith('/runs/812'))
+            self.assertEqual('ja', sites[site_key]['site_languages_published_default'])
+
+            # Rechecking the older failure must not undo success or change the published language.
+            get_result.json.return_value = {'id': 731, 'status': 'completed', 'conclusion': 'failure'}
+            self.assertEqual('failed', grow.get_deployment_status(first_id))
+            self.assertTrue(check.call_args.args[0].endswith('/runs/731'))
+            self.assertEqual('success', sites[site_key]['deploy_result'])
+            # Another stale successful run must keep its own receipt without changing the site language.
+            stale_id = middle['deployment_id']
+            key = grow.deployment_status_key(stale_id) + ':run'
+            records[key] = json.dumps({**json.loads(records[key]), 'default_language': 'en'}).encode()
+            get_result.json.return_value = {'id': 798, 'status': 'completed', 'conclusion': 'success'}
+            self.assertEqual('succeeded', grow.get_deployment_status(stale_id))
+            self.assertEqual('ja', sites[site_key]['site_languages_published_default'])
+            check.reset_mock()
+            grow.deploy_finish(code, 'finished')
+            self.assertEqual({first_id, second_id}, set(queued))
+            self.assertEqual('failed', grow.get_deployment_status(first_id))
+            check.assert_not_called()
+            self.assertEqual(3, dispatch.call_count)
+            for status, run_id in ((204, None), (200, None), (200, 0)):
+                post_result.status_code = status
+                dispatch.reset_mock()
+                accepted, untracked_code = submit(run_id)
+                self.assertEqual({'success': True}, accepted)
+                self.assertTrue(grow.deploy_finish(untracked_code, 'ok')['data']['success'])
+                dispatch.assert_called_once()
+
+    def test_notice_worker_rechecks_only_due_receipts_until_terminal_or_expired(self):
+        grow = self.module
+        redis = mock.MagicMock()
+        due = {'id': 5}
+        redis.transaction.side_effect = lambda fn, *keys, **kwargs: fn(redis)
+        redis.zrangebyscore.side_effect = lambda _, minimum, now, **kwargs: [
+            key.encode() for key, score in due.items() if score <= now][:1]
+        redis.zadd.side_effect = lambda _, mapping: due.update({k.decode(): v for k, v in mapping.items()})
+        redis.zrem.side_effect = lambda _, k: due.pop(k, None)
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.requests, 'RequestException', OSError, create=True), \
+                mock.patch.object(grow.time, 'time') as clock, \
+                mock.patch.object(grow, 'get_deployment_status', side_effect=[OSError('timeout'), 'pending', 'succeeded', None]) as check, \
+                mock.patch.object(grow, 'start_deploy_github_action') as dispatch:
+            for now, count in ((0, 0), (5, 1), (10, 1), (35, 2), (65, 3)):
+                clock.return_value = now
+                grow.verify_notified_deployments()
+                self.assertEqual(count, check.call_count)
+            self.assertFalse(due)
+            due['expired'] = 60
+            grow.verify_notified_deployments()
+            self.assertFalse(due)
+            self.assertEqual([mock.call('id')] * 3 + [mock.call('expired')], check.call_args_list)
+            dispatch.assert_not_called()
+
+    def test_deployment_receipt_gets_language_from_release_commit(self):
         grow = self.module
         site = {'language': 'zh-hans', 'site_languages': {'default_language': 'ja'},
                 'site_languages_published_default': 'en'}
@@ -174,8 +311,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.lanying_utils, 'get_internet_connector_server', create=True, return_value='https://example.test'), \
                 mock.patch.object(grow.requests, 'post', create=True, return_value=mock.Mock(status_code=204)), \
                 mock.patch.object(grow.site_languages, 'read_site_layout') as read, \
-                mock.patch.object(grow, 'set_deploy_code') as save_code, \
-                mock.patch.object(grow, 'update_site_field') as update:
+                mock.patch.object(grow, 'set_deploy_code') as save_code, mock.patch.object(grow, 'record_accepted_deployment'):
             for layout, expected in (({'default_language': 'zh-hant'}, 'zh-hant'), (None, 'en')):
                 read.return_value = (layout, 'seenical.json', None)
                 grow.start_deploy_github_action('app', '', 'site', 'org', 'docs', 'tag', release_commit='release-sha')
@@ -184,16 +320,53 @@ class GrowAIPatchTest(unittest.TestCase):
                     repo.json.assert_called_with('book.json', 'release-sha')
                 receipt = save_code.call_args.args[1]
                 self.assertEqual(expected, receipt['default_language'])
-                with mock.patch.object(grow, 'get_deploy_code', return_value=receipt):
-                    grow.deploy_finish('code', 'error')
-                    self.assertFalse(any(call.args[2] == 'site_languages_published_default'
-                                         for call in update.call_args_list))
-                    grow.deploy_finish('code', 'ok')
-                    update.assert_any_call('app', 'site', 'site_languages_published_default', expected)
-                update.reset_mock()
-            with mock.patch.object(grow, 'get_deploy_code', return_value={'app_id': 'app', 'site_id': 'site'}):
-                grow.deploy_finish('old-code', 'ok')
-                update.assert_any_call('app', 'site', 'site_languages_published_default', '')
+
+    def test_in_flight_legacy_codes_sort_by_dispatch_time_before_numbered_runs(self):
+        grow = self.module
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection'), \
+                mock.patch.object(grow.lanying_redis, 'redis_get', create=True, return_value='{"app_id":"app"}'):
+            older = grow.get_deploy_code('old-1795507111000000')['dispatch_sequence']
+            newer = grow.get_deploy_code('old-1795507112000000')['dispatch_sequence']
+            self.assertLess(older, newer)
+            self.assertLess(newer, 1)
+
+    def test_legacy_callbacks_share_status_and_success_order_with_verified_runs(self):
+        grow = self.module
+        records = {'verified': b'pending'}
+        site = {'create_time': 1, 'site_languages_published_default': 'zh-hans', 'latest_deploy_sequence': 3}
+        redis = mock.Mock()
+        redis.transaction.side_effect = lambda fn, *keys, **kwargs: fn(redis)
+        redis.hget.side_effect = lambda key, field: site.get(field)
+        redis.hexists.side_effect = lambda key, field: field in site
+        redis.hset.side_effect = lambda key, mapping: site.update(mapping)
+        redis.setex.side_effect = lambda key, ttl, value: records.update({key: value.encode()})
+        base = {'app_id': 'app', 'site_id': 'site'}
+        old = {**base, 'dispatch_sequence': 1, 'default_language': 'en'}
+        middle = {**base, 'dispatch_sequence': 2, 'default_language': 'ja'}
+        latest = {**base, 'dispatch_sequence': 3, 'default_language': 'zh-hant'}
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_redis, 'redis_get', create=True, side_effect=lambda _, k: records[k].decode()), \
+                mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'get_deploy_code', side_effect={'old': old, 'middle': middle, 'pre-rollout': base}.get):
+            # Latest deployment failed, then an earlier successful publication was verified.
+            grow.record_deployment_result(latest, 'failed', 'verified')
+            grow.deploy_finish('middle', 'ok')
+            self.assertEqual(('failed', 'ja'), (site['deploy_result'], site['site_languages_published_default']))
+            grow.deploy_finish('old', 'ok')
+            grow.deploy_finish('pre-rollout', 'ok')
+            self.assertEqual(('failed', 'ja'), (site['deploy_result'], site['site_languages_published_default']))
+            # Reverse the protocols: an old verified success may supply the language after a new legacy failure.
+            site.clear()
+            site.update(create_time=1, latest_deploy_sequence=2)
+            records['verified'] = b'pending'
+            grow.deploy_finish('middle', 'error')
+            grow.record_deployment_result(old, 'succeeded', 'verified')
+            self.assertEqual(('failed', 'en'), (site['deploy_result'], site['site_languages_published_default']))
+            # Once a newer success exists, neither type of late callback can roll it back.
+            grow.record_deployment_result(latest, 'succeeded')
+            grow.deploy_finish('middle', 'error')
+            grow.deploy_finish('old', 'ok')
+            self.assertEqual(('success', 'zh-hant'), (site['deploy_result'], site['site_languages_published_default']))
 
     def test_hosted_template_selection_only_applies_to_new_repositories(self):
         grow = self.module

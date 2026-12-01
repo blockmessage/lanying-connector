@@ -21,6 +21,21 @@ class GrowAIPreviewTest(unittest.TestCase):
         app.register_blueprint(grow_ai_service.bp)
         return app
 
+    def test_deployment_status_is_read_only_and_uncached(self):
+        client = self.create_grow_ai_app().test_client()
+        path = '/grow_ai/deployment_status/' + 'a' * 32
+        with patch.object(lanying_grow_ai, 'get_deployment_status', side_effect=['pending', 'succeeded', None]):
+            for state in ('pending', 'succeeded'):
+                response = client.get(path)
+                self.assertEqual({'code': 200, 'data': {'status': state}}, response.get_json())
+                self.assertEqual('no-store', response.headers['Cache-Control'])
+            self.assertEqual(404, client.get(path).status_code)
+            self.assertEqual(405, client.post(path).status_code)
+        with patch.object(lanying_grow_ai, 'get_deployment_status', side_effect=lanying_grow_ai.requests.Timeout):
+            response = client.get(path)
+            self.assertEqual(503, response.status_code)
+            self.assertEqual('no-store', response.headers['Cache-Control'])
+
     def test_download_file_allows_configured_origin(self):
         app = self.create_grow_ai_app()
         with patch.object(lanying_grow_ai, 'get_download_file', return_value={
@@ -588,12 +603,12 @@ class GrowAIPreviewTest(unittest.TestCase):
         with patch.object(lanying_grow_ai, 'get_deploy_code', return_value={
             'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1'
         }), patch.object(lanying_grow_ai, 'get_site', return_value={}), \
-                patch.object(lanying_grow_ai, 'update_site_field') as update, \
+                patch.object(lanying_grow_ai, 'record_deployment_result', return_value=('failed', True)) as record, \
                 patch.object(lanying_grow_ai, 'dispatch_clear_preview') as clear:
             result = lanying_grow_ai.deploy_finish('code', 'error')
 
         self.assertFalse(result['data']['success'])
-        update.assert_any_call('app', 'site', 'deploy_result', 'failed')
+        self.assertEqual('failed', record.call_args.args[1])
         clear.assert_not_called()
 
     def test_direct_deploy_discards_site_preview(self):
@@ -652,6 +667,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         with patch.object(lanying_grow_ai, 'get_deploy_code', return_value={
             'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1'
         }), patch.object(lanying_grow_ai, 'get_site', return_value=site), \
+                patch.object(lanying_grow_ai, 'record_deployment_result', return_value=('succeeded', True)), \
                 patch.object(lanying_grow_ai, 'get_preview', return_value=preview), \
                 patch.object(lanying_grow_ai.lanying_redis, 'get_redis_connection', return_value=redis), \
                 patch.object(lanying_grow_ai, 'dispatch_clear_preview', return_value={
