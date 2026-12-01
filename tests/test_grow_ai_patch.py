@@ -191,7 +191,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 self.assertEqual('retry', grow.check_deploy(code, 10)['result'])
                 # A second worker picking up the same head cannot send another POST.
                 self.assertIsNone(grow.dispatch_site_queue_head(grow.get_deploy_code(code)['deployment_id']))
-                if version == 991:
+                if version in (991, 998):
                     raise TimeoutError('dispatch response lost')
                 response = mock.Mock(status_code=422 if version == 995 else 200)
                 response.json.return_value = {'workflow_run_id': version}
@@ -302,6 +302,35 @@ class GrowAIPatchTest(unittest.TestCase):
             tick()
             self.assertEqual('failed', grow.get_deployment_status(rejected['deployment_id']))
             self.assertEqual([995, 996], launched[-2:])
+
+            # Each head gets its own 30 minutes, including when GitHub never returns a run ID.
+            head, next_head, tail = [submit(n, 'slow') for n in (997, 998, 999)]
+            outcomes[997] = 'timeout'
+            tick()
+            now += 1799
+            with self.assertRaises(TimeoutError):
+                grow.get_deployment_status(head['deployment_id'])
+            self.assertEqual('pending', grow.get_deployment_status(next_head['deployment_id']))
+            now += 1
+            grow.verify_notified_deployments()
+            self.assertEqual('failed', grow.get_deployment_status(head['deployment_id']))
+            self.assertEqual([997, 998], launched[-2:])
+            reason = json.loads(records[grow.deployment_status_key(head['deployment_id']) + ':run'])['failure_reason']
+            self.assertIn('30 minutes', reason)
+            self.assertEqual('pending', grow.get_deployment_status(next_head['deployment_id']))
+            outcomes[997] = 'success'
+            grow.deploy_finish(callback_codes[997], 'finished')
+            self.assertEqual('failed', grow.get_deployment_status(head['deployment_id']))
+            self.assertEqual(head, submit(997, 'slow'))
+
+            # A delayed workflow reaching the upload check can also expire its own receipt.
+            now += 1800
+            self.assertEqual('error', grow.check_deploy(callback_codes[998], 10)['result'])
+            self.assertEqual('failed', grow.get_deployment_status(next_head['deployment_id']))
+            grow.verify_notified_deployments()
+            self.assertEqual([997, 998, 999], launched[-3:])
+            outcomes[999] = 'success'
+            self.assertEqual('succeeded', grow.get_deployment_status(tail['deployment_id']))
 
     def test_notice_worker_rechecks_only_due_receipts_until_terminal_or_expired(self):
         grow = self.module

@@ -4256,6 +4256,7 @@ def make_site_full_url(site_name):
 
 DEPLOY_ACTIONS_API = 'https://api.github.com/repos/maxim-top/im.gitbook/actions'
 DEPLOYMENT_RECEIPT_TTL = 3600
+SITE_DEPLOYMENT_TIMEOUT_SECONDS = 30 * 60
 UNNUMBERED_DEPLOYMENT = -(1 << 63)
 DEPLOYMENT_VERIFICATION_QUEUE = 'lanying_connector:grow_ai:pending_verifications'
 
@@ -4293,6 +4294,13 @@ def reserve_site_deployment(receipt, release_key):
     return redis.transaction(reserve, release_key, queue, site_key, value_from_callable=True)
 
 
+def expire_site_deployment(receipt, status_key):
+    started = receipt.get('dispatch_started_at')
+    if receipt.get('site_queue') and started is not None and time.time() >= started + SITE_DEPLOYMENT_TIMEOUT_SECONDS:
+        status, _ = record_deployment_result(receipt, 'failed', status_key, 'Site deployment timed out after 30 minutes.')
+        return status
+
+
 def get_deployment_status(deployment_id, *, recover_dispatch=False):
     if not re.fullmatch(r'[0-9a-f]{32}', deployment_id):
         return None
@@ -4305,6 +4313,9 @@ def get_deployment_status(deployment_id, *, recover_dispatch=False):
     if not record:  # In-flight receipts issued before server-side verification.
         return status
     receipt = json.loads(record)
+    expired = expire_site_deployment(receipt, key)
+    if expired:
+        return expired
     run_id = receipt.get('run_id')
     if not run_id and recover_dispatch:
         run_id = recover_deployment_run(receipt)
@@ -4363,7 +4374,10 @@ def record_deployment_result(receipt, final, status_key=None, failure_reason='de
             if successor:
                 pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {successor: time.time()})
             pipe.set(status_key, final)
-            pipe.set(status_key + ':run', json.dumps({'run_id': receipt.get('run_id')}))
+            result = {'run_id': receipt.get('run_id')}
+            if final == 'failed':
+                result['failure_reason'] = failure_reason
+            pipe.set(status_key + ':run', json.dumps(result))
         elif status_key:
             pipe.setex(status_key, DEPLOYMENT_RECEIPT_TTL, final)
         return final, current_site
@@ -4449,6 +4463,8 @@ def check_deploy(deploy_code, release_size):
         if redis.get(key) != b'pending':
             return {'result': 'error', 'message': 'deployment is no longer pending'}
         record = json.loads(redis.get(key + ':run'))
+        if expire_site_deployment(record, key):
+            return {'result': 'error', 'message': 'deployment is no longer pending'}
         if not record.get('run_id') and not recover_deployment_run(record):
             return {'result': 'retry', 'message': 'recording deployment run ID'}
     app_id = code_info['app_id']
