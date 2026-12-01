@@ -5076,18 +5076,22 @@ def repository_fields(repo_id, full_name):
 
 
 def verify_repository_token_write(name, token):
-    # GitHub reports account permissions on repository metadata. Creating the
-    # same unreferenced empty blob proves Contents: write without changing a ref.
+    # A fixed, unreferenced blob tests this token's Contents: write without changing files or branches.
     try:
         response = requests.post(f'https://api.github.com/repos/{name}/git/blobs',
                                  headers={'Authorization': f'Bearer {token}'},
-                                 json={'content': '', 'encoding': 'utf-8'}, timeout=10, allow_redirects=False)
-    except requests.RequestException:
+                                 json={'content': 'Repository write check', 'encoding': 'utf-8'},
+                                 timeout=10, allow_redirects=False)
+    except requests.RequestException as error:
+        logging.warning('GitHub write check failed for %s (%s)', name, type(error).__name__)
         raise ValueError('无法核实 GitHub Token 的写权限，请稍后重试。') from None
+    if response.status_code == 201:
+        return
+    logging.warning('GitHub write check failed for %s (HTTP %s, request ID %s)',
+                    name, response.status_code, response.headers.get('X-GitHub-Request-Id', '-'))
     if response.status_code in (401, 403, 404):
         raise ValueError('请使用对该 GitHub 仓库有内容写权限的 Token。')
-    if response.status_code != 201:
-        raise ValueError('无法核实 GitHub Token 的写权限，请稍后重试。')
+    raise ValueError(f'无法核实 GitHub Token 的写权限（HTTP {response.status_code}），请稍后重试。')
 
 
 def writable_repository_fields(url, token):
@@ -6686,6 +6690,7 @@ def prepare_hosted_repository(site):
         name = f"{template_name}-{site['site_id']}-{site['create_time']}"
         source = f'maxim-top/{template_name}'
         description = f'Created from {source}'
+        initializing_seenical = site.get('site_template') == 'seenical' and site.get('github_hosting') == 'on'
         try:
             github = get_github()
             organization = github.get_organization(org)
@@ -6698,9 +6703,15 @@ def prepare_hosted_repository(site):
                 repo = github.get_repo(f'{org}/{name}')
                 if repo.description != description:
                     raise ValueError('Repository exists with a different template.')
-                fields = writable_repository_fields(repo.html_url, get_github_token())
+                if initializing_seenical:
+                    if repo.full_name.lower() != f'{org}/{name}'.lower():
+                        raise ValueError('Hosted repository no longer has the expected name.')
+                    fields = repository_fields(repo.id, repo.full_name)
+                else:
+                    fields = writable_repository_fields(repo.html_url, get_github_token())
             else:
-                verify_repository_token_write(repo.full_name, get_github_token())
+                if not initializing_seenical:
+                    verify_repository_token_write(repo.full_name, get_github_token())
                 fields = repository_fields(repo.id, repo.full_name)
         except ValueError:
             raise

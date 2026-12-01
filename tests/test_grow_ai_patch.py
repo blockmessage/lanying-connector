@@ -632,11 +632,37 @@ class GrowAIPatchTest(unittest.TestCase):
             allocate.assert_not_called()
             http.post.assert_called_once_with('https://api.github.com/repos/Org/Renamed/git/blobs',
                                               headers={'Authorization': 'Bearer fixture'},
-                                              json={'content': '', 'encoding': 'utf-8'}, timeout=10, allow_redirects=False)
+                                              json={'content': 'Repository write check', 'encoding': 'utf-8'}, timeout=10, allow_redirects=False)
             http.post.return_value.status_code = 201
             fields = grow.writable_repository_fields('git@github.com:Org/Old.git', 'fixture')
             self.assertEqual('19', fields['github_repository_id'])
             self.assertEqual('https://github.com/Org/Renamed', fields['github_url'])
+
+    def test_seenical_initialization_uses_generated_repo_without_a_write_probe(self):
+        grow = self.module
+        github = mock.Mock()
+        name = 'seenical-gitbook-60-1796112925'
+        full_name = f'Org/{name}'
+        source = 'maxim-top/seenical-gitbook'
+        template = mock.Mock()
+        repo = mock.Mock(id=352, full_name=full_name, description=f'Created from {source}')
+        github.get_repo.side_effect = {source: template, full_name: repo}.__getitem__
+        create = github.get_organization.return_value.create_repo_from_template
+        create.side_effect = [repo, ValueError('already exists')]
+        site = dict(site_id='60', create_time=1796112925, site_template='seenical', github_hosting='on')
+        with mock.patch.object(grow, 'get_github', return_value=github), \
+                mock.patch.object(grow, 'get_github_org', return_value='Org'), \
+                mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True), \
+                mock.patch.object(grow, 'requests') as http:
+            initial = grow.prepare_hosted_repository(site)
+            retry = grow.prepare_hosted_repository(site)
+            self.assertEqual(f'https://github.com/{full_name}', initial['github_hosting_url'])
+            self.assertEqual('352', initial['github_repository_id'])
+            self.assertEqual(initial, retry)
+            self.assertEqual([mock.call(source), mock.call(source), mock.call(full_name)], github.get_repo.call_args_list)
+            self.assertEqual([name, name], [call.kwargs['name'] for call in create.call_args_list])
+            http.get.assert_not_called()
+            http.post.assert_not_called()
 
     def test_create_rejects_legacy_binding_under_former_repository_name(self):
         grow = self.module
