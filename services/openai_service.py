@@ -20,6 +20,7 @@ import re
 import lanying_command
 import lanying_url_loader
 import lanying_webpage
+import lanying_webpage_limits
 import lanying_vendor
 import lanying_utils
 import lanying_masked_config
@@ -770,7 +771,13 @@ def read_public_webpage():
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or set(data) != {'url'}:
         return make_response({'result': 'error', 'message': 'Provide a JSON object containing only url.'}, 400)
-    result = lanying_webpage.read_webpage(data['url'])
+    try:
+        with lanying_webpage_limits.permit(auth['app_id']):
+            result = lanying_webpage.read_webpage(data['url'])
+    except lanying_webpage_limits.WebpageLimitError as error:
+        response = make_response({'result': 'error', 'code': error.code, 'message': error.message}, error.status)
+        response.headers['Retry-After'] = str(error.retry_after)
+        return response
     logging.info('Read public webpage | app_id:%s result:%s code:%s',
                  auth['app_id'], result['result'], result.get('code', ''))
     return make_response(result, 200 if result['result'] == 'ok' else 400)

@@ -350,18 +350,53 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         app.register_blueprint(m.bp)
         client = app.test_client()
         with mock.patch.object(m, 'check_authorization', return_value={'result': 'error'}), \
+                mock.patch.object(m.lanying_webpage_limits, 'permit') as permit, \
                 mock.patch.object(m.lanying_webpage, 'read_webpage') as read:
             self.assertEqual(401, client.post('/v1/webpages/read', json={'url': 'https://example.com'}).status_code)
             read.assert_not_called()
+            permit.assert_not_called()
         with mock.patch.object(m, 'check_authorization', return_value={'result': 'ok', 'app_id': 'app'}), \
+                mock.patch.object(m.lanying_webpage_limits, 'permit') as permit, \
                 mock.patch.object(m.lanying_webpage, 'read_webpage', return_value={'result': 'ok', 'content': 'Facts'}) as read:
             for body in [None, [], {}, {'url': 'https://example.com', 'headers': {'Cookie': 'secret'}}]:
                 self.assertEqual(400, client.post('/v1/webpages/read', json=body).status_code)
             read.assert_not_called()
-            result = client.post('/v1/webpages/read', json={'url': 'https://example.com'})
+            permit.assert_not_called()
+            result = client.post('/v1/webpages/read', json={'url': 'https://example.com'}, headers={'app_id': 'spoofed'})
             self.assertEqual(200, result.status_code)
             self.assertEqual('Facts', result.get_json()['content'])
             read.assert_called_once_with('https://example.com')
+            permit.assert_called_once_with('app')
+
+    def test_webpage_admission_errors_do_not_fetch(self):
+        m = importlib.import_module('openai_service')
+        app = Flask(__name__)
+        app.register_blueprint(m.bp)
+        for status, code, retry in [(429, 'webpage_busy', 1), (429, 'webpage_rate_limited', 30),
+                                    (503, 'webpage_unavailable', 5)]:
+            with self.subTest(code=code), \
+                    mock.patch.object(m, 'check_authorization', return_value={'result': 'ok', 'app_id': 'app'}), \
+                    mock.patch.object(m.lanying_webpage_limits, 'permit', side_effect=
+                                      m.lanying_webpage_limits.WebpageLimitError(status, code, 'Try later.', retry)), \
+                    mock.patch.object(m.lanying_webpage, 'read_webpage') as read:
+                response = app.test_client().post('/v1/webpages/read', json={'url': 'https://example.com'})
+                self.assertEqual(status, response.status_code)
+                self.assertEqual(code, response.get_json()['code'])
+                self.assertEqual(str(retry), response.headers['Retry-After'])
+                read.assert_not_called()
+
+    def test_webpage_endpoint_releases_permit_on_reader_exception(self):
+        m = importlib.import_module('openai_service')
+        app = Flask(__name__)
+        app.testing = True
+        app.register_blueprint(m.bp)
+        with mock.patch.object(m, 'check_authorization', return_value={'result': 'ok', 'app_id': 'app'}), \
+                mock.patch.object(m.lanying_webpage_limits, 'permit') as permit, \
+                mock.patch.object(m.lanying_webpage, 'read_webpage', side_effect=RuntimeError('reader failed')):
+            permit.return_value.__exit__.return_value = False
+            with self.assertRaisesRegex(RuntimeError, 'reader failed'):
+                app.test_client().post('/v1/webpages/read', json={'url': 'https://example.com'})
+            self.assertEqual(RuntimeError, permit.return_value.__exit__.call_args.args[0])
 
     def test_webpage_http_plugin_result_continues_model_reply(self):
         m = importlib.import_module('openai_service')
