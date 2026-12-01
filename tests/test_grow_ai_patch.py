@@ -164,6 +164,37 @@ class GrowAIPatchTest(unittest.TestCase):
             self.assertEqual(('unknown', None), grow.publication_pr_state(redis, 'app', url, sites, None))
             self.assertEqual(('open', 'A'), grow.publication_pr_state(redis, 'app', url, sites, 'A'))
 
+    def test_periodic_check_tracks_an_ordinary_pr_without_a_console_reader(self):
+        grow = self.module
+        redis = mock.MagicMock()
+        records = {}
+        url = 'https://github.com/owner/docs/pull/8'
+        member = json.dumps(['app', 'site', url]).encode()
+        redis.sscan_iter.return_value = [member]
+        redis.get.side_effect = records.get
+        redis.set.side_effect = lambda k, v, **opts: records.update({k: v}) or True
+        redis.setex.side_effect = lambda k, ttl, v: records.update({k: v})
+        response = mock.Mock()
+        site = dict(site_id='site', github_url='https://github.com/owner/docs')
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_redis, 'redis_get', side_effect=lambda client, k: records.get(k), create=True), \
+                mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow.requests, 'get', create=True, return_value=response), \
+                mock.patch.object(grow.requests, 'RequestException', OSError, create=True), \
+                mock.patch.object(grow, 'track_site_build', return_value='receipt') as track:
+            response.json.return_value = {'state': 'open'}
+            grow.reconcile_publication_pull_requests()
+            track.assert_not_called()
+            response.raise_for_status.side_effect = TimeoutError()
+            grow.reconcile_publication_pull_requests()
+            redis.srem.assert_not_called()
+            response.raise_for_status.side_effect = None
+            response.json.return_value = {'merged': True, 'merge_commit_sha': 'a' * 40}
+            grow.reconcile_publication_pull_requests()
+            track.assert_called_once_with('app', site, 'owner/docs', 'a' * 40)
+            self.assertEqual('receipt', records[grow.pull_request_task_key('app', 'owner/docs', 8) + ':state:receipt'])
+            redis.srem.assert_called_once_with(grow.PENDING_PUBLICATION_PRS, member)
+
     def test_failed_workflow_uses_preflight_then_verified_attempt_step(self):
         grow = self.module
         receipt_id = 'a' * 32
@@ -456,11 +487,33 @@ class GrowAIPatchTest(unittest.TestCase):
                 grow.get_deployment_status(third, recover_dispatch=True)
                 self.assertEqual('build_cancelled', grow.publication_stage(redis, third))
                 self.assertEqual('site_running', grow.publication_stage(redis, second))
+                retry = grow.track_site_build('app', source_site, 'owner/src', sha_c,
+                                              dict(id=99, run_attempt=2))
+                self.assertNotEqual(third, retry)
+                self.assertEqual('build_cancelled', grow.publication_stage(redis, third))
+                self.assertEqual('building', grow.publication_stage(redis, third, follow_retries=True))
+
                 self.assertEqual([second], lists['lanying_connector:grow_ai:deploy_fifo:src'])
                 outcomes[1005] = 'success'
                 self.assertEqual('succeeded', grow.get_deployment_status(second))
                 self.assertEqual('failed', sites[grow.get_site_key('app', 'src')]['deploy_result'])
                 self.assertEqual('1005', sites[grow.get_site_key('app', 'src')]['published_release'])
+                # A packaged release is accepted before its first branch lookup.
+                with mock.patch.object(grow, 'source_is_branch_head', side_effect=TimeoutError):
+                    ready = submit(1006, 'src', release_commit=sha_c)['deployment_id']
+                    self.assertEqual(retry, ready)
+                    tick()
+                    self.assertNotIn(1006, launched)
+                    self.assertEqual('1006', json.loads(records[grow.deployment_status_key(ready) + ':run'])['release'])
+                tick()
+                self.assertEqual(1, launched.count(1006))
+                outcomes[1006] = 'success'
+                tick()
+                self.assertEqual('deployed', grow.publication_stage(redis, third, follow_retries=True))
+                self.assertEqual('build_cancelled', grow.publication_stage(redis, third))
+                self.assertEqual(ready, submit(1006, 'src', release_commit=sha_c)['deployment_id'])
+                self.assertEqual(1, launched.count(1006))
+
 
     def test_notice_worker_rechecks_only_due_receipts_until_terminal_or_expired(self):
         grow = self.module
@@ -889,7 +942,7 @@ class GrowAIPatchTest(unittest.TestCase):
         site = {'site_id': 58, 'language': 'zh-hans', 'max_latest_num': 5, 'site_template': 'seenical',
                 'github_hosting': 'on', 'github_url': url, 'github_hosting_url': url}
         run = {'status': 'success', 'task_id': 'task', 'zip_file': 'result.zip', 'article_language': 'en'}
-        redis = mock.Mock()
+        redis = mock.MagicMock()
         redis.lock.side_effect = lambda *args, **kwargs: nullcontext()
         repo = mock.Mock()
         repo.create_commit.return_value = ('patch', 'patch-tree')
@@ -936,6 +989,11 @@ class GrowAIPatchTest(unittest.TestCase):
                 self.assertEqual('ok', result['result'])
                 patches.assert_called_with(repo, 'base', 'master', site, layout, 'seenical.json', mock.ANY,
                                            root_tree={'sha': 'base-tree'})
+                if mode == 'pull_request' and not preview:
+                    pipe = redis.pipeline.return_value.__enter__.return_value
+                    pipe.sadd.assert_called_once_with(grow.PENDING_PUBLICATION_PRS,
+                                                      json.dumps(['app', '58', result['data']['pr_url']]))
+                    pipe.execute.assert_called_once()
                 self.assertEqual(bool(not preview and mode == 'branch'), track_build.called)
                 self.assertEqual(int(pending), repo.create_commit.call_count)
                 posted = {c.args[0].split(url.replace('github.com', 'api.github.com/repos'))[-1]: c.kwargs['json']

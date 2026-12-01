@@ -815,6 +815,7 @@ def grow_ai_preview_task(app_id, preview_id):
 
 @slow_queue.task
 def grow_ai_preview_reconcile_task():
+    lanying_grow_ai.reconcile_publication_pull_requests()
     lanying_grow_ai.reconcile_preview_pull_requests()
 
 global_grow_ai_cdn_config_task_run_max_retries=60
