@@ -310,10 +310,12 @@ BUTLER_API_POLICY = {
     ('POST', '/app/grow_ai/create_site'): ('write', set(SITE_CHANGE_PROPERTIES)),
     ('POST', '/app/grow_ai/configure_site'): ('write', set(SITE_CHANGE_PROPERTIES) | {'site_id'}),
     ('GET', '/app/grow_ai/site_statistics'): ('read', {'site_id', 'start_date', 'end_date', 'targets'}),
-    ('GET', '/app/grow_ai/get_site_custom_domain_info'): ('read', {'site_id'}),
-    ('GET', '/app/grow_ai/site_custom_domain_check_cname'): ('write', {'site_id'}),
+    ('GET', '/app/grow_ai/get_site_custom_domain_info'): ('read', {'site_id', 'domain_id'}),
+    ('GET', '/app/grow_ai/site_custom_domain_check_cname'): ('write', {'site_id', 'domain_id'}),
     ('GET', '/app/grow_ai/get_site_custom_domain_info_list'): ('read', set()),
-    ('POST', '/app/grow_ai/create_custom_domain'): ('destructive', {'site_id', 'domain_name', 'scope'}),
+    ('POST', '/app/grow_ai/remove_custom_domain'): ('destructive', {'site_id', 'domain_id'}),
+    ('POST', '/app/grow_ai/set_primary_custom_domain'): ('write', {'site_id', 'domain_id'}),
+    ('POST', '/app/grow_ai/create_custom_domain'): ('destructive', {'site_id', 'domain_name', 'scope', 'domain_id'}),
 }
 BUTLER_API_RESULT_FIELDS = {
     ('GET', '/app/config/lanying_connector/status'): {
@@ -368,7 +370,9 @@ BUTLER_API_RESULT_FIELDS = {
     ('GET', '/app/grow_ai/site_custom_domain_check_cname'): {
         'site_id', 'domain_id', 'domain_name', 'scope', 'state', 'cname',
         'cname_ready', 'cdn_status', 'task_status'},
-    ('GET', '/app/grow_ai/get_site_custom_domain_info_list'): {'list', 'total'},
+    ('GET', '/app/grow_ai/get_site_custom_domain_info_list'): {'list', 'total', 'max_domain_num'},
+    ('POST', '/app/grow_ai/remove_custom_domain'): {'success', 'site_id', 'domain_id'},
+    ('POST', '/app/grow_ai/set_primary_custom_domain'): {'success', 'site_id', 'domain_id'},
     ('POST', '/app/grow_ai/create_custom_domain'): {
         'site_id', 'domain_id', 'domain_name', 'scope', 'state', 'status', 'cname',
         'verify_key', 'verify_code', 'root_domain'},

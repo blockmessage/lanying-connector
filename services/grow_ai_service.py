@@ -848,7 +848,7 @@ def create_custom_domain():
     scope = str(data.get('scope', 'global'))
     max_domain_num = int(data['max_domain_num'])
     check_verify_owner = str(data.get('check_verify_owner', 'off'))
-    result = lanying_grow_ai.create_custum_domain(app_id, site_id, domain_name, scope, tenement_id, check_verify_owner, max_domain_num)
+    result = lanying_grow_ai.create_custum_domain(app_id, site_id, domain_name, scope, tenement_id, check_verify_owner, max_domain_num, data.get("domain_id"))
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -864,7 +864,7 @@ def get_site_custom_domain_info():
     data = json.loads(text)
     app_id = str(data['app_id'])
     site_id = str(data['site_id'])
-    result = lanying_grow_ai.get_site_custom_domain_info(app_id, site_id)
+    result = lanying_grow_ai.get_site_custom_domain_info(app_id, site_id, data.get("domain_id"))
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -879,7 +879,7 @@ def get_site_custom_domain_info_list():
     text = request.get_data(as_text=True)
     data = json.loads(text)
     app_id = str(data['app_id'])
-    result = lanying_grow_ai.get_site_custom_domain_info_list(app_id)
+    result = lanying_grow_ai.get_site_custom_domain_info_list(app_id, data.get("max_domain_num"))
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -896,12 +896,38 @@ def check_domain_cname():
     app_id = str(data['app_id'])
     site_id = str(data['site_id'])
     tenement_id = str(data['tenement_id'])
-    result = lanying_grow_ai.check_domain_cname(app_id, site_id, tenement_id)
+    result = lanying_grow_ai.check_domain_cname(app_id, site_id, tenement_id, data.get("domain_id"))
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
         resp = make_response({'code':200, 'data':result.get("data",{})})
     return resp
+
+@bp.route("/service/grow_ai/remove_custom_domain", methods=["POST"])
+def remove_custom_domain():
+    if not check_access_token_valid():
+        return make_response({'code': 401, 'message': 'bad authorization'})
+    data = json.loads(request.get_data(as_text=True))
+    if not data or not all(data.get(key) for key in ('app_id', 'site_id', 'domain_id')):
+        return make_response({'code': 400, 'message': 'domain_parameters_invalid'})
+    result = lanying_grow_ai.remove_custom_domain(str(data['app_id']), str(data['site_id']), str(data['domain_id']))
+    if result['result'] != 'ok':
+        return make_response({'code': 400, 'message': result['message']})
+    return make_response({'code': 200, 'data': result['data']})
+
+
+@bp.route("/service/grow_ai/set_primary_custom_domain", methods=["POST"])
+def set_primary_custom_domain():
+    if not check_access_token_valid():
+        return make_response({'code': 401, 'message': 'bad authorization'})
+    data = json.loads(request.get_data(as_text=True))
+    if not data or not all(data.get(key) for key in ('app_id', 'site_id', 'domain_id')):
+        return make_response({'code': 400, 'message': 'domain_parameters_invalid'})
+    result = lanying_grow_ai.set_primary_custom_domain(str(data['app_id']), str(data['site_id']), str(data['domain_id']))
+    if result['result'] != 'ok':
+        return make_response({'code': 400, 'message': result['message']})
+    return make_response({'code': 200, 'data': result['data']})
+
 
 @bp.route("/service/grow_ai/domain_num_limit_changed", methods=["POST"])
 def domain_num_limit_changed():

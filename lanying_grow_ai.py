@@ -38,7 +38,7 @@ import lanying_oss
 import lanying_agent_tools_storage
 import lanying_seenical_deletion as conversation_deletion
 from github import Github
-from redis.exceptions import LockNotOwnedError, RedisError, WatchError
+from redis.exceptions import LockError, LockNotOwnedError, RedisError, WatchError
 from redis.lock import Lock
 
 ARTICLE_LANGUAGE_VALUES = {'auto', *site_languages.LANGUAGES}
@@ -7007,70 +7007,108 @@ def get_custom_domain_info(app_id, site_id, domain_id):
     redis = lanying_redis.get_redis_connection()
     return lanying_redis.redis_hgetall(redis, get_custom_domain_info_key(app_id, site_id, domain_id))
 
+def site_domain_ids(site):
+    # Old sites have one binding. Never discover orphaned historical records.
+    if not site:
+        return []
+    if 'domain_ids' in site:
+        return [str(value) for value in json.loads(site['domain_ids'])]
+    return [str(site['domain_id'])] if site.get('domain_id') else []
+
+
+def custom_domain_operation(function):
+    """Serialize quota/membership changes and workers per App, without Redis Lua."""
+    from functools import wraps
+    @wraps(function)
+    def call(app_id, *args, **kwargs):
+        redis = lanying_redis.get_redis_connection()
+        try:
+            with redis.lock(f'lanying-connector:custom-domains-lock:{app_id}',
+                            timeout=1200, blocking_timeout=5, lock_class=SiteRepositoryLock):
+                return function(app_id, *args, **kwargs)
+        except LockError:
+            return {'result': 'error', 'message': 'domain_operation_busy', 'retry': True, 'retry_delay_time': 10}
+    return call
+
+
+def app_custom_domains(app_id):
+    domains = []
+    # Keep the existing site ordering for quota reductions; within each site,
+    # allocation follows addition order and does not change with Primary.
+    for site in get_site_list(app_id)['data']['list']:
+        for domain_id in site_domain_ids(site):
+            domain = get_custom_domain_info(app_id, site['site_id'], domain_id)
+            if domain:
+                domains.append({**domain, 'is_primary': str(site.get('domain_id', '')) == domain_id})
+    return domains
+
+
+def custom_domain_limit(app_id, supplied=None):
+    import lanying_stripe_entitlements
+    entitlement = lanying_stripe_entitlements.state(app_id)
+    if entitlement:
+        return 0 if lanying_stripe_entitlements.paused({'stripe_billing': entitlement}) else entitlement['max_domain_num']
+    redis = lanying_redis.get_redis_connection()
+    key = f'lanying_connector:custom_domain_limit:{app_id}'
+    if supplied is not None:
+        # Request snapshots may precede a plan-change notification. Seed only;
+        # only notifications may replace the saved execution allowance.
+        redis.set(key, int(supplied), nx=True)
+    value = redis.get(key)
+    return int(value) if value is not None else None
+
+
+def domain_within_limit(app_id, domain_id):
+    limit = custom_domain_limit(app_id)
+    domains = app_custom_domains(app_id)
+    return any(str(domain['domain_id']) == str(domain_id) for domain in (domains if limit is None else domains[:limit]))
+
+
 def check_domain_num(app_id, site_id, max_domain_num):
-    site_list = get_site_list(app_id)['data']['list']
-    domain_num = 1
-    for site in site_list:
-        if site['site_id'] != site_id:
-            if site['domain_id'] != '':
-                domain_num += 1
+    domain_num = len(app_custom_domains(app_id)) + 1
     if domain_num > max_domain_num:
-        logging.info(f"check_domain_num error | app_id:{app_id}, site_id:{site_id}, domain_num:{domain_num}, max_domain_num:{max_domain_num}")
-        return {
-            'result': 'error',
-            'message': f'domain_num_exceed({domain_num}/{max_domain_num})'
-        }
-    else:
-        logging.info(f"check_domain_num ok | app_id:{app_id}, site_id:{site_id}, domain_num:{domain_num}, max_domain_num:{max_domain_num}")
-        return {
-            'result': 'ok'
-        }
+        return {'result': 'error', 'message': f'domain_num_exceed({domain_num}/{max_domain_num})'}
+    return {'result': 'ok'}
+
 
 def domain_num_limit_changed(app_id, max_domain_num, tenement_id):
-    site_list = get_site_list(app_id)['data']['list']
-    domain_count = 0
-    for site in site_list:
-        site_id = site['site_id']
-        domain_id = site.get('domain_id', '')
-        if domain_id != '':
-            domain_info = get_custom_domain_info(app_id, site_id, domain_id)
-            if domain_info:
-                cdn_status = domain_info.get('cdn_status', 'online')
-                if cdn_status == 'online':
-                    domain_count += 1
-                    if domain_count > max_domain_num:
-                        try:
-                            domain_name = domain_info['domain_name']
-                            lanying_cdn.stop_cdn(domain_name)
-                            update_custom_domain_info(app_id, site_id, domain_id, 'cdn_status', 'offline')
-                            logging.info(f"domain_num_limit_changed stop cdn success| app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}")
-                            lanying_slack.async_send_message(f'GrowAI 停止CDN成功。租户ID: {tenement_id}, app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}')
-                        except Exception as e:
-                            logging.exception(e)
-                            logging.info(f"domain_num_limit_changed stop cdn failed| app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}")
-                            lanying_slack.async_send_message(f'GrowAI 停止CDN失败。租户ID: {tenement_id}, app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}')
-                elif cdn_status == 'offline':
-                    if domain_count + 1 <= max_domain_num:
-                        domain_count += 1
-                        try:
-                            domain_name = domain_info['domain_name']
-                            lanying_cdn.start_cdn(domain_name)
-                            update_custom_domain_info(app_id, site_id, domain_id, 'cdn_status', 'online')
-                            logging.info(f"domain_num_limit_changed start cdn success| app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}")
-                            lanying_slack.async_send_message(f'GrowAI 启动CDN成功。租户ID: {tenement_id}, app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}')
-                        except Exception as e:
-                            logging.exception(e)
-                            logging.info(f"domain_num_limit_changed start cdn failed| app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}")
-                            lanying_slack.async_send_message(f'GrowAI 启动CDN失败。租户ID: {tenement_id}, app_id:{app_id}, max_domain_num:{max_domain_num}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}')
-    return {
-        'result': 'ok',
-        'data': {
-            'success': True,
-            'domain_count': domain_count
-        }
-    }
+    # Persist before taking the worker lock, so contention cannot lose a change.
+    lanying_redis.get_redis_connection().set(
+        f'lanying_connector:custom_domain_limit:{app_id}', int(max_domain_num))
+    result = sync_custom_domain_limit(app_id)
+    if result.get('retry'):
+        from lanying_tasks import grow_ai_domain_limit_sync_task
+        grow_ai_domain_limit_sync_task.apply_async(args=[app_id], countdown=30)
+    return result
 
-def create_custum_domain(app_id, site_id, domain_name, scope, tenement_id, check_verify_owner, max_domain_num):
+
+@custom_domain_operation
+def sync_custom_domain_limit(app_id):
+    # Read the latest allowance inside the lock; delayed tasks must not replay
+    # an old plan over a newer upgrade/downgrade.
+    limit = custom_domain_limit(app_id)
+    if limit is None:
+        return {'result': 'ok'}
+    return apply_custom_domain_limit(app_id, limit)
+
+
+def apply_custom_domain_limit(app_id, max_domain_num):
+    domains = app_custom_domains(app_id)
+    for index, domain in enumerate(domains):
+        desired = 'online' if index < max_domain_num else 'offline'
+        if domain.get('cdn_status', 'online') == desired:
+            continue
+        # Do not claim success when the provider rejected a stop/start.
+        if desired == 'online':
+            lanying_cdn.start_cdn(domain['domain_name'])
+        else:
+            lanying_cdn.stop_cdn(domain['domain_name'])
+        update_custom_domain_info(app_id, domain['site_id'], domain['domain_id'], 'cdn_status', desired)
+    return {'result': 'ok', 'data': {'success': True, 'domain_count': min(len(domains), max_domain_num)}}
+
+
+@custom_domain_operation
+def create_custum_domain(app_id, site_id, domain_name, scope, tenement_id, check_verify_owner, max_domain_num, domain_id=None):
     import lanying_stripe_entitlements
     entitlement = lanying_stripe_entitlements.state(app_id)
     if entitlement:
@@ -7078,103 +7116,145 @@ def create_custum_domain(app_id, site_id, domain_name, scope, tenement_id, check
             return {'result': 'error', 'message': 'service_is_expired'}
         max_domain_num = entitlement['max_domain_num']
     site = get_site(app_id, site_id)
-    if site is None:
-        return {
-            'result': 'error',
-            'message': 'site_not_exist'
-        }
-    if 'site_name' not in site:
-        return {
-            'result': 'error',
-            'message': 'site_name_not_exist'
-        }
-    site_name = site['site_name']
+    if not site:
+        return {'result': 'error', 'message': 'site_not_exist'}
+    if not site.get('site_name'):
+        return {'result': 'error', 'message': 'site_name_not_exist'}
+    domain_name = domain_name.strip().lower()
+    if scope not in ('global', 'domestic', 'overseas') or not is_valid_domain(domain_name):
+        return {'result': 'error', 'message': 'domain_parameters_invalid'}
+    max_domain_num = custom_domain_limit(app_id, max_domain_num)
+    domain_ids = site_domain_ids(site)
+    if domain_id is not None:
+        target = get_custom_domain_info(app_id, site_id, str(domain_id)) if str(domain_id) in domain_ids else {}
+        if target.get('domain_name', '').lower() != domain_name:
+            return {'result': 'error', 'message': 'domain_not_exist'}
+    for domain_id in domain_ids:
+        domain = get_custom_domain_info(app_id, site_id, domain_id)
+        if domain and domain['domain_name'].lower() == domain_name:
+            if domain.get('scope', 'global') != scope:
+                result = lanying_cdn.update_cdn_scope(domain_name, scope)
+                if result['result'] != 'ok':
+                    return result
+                update_custom_domain_info(app_id, site_id, domain_id, 'scope', scope)
+                domain['scope'] = scope
+            return {'result': 'ok', 'data': domain}
+    # A live binding on another site must not be repointed by an App caller.
+    owner = get_custom_domain_name(domain_name)
+    if owner and str(owner.get('domain_id')) in site_domain_ids(get_site(owner['app_id'], owner['site_id'])):
+        return {'result': 'error', 'message': 'domain_name_exist'}
     result = check_domain_num(app_id, site_id, max_domain_num)
-    if result['result'] == 'error':
+    if result['result'] != 'ok':
         return result
     result = check_domain_owner(app_id, site_id, domain_name)
-    if result['result'] == 'error':
+    if result['result'] != 'ok':
         return result
     if 'success' not in result['data']:
         if check_verify_owner == 'on':
-            return {
-                'result': 'error',
-                'message': 'site_owner_verify_failed'
-            }
-        else:
-            return result
+            return {'result': 'error', 'message': 'site_owner_verify_failed'}
+        return {'result': 'ok', 'data': {**result['data'], 'site_id': site_id,
+                'domain_name': domain_name, 'scope': scope, 'state': 'verify_domain_owner'}}
     result = lanying_cdn.add_cdn(domain_name, get_cdn_source_domain(), scope)
-    if result['result'] == 'error':
+    if result['result'] != 'ok':
         return result
-    domain_id = create_custom_domain_info(domain_name, app_id, site_id, site_name, scope)
-    update_site_field(app_id, site_id, 'domain_id', domain_id)
-    clean_old_domain(app_id, site_id, site, tenement_id)
-    domain_info = get_custom_domain_info(app_id, site_id, domain_id)
-    lanying_slack.async_send_message(f'GrowAI 开始创建CDN, 租户ID: {tenement_id}, app_id:{app_id}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}, scope:{scope}')
-    return {
-        'result': 'ok',
-        'data': domain_info
-    }
+    domain_id = create_custom_domain_info(domain_name, app_id, site_id, site['site_name'], scope)
+    update_site_field(app_id, site_id, 'domain_ids', json.dumps(domain_ids + [str(domain_id)]))
+    return {'result': 'ok', 'data': get_custom_domain_info(app_id, site_id, domain_id)}
 
-def clean_old_domain(app_id, site_id, old_site, tenement_id):
-    try:
-        if old_site['domain_id'] != '':
-            old_domain_id = old_site['domain_id']
-            old_domain_info = get_custom_domain_info(app_id, site_id, old_domain_id)
-            if old_domain_info:
-                domain_name = old_domain_info['domain_name']
-                try:
-                    lanying_cdn.delete_cdn(domain_name)
-                    lanying_slack.async_send_message(f'GrowAI 删除CDN成功, 租户ID: {tenement_id}, app_id:{app_id}, site_id:{site_id}, domain_id:{old_domain_id}, domain_name:{domain_name}')
-                except Exception as e:
-                    logging.exception(e)
-                    lanying_slack.async_send_message(f'GrowAI 删除CDN失败, 租户ID: {tenement_id}, app_id:{app_id}, site_id:{site_id}, domain_id:{old_domain_id}, domain_name:{domain_name}')
-    except Exception as e:
-        logging.exception(e)
 
-def manual_clean_site_domain(app_id, site_id):
+def primary_domain_fields(domain):
+    return {'domain_id': str(domain['domain_id']) if domain else '',
+            'custom_site_name': domain['domain_name'] if domain else '',
+            'custom_site_url': f"https://{domain['domain_name']}/" if domain else ''}
+
+
+@custom_domain_operation
+def set_primary_custom_domain(app_id, site_id, domain_id):
     site = get_site(app_id, site_id)
-    result = {}
-    if site['domain_id'] != '':
-        domain_id = site['domain_id']
-        result['domain_id'] = domain_id
-        domain_info = get_custom_domain_info(app_id, site_id, domain_id)
-        if domain_info:
-            domain_name = domain_info['domain_name']
-            result['domain_name'] = domain_name
-            try:
-                lanying_cdn.delete_cdn(domain_name)
-                result['delete_cdn_result'] = 'ok'
-            except Exception as e:
-                result['delete_cdn_result'] = 'error'
-        update_site_field(app_id, site_id, 'domain_id', '')
-    return result
+    domain_id = str(domain_id)
+    if domain_id not in site_domain_ids(site):
+        return {'result': 'error', 'message': 'domain_not_exist'}
+    domain = get_custom_domain_info(app_id, site_id, domain_id)
+    if (domain.get('state') != 'ready' or domain.get('cdn_status', 'online') != 'online'
+            or not domain_within_limit(app_id, domain_id)):
+        return {'result': 'error', 'message': 'domain_not_ready'}
+    lanying_redis.get_redis_connection().hset(get_site_key(app_id, site_id), mapping=primary_domain_fields(domain))
+    return {'result': 'ok', 'data': {'success': True, 'site_id': site_id, 'domain_id': domain_id}}
 
-def get_site_custom_domain_info_list(app_id):
-    site_list = get_site_list(app_id)['data']['list']
-    domain_info_list = []
-    for site in site_list:
-        site_id = site['site_id']
-        domain_id = site.get('domain_id', '')
-        if domain_id != '':
-            domain_info = get_custom_domain_info(app_id, site_id, domain_id)
-            if domain_info:
-                domain_info_list.append(domain_info)
-    return {
-        'result': 'ok',
-        'data': {
-            'list': domain_info_list
-        }
-    }
 
-def check_domain_cname(app_id, site_id, tenement_id):
+@custom_domain_operation
+def remove_custom_domain(app_id, site_id, domain_id):
+    site = get_site(app_id, site_id)
+    domain_id = str(domain_id)
+    domain_ids = site_domain_ids(site)
+    if domain_id not in domain_ids:
+        return {'result': 'error', 'message': 'domain_not_exist'}
+    domain = get_custom_domain_info(app_id, site_id, domain_id)
+    remaining = [value for value in domain_ids if value != domain_id]
+    primary = str(site.get('domain_id', '')) == domain_id
+    if primary and any(get_custom_domain_info(app_id, site_id, value).get('state') == 'ready'
+                       and get_custom_domain_info(app_id, site_id, value).get('cdn_status', 'online') == 'online'
+                       and domain_within_limit(app_id, value) for value in remaining):
+        return {'result': 'error', 'message': 'choose_primary_domain_first'}
+    try:
+        lanying_cdn.delete_cdn(domain['domain_name'])
+    except Exception:
+        logging.exception('Custom domain removal failed | site_id=%s domain_id=%s', site_id, domain_id)
+        return {'result': 'error', 'message': 'domain_remove_failed'}
+    redis = lanying_redis.get_redis_connection()
+    fields = {'domain_ids': json.dumps(remaining)}
+    if primary:
+        fields.update(primary_domain_fields(None))
+    with redis.pipeline() as pipe:
+        pipe.hset(get_site_key(app_id, site_id), mapping=fields)
+        pipe.delete(get_custom_domain_name_key(domain['domain_name']))
+        pipe.delete(get_custom_domain_info_key(app_id, site_id, domain_id))
+        pipe.hdel(custom_domain_renew_schedule_key(), f'{app_id}_{site_id}_{domain_id}')
+        pipe.execute()
+    limit = custom_domain_limit(app_id)
+    if limit is not None:
+        try:
+            apply_custom_domain_limit(app_id, limit)
+        except Exception:
+            logging.exception('Domain removed but quota restoration failed | app_id=%s site_id=%s domain_id=%s', app_id, site_id, domain_id)
+            return {'result': 'error', 'message': 'domain_removed_restore_failed'}
+    return {'result': 'ok', 'data': {'success': True, 'site_id': site_id, 'domain_id': domain_id}}
+
+
+def manual_clean_site_domain(app_id, site_id, domain_id=None):
+    site = get_site(app_id, site_id)
+    target = resolve_custom_domain_id(site, domain_id)
+    if not target:
+        return {'result': 'error', 'message': 'domain_not_exist'}
+    return remove_custom_domain(app_id, site_id, target)
+
+
+def get_site_custom_domain_info_list(app_id, max_domain_num=None):
+    domains = app_custom_domains(app_id)
+    limit = custom_domain_limit(app_id, max_domain_num)
+    for index, domain in enumerate(domains):
+        domain['quota_exceeded'] = limit is not None and index >= limit
+    return {'result': 'ok', 'data': {'list': domains, 'total': len(domains), 'max_domain_num': limit}}
+
+
+def resolve_custom_domain_id(site, domain_id):
+    ids = site_domain_ids(site)
+    if domain_id is not None:
+        return str(domain_id) if str(domain_id) in ids else ''
+    # Existing single-domain callers keep working. Multiple domains require an
+    # explicit target; never silently check another domain's DNS.
+    return ids[0] if len(ids) == 1 else ''
+
+
+@custom_domain_operation
+def check_domain_cname(app_id, site_id, tenement_id, domain_id=None):
     site = get_site(app_id, site_id)
     if site is None:
         return {
             'result': 'error',
             'message': 'site_not_exist'
         }
-    domain_id = site.get('domain_id', '')
+    domain_id = resolve_custom_domain_id(site, domain_id)
     if domain_id == '':
         return {
             'result': 'error',
@@ -7203,13 +7283,6 @@ def check_domain_cname(app_id, site_id, tenement_id):
                 update_custom_domain_info(app_id, site_id, domain_id, "cname_ready", 'ready')
                 update_custom_domain_info(app_id, site_id, domain_id, "state", 'wait_cdn_config')
                 update_custom_domain_info(app_id, site_id, domain_id, "task_status", "wait")
-                custom_site_url = f'https://{domain_name}/'
-                update_site_field(app_id, site_id, "custom_site_name", domain_name)
-                update_site_field(app_id, site_id, "custom_site_url", custom_site_url)
-                old_canonical_link =  site.get('old_canonical_link', '')
-                old_custom_site_url= site.get('custom_site_url', '')
-                if old_canonical_link == '' or 'docs.lanyingim.com' in old_canonical_link or '.site.chatai101.com' in old_canonical_link or old_custom_site_url == old_canonical_link:
-                    update_site_field(app_id, site_id, "canonical_link", custom_site_url)
                 lanying_slack.async_send_message(f'GrowAI 开始配置CDN, 租户ID: {tenement_id}, app_id:{app_id}, site_id:{site_id}, domain_id:{domain_id}, domain_name:{domain_name}')
                 from lanying_tasks import grow_ai_cdn_config_task_run
                 grow_ai_cdn_config_task_run.apply_async(args = [app_id, site_id, domain_id, tenement_id], countdown=10)
@@ -7230,14 +7303,15 @@ def check_domain_cname(app_id, site_id, tenement_id):
             'data': domain_info
         }
 
-def get_site_custom_domain_info(app_id, site_id):
+@custom_domain_operation
+def get_site_custom_domain_info(app_id, site_id, domain_id=None):
     site = get_site(app_id, site_id)
     if site is None:
         return {
             'result': 'error',
             'message': 'site_not_exist'
         }
-    domain_id = site.get('domain_id', '')
+    domain_id = resolve_custom_domain_id(site, domain_id)
     if domain_id == '':
         return {
             'result': 'error',
@@ -7272,6 +7346,7 @@ def get_site_custom_domain_info(app_id, site_id):
         'data': domain_info
     }
 
+@custom_domain_operation
 def do_cdn_config_task_run(app_id, site_id, domain_id, tenement_id, has_retry_times, now_times, max_times):
     try:
         site = get_site(app_id, site_id)
@@ -7280,7 +7355,7 @@ def do_cdn_config_task_run(app_id, site_id, domain_id, tenement_id, has_retry_ti
                 'result': 'error',
                 'message': 'site_not_exist'
             }
-        if domain_id != site.get('domain_id', ''):
+        if str(domain_id) not in site_domain_ids(site):
             return {
                 'result': 'error',
                 'message': 'domain_id_changed'
@@ -7437,6 +7512,9 @@ def do_cdn_config_task_run_internal(app_id, site_id, domain_id, domain_info, ten
         update_custom_domain_info(app_id, site_id, domain_id, "state", 'ready')
         update_custom_domain_info(app_id, site_id, domain_id, "cert_ready", "ready")
         old_site = get_site(app_id, site_id)
+        if (str(old_site.get('domain_id', '')) == str(domain_id)
+                or (not old_site.get('domain_id') and domain_within_limit(app_id, domain_id))):
+            lanying_redis.get_redis_connection().hset(get_site_key(app_id, site_id), mapping=primary_domain_fields(domain_info))
         maybe_init_analytics(app_id, site_id)
         site = get_site(app_id, site_id)
         if site:
@@ -7457,12 +7535,18 @@ def add_custom_domain_renew_schedule(app_id, site_id, domain_id, domain_name, ce
     value = {
         'app_id': app_id,
         'site_id': site_id,
-        'domain_id': domain_id,
+        'domain_id': str(domain_id),
         'domain_name': domain_name,
         'cert_create_time': cert_create_time,
         'tenement_id': tenement_id
     }
-    redis.hset(custom_domain_renew_schedule_key(), f'{app_id}_{site_id}', json.dumps(value))
+    redis.hset(custom_domain_renew_schedule_key(), f'{app_id}_{site_id}_{domain_id}', json.dumps(value))
+    legacy = redis.hget(custom_domain_renew_schedule_key(), f'{app_id}_{site_id}')
+    if legacy:
+        old = json.loads(legacy)
+        if str(old['domain_id']) != str(domain_id):
+            redis.hset(custom_domain_renew_schedule_key(), f"{app_id}_{site_id}_{old['domain_id']}", legacy)
+        redis.hdel(custom_domain_renew_schedule_key(), f'{app_id}_{site_id}')
 
 def custom_domain_renew_schedule_key():
     return 'lanying-connector:custom_domain_renew_schedule'
@@ -7483,7 +7567,7 @@ def custom_domain_run_renew_schedules():
                 logging.info(f"custom_domain_run_renew_schedules skip deduct failed app_id:{app_id}，site_id:{site_id}")
                 continue
             site = get_site(app_id, site_id)
-            if site and domain_id == site.get('domain_id', ''):
+            if site and str(domain_id) in site_domain_ids(site):
                 domain_info = get_custom_domain_info(app_id, site_id, domain_id)
                 if domain_info:
                     cdn_status = domain_info.get('cdn_status', 'online')
@@ -7518,6 +7602,11 @@ def do_custom_domain_renew_task(renew_schedules, min_delay, max_delay, index):
             custom_domain_renew_task.apply_async(args = [renew_schedules, min_delay, max_delay, index+1], countdown=delay)
 
 def do_custom_domain_renew(schedule, index):
+    return _renew_custom_domain(schedule['app_id'], schedule, index)
+
+
+@custom_domain_operation
+def _renew_custom_domain(app_id, schedule, index):
     check_time = int(time.time()) - 60 * 86400
     app_id = schedule['app_id']
     site_id = schedule['site_id']
@@ -7525,7 +7614,7 @@ def do_custom_domain_renew(schedule, index):
     tenement_id = schedule['tenement_id']
     domain_name = schedule['domain_name']
     site = get_site(app_id, site_id)
-    if site and domain_id == site.get('domain_id', ''):
+    if site and str(domain_id) in site_domain_ids(site):
         domain_info = get_custom_domain_info(app_id, site_id, domain_id)
         if domain_info:
             cdn_status = domain_info.get('cdn_status', 'online')

@@ -1,6 +1,9 @@
 import ast
 import copy
 import json
+import sys
+import time
+import types
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -33,7 +36,9 @@ class StripeEntitlementTest(unittest.TestCase):
         self.db = create_engine('sqlite://')
         stripe.metadata.create_all(self.db)
         self.redis = Cache()
-        for patch in (mock.patch.object(stripe.lanying_gift_quota, 'engine', return_value=self.db),
+        self.domain_sync = mock.Mock(return_value={'result': 'ok'})
+        for patch in (mock.patch.dict(sys.modules, {'lanying_grow_ai': types.SimpleNamespace(sync_custom_domain_limit=self.domain_sync)}),
+                      mock.patch.object(stripe.lanying_gift_quota, 'engine', return_value=self.db),
                       mock.patch.object(stripe.lanying_agent_tools_storage, 'is_enabled', return_value=True),
                       mock.patch.object(stripe.lanying_redis, 'get_redis_connection', return_value=self.redis)):
             patch.start(); self.addCleanup(patch.stop)
@@ -52,6 +57,39 @@ class StripeEntitlementTest(unittest.TestCase):
         self.assertEqual(4000, stripe.state('app')['message_allowance'])
         self.assertEqual(4000, stripe._cache(self.redis, 'app', self.value)['message_allowance'])
         self.assertEqual(4000, stripe._cache(self.redis, 'app', None)['message_allowance'])
+
+    def test_failed_domain_sync_is_retried_even_after_entitlement_committed(self):
+        self.domain_sync.side_effect = [
+            {'result': 'error', 'message': 'domain_operation_busy', 'retry': True},
+            RuntimeError('CDN unavailable'), {'result': 'ok'}]
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                stripe.apply(self.value)
+            self.assertEqual(self.value, stripe.state('app'))
+        self.assertTrue(stripe.apply(self.value)['applied'])
+        self.assertEqual(3, self.domain_sync.call_count)
+
+    def test_upgrade_restores_domains_after_downgrade_and_removal(self):
+        from test_custom_domains import CustomDomainsTest
+        domains = CustomDomainsTest()
+        domains.setUp()
+        try:
+            with mock.patch.dict(sys.modules, {'lanying_stripe_entitlements': stripe, 'lanying_grow_ai': domains.g}):
+                paid = dict(self.value, period_end=int(time.time()) + 86400, max_domain_num=3)
+                stripe.apply(paid)
+                ids = [domains.ready(domains.add(name)) for name in ('first.test', 'second.test', 'third.test')]
+                lower = dict(paid, revision=2, max_domain_num=1)
+                stripe.apply(lower)
+                self.assertEqual('ok', domains.g.remove_custom_domain('app', 's1', ids[0])['result'])
+                self.assertEqual('offline', domains.g.get_custom_domain_info('app', 's1', ids[2])['cdn_status'])
+                stripe.apply(dict(paid, revision=3))
+                self.assertEqual('online', domains.g.get_custom_domain_info('app', 's1', ids[2])['cdn_status'])
+                self.assertEqual('ok', domains.g.set_primary_custom_domain('app', 's1', ids[2])['result'])
+                domains.g.lanying_cdn.stop_cdn.reset_mock()
+                self.assertFalse(stripe.apply(lower)['applied'])
+                domains.g.lanying_cdn.stop_cdn.assert_not_called()
+        finally:
+            domains.doCleanups()
 
     def test_identity_and_revision_collision_are_rejected(self):
         stripe.apply(self.value)
@@ -129,8 +167,7 @@ class StripeEntitlementTest(unittest.TestCase):
         self.redis.hget = lambda key, site: 'app'
         sites=[{'site_id':'first','domain_id':'domain1'},{'site_id':'second','domain_id':'domain2'}]
         grow=types.SimpleNamespace(get_site=lambda app, site: sites[0] if site=='first' else sites[1],
-            get_custom_domain_info=lambda *args: {'domain_name':'custom.test'},
-            get_site_list=lambda app: {'data':{'list':sites}})
+            app_custom_domains=lambda app: [{'site_id':s['site_id'], 'domain_id':s['domain_id'], 'domain_name':'custom.test'} for s in sites])
         with mock.patch.dict('sys.modules', {'lanying_grow_ai':grow}), mock.patch.object(stripe,'paused',return_value=False):
             self.assertTrue(stripe.site_access('first','custom.test')['allowed'])
             self.assertFalse(stripe.site_access('second','custom.test')['allowed'])

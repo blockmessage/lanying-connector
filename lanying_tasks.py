@@ -818,12 +818,25 @@ def grow_ai_preview_reconcile_task():
     lanying_grow_ai.reconcile_publication_pull_requests()
     lanying_grow_ai.reconcile_preview_pull_requests()
 
+@normal_queue.task(bind=True, max_retries=60, acks_late=True, reject_on_worker_lost=True)
+def grow_ai_domain_limit_sync_task(self, app_id):
+    try:
+        result = lanying_grow_ai.sync_custom_domain_limit(app_id)
+        if result['result'] != 'ok':
+            raise RuntimeError(result)
+        return result
+    except Exception as error:
+        raise self.retry(exc=error, countdown=30)
+
+
 global_grow_ai_cdn_config_task_run_max_retries=60
 @normal_queue.task(bind=True, max_retries=global_grow_ai_cdn_config_task_run_max_retries)
 def grow_ai_cdn_config_task_run(self, app_id, site_id, domain_id, tenement_id):
     has_retry_times = (self.request.retries != global_grow_ai_cdn_config_task_run_max_retries)
     try:
-        lanying_grow_ai.do_cdn_config_task_run(app_id, site_id, domain_id, tenement_id, has_retry_times, self.request.retries, global_grow_ai_cdn_config_task_run_max_retries)
+        result = lanying_grow_ai.do_cdn_config_task_run(app_id, site_id, domain_id, tenement_id, has_retry_times, self.request.retries, global_grow_ai_cdn_config_task_run_max_retries)
+        if result.get('retry'):
+            raise Exception(result)
     except Exception as e:
         retry_delay_time = 10
         if isinstance(e.args[0], dict): 

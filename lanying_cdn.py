@@ -64,6 +64,20 @@ def add_cdn(domain_name, source_domain, scope='global'):
             'message': 'fail_to_create_cdn'
             }
 
+def update_cdn_scope(domain_name, scope):
+    try:
+        create_client().modify_cdn_domain_schdm_by_property(
+            cdn_20180510_models.ModifyCdnDomainSchdmByPropertyRequest(
+                domain_name=domain_name, property=json.dumps({'coverage': scope})))
+        return {'result': 'ok'}
+    except Exception as error:
+        code = getattr(error, 'code', '')
+        if not code and error.args and isinstance(error.args[0], dict):
+            code = error.args[0].get('code', '')
+        return {'result': 'error', 'message': 'domain_not_registration' if code in (
+            'Domain.BeianInvalid', 'DomainNotRegistration') else 'domain_scope_update_failed'}
+
+
 def desc_cdn(domain_name):
     client = create_client()
     result = client.describe_cdn_domain_detail(cdn_20180510_models.DescribeCdnDomainDetailRequest(domain_name = domain_name))

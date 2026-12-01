@@ -102,6 +102,12 @@ def apply(data):
         else:
             current = json.loads(row['value_json'])
     _cache(lanying_redis.get_redis_connection(), data['app_id'], current)
+    import lanying_grow_ai
+    result = lanying_grow_ai.sync_custom_domain_limit(data['app_id'])
+    if result['result'] != 'ok':
+        # Butler already retries failed entitlement delivery. Run this on repeat
+        # revisions too, since the entitlement may have committed before a failure.
+        raise RuntimeError(result)
     return {'revision': current['revision'], 'applied': current['revision'] == data['revision']}
 
 
@@ -178,13 +184,11 @@ def site_access(site_id, hostname):
             site = lanying_grow_ai.get_site(app_id, site_id)
             if not site:
                 return {'allowed': False, 'reason': 'unknown_site'}
-            domain_id = site.get('domain_id')
-            domain = lanying_grow_ai.get_custom_domain_info(app_id, site_id, domain_id) if domain_id else {}
-            if domain and hostname.lower() == domain.get('domain_name', '').lower():
-                # Preserve the existing domain-limit ordering; directories are not access boundaries.
-                domains = [item for item in lanying_grow_ai.get_site_list(app_id)['data']['list'] if item.get('domain_id')]
-                allowed = site_id in [str(item['site_id']) for item in domains[:current['max_domain_num']]]
-                return {'allowed': allowed, 'reason': 'allowed' if allowed else 'domain_limit'}
+            domains = lanying_grow_ai.app_custom_domains(app_id)
+            for index, domain in enumerate(domains):
+                if str(domain['site_id']) == site_id and hostname.lower() == domain['domain_name'].lower():
+                    allowed = index < current['max_domain_num']
+                    return {'allowed': allowed, 'reason': 'allowed' if allowed else 'domain_limit'}
         return {'allowed': True, 'reason': 'allowed'}
     except Exception:
         import logging
