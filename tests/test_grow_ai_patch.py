@@ -136,142 +136,172 @@ class GrowAIPatchTest(unittest.TestCase):
                                              task(), 'article', 'bot', 'SDK guide', code)
                 self.assertIn('文本一定要使用' + label, generate.call_args.args[6])
 
-    def test_deployment_receipt_is_optional_and_dispatches_only_once(self):
+    def test_deployment_queue_and_verified_receipts(self):
         grow = self.module
-        response = mock.Mock()
-        response.json.return_value = {'workflow_run_id': 731}
-        with mock.patch.object(grow, 'get_github_site', return_value='fixture'), \
-                mock.patch.object(grow, 'get_site', return_value={}), \
-                mock.patch.object(grow, 'set_deploy_code'), mock.patch.object(grow, 'record_accepted_deployment'), \
-                mock.patch.object(grow.lanying_utils, 'get_internet_connector_server', return_value='https://example.test', create=True), \
-                mock.patch.object(grow.requests, 'post', return_value=response, create=True) as dispatch:
-            for requested, http_status, expected in (
-                (False, 204, {'success': True}), (True, 200, {'success': True, 'workflow_run_id': 731}),
-                (True, 204, {'success': True}), (True, 500, None),
-            ):
-                with self.subTest(requested=requested, http_status=http_status):
-                    dispatch.reset_mock()
-                    response.status_code = http_status
-                    result = grow.start_deploy_github_action('app', '', 'site', 'owner', 'docs', 'tag',
-                                                             return_run_details=requested)
-                    dispatch.assert_called_once()
-                    body = dispatch.call_args.kwargs['json']
-                    self.assertEqual(body.get('return_run_details', False), requested)
-                    self.assertEqual(set(body['inputs']), {'book_url', 'oss_path', 'cdn_url', 'check_url', 'callback_url'})
-                    self.assertEqual(result['result'], 'error' if expected is None else 'ok')
-                    self.assertEqual(result.get('data'), expected)
-
-    def test_tracked_deployments_verify_only_the_dispatched_run(self):
-        grow = self.module
-        records, sites, queued = {}, {}, {}
+        records, sites, queued, lists = {}, {}, {}, {}
         redis = mock.MagicMock()
-        redis.pipeline.return_value.__enter__.return_value = redis
-        redis.setex.side_effect = lambda key, ttl, value: records.update({key: value.encode()})
+        redis.set.side_effect = lambda key, value: records.update({key: value.encode()})
+        redis.setex.side_effect = lambda key, ttl, value: redis.set(key, value)
         redis.get.side_effect = records.get
-        redis.delete.side_effect = lambda key: records.pop(key, None)
-        redis.incr.side_effect = iter(range(1, 20))
+        redis.incr.side_effect = iter(range(1, 30))
         redis.hget.side_effect = lambda key, field: sites.get(key, {}).get(field)
         redis.transaction.side_effect = lambda fn, *keys, **kwargs: fn(redis)
         redis.hexists.return_value = True
         redis.hset.side_effect = lambda key, mapping: sites.setdefault(key, {}).update(mapping)
+        redis.rpush.side_effect = lambda key, value: lists.setdefault(key, []).append(value)
+        redis.llen.side_effect = lambda key: len(lists.get(key, []))
+        redis.lindex.side_effect = lambda key, i: lists[key][i].encode() if i < len(lists.get(key, [])) else None
+        redis.lpop.side_effect = lambda key: lists[key].pop(0)
+        redis.zrem.side_effect = lambda key, member: queued.pop(member, None)
+        redis.zrangebyscore.side_effect = lambda key, low, high, **kw: [
+            member.encode() for member, score in sorted(queued.items(), key=lambda item: item[1]) if score <= high][:1]
 
         def zadd(key, mapping, nx=False):
             for member, score in mapping.items():
+                member = member.decode() if isinstance(member, bytes) else member
                 if not nx or member not in queued:
                     queued[member] = score
-
         redis.zadd.side_effect = zadd
-        post_result = mock.Mock(status_code=200)
-        get_result = mock.Mock()
+        outcomes, launched, callback_codes = {}, [], {}
+        visible_runs, dispatch_refs = [], {}
+        now = 1000
         with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
                 mock.patch.object(grow.lanying_redis, 'redis_get', create=True,
                                   side_effect=lambda client, key: client.get(key).decode() if client.get(key) else None), \
                 mock.patch.object(grow, 'get_site', return_value={}), \
-                mock.patch.object(grow, 'get_github_site', return_value='site'), \
+                mock.patch.object(grow, 'get_service_status', return_value={'product_id': 9805, 'website_storage_limit': 10}), \
+                mock.patch.object(grow, 'update_site_storage'), \
+                mock.patch.object(grow, 'get_github_site', side_effect=lambda owner, repo: repo), \
                 mock.patch.object(grow.lanying_utils, 'get_internet_connector_server', create=True, return_value='https://example.test'), \
-                mock.patch.object(grow.requests, 'post', create=True, return_value=post_result) as dispatch, \
-                mock.patch.object(grow.requests, 'get', create=True, return_value=get_result) as check:
-            def submit(run_id):
-                post_result.json.return_value = {'workflow_run_id': run_id}
-                result = grow.start_deploy_github_action('app', '', 'site', 'owner', 'docs', 'tag', return_deployment_id=True)
-                body = dispatch.call_args.kwargs['json']
-                self.assertTrue(body['return_run_details'])
-                self.assertTrue(body['inputs']['callback_url'].endswith('&notify_only=1'))
-                return result['data'], body['inputs']['check_url'].split('code=')[1]
+                mock.patch.object(grow.requests, 'RequestException', OSError, create=True), \
+                mock.patch.object(grow.time, 'time', side_effect=lambda: now), \
+                mock.patch.object(grow.requests, 'post', create=True) as dispatch, \
+                mock.patch.object(grow.requests, 'get', create=True) as check:
+            def submit(version, repo='docs', site=None, **options):
+                return grow.start_deploy_github_action('app', '', site or repo, 'owner', repo, str(version),
+                                                       **(options or {'return_deployment_id': True}))['data']
 
-            first, code = submit(731)
-            middle, _ = submit(798)
-            second, second_code = submit(812)
-            self.assertEqual({'success', 'deployment_id'}, set(first))
-            first_id, second_id = first['deployment_id'], second['deployment_id']
-            self.assertNotEqual(first_id, second_id)
-            self.assertEqual('error', grow.deploy_finish(first_id, 'ok')['result'])
-            self.assertIsNone(grow.get_deployment_status(code))
-            # Retry both a rejected enqueue and a lost acknowledgement after Redis added the ID.
-            with mock.patch.object(redis, 'zadd', side_effect=ConnectionError('unavailable')):
-                with self.assertRaises(ConnectionError):
-                    grow.deploy_finish(code, 'finished')
-            self.assertFalse(queued)
-            def lost_ack(*args, **kwargs):
-                zadd(*args, **kwargs)
-                raise ConnectionError('acknowledgement lost')
-            with mock.patch.object(redis, 'zadd', side_effect=lost_ack):
-                with self.assertRaises(ConnectionError):
-                    grow.deploy_finish(code, 'finished')
-            initial_score = queued[first_id]
-            for notice in ('finished', 'ok', 'error'):
-                self.assertTrue(grow.deploy_finish(code, notice)['data']['success'])
-            self.assertEqual('pending', sites[grow.get_site_key('app', 'site')]['deploy_result'])
-            self.assertEqual({first_id: initial_score}, queued)
-            check.assert_not_called()
-            get_result.json.return_value = {'id': 731, 'status': 'in_progress'}
-            self.assertEqual('pending', grow.get_deployment_status(first_id))
-            get_result.json.return_value = {'id': 812, 'status': 'completed', 'conclusion': 'success'}
-            with self.assertRaises(ValueError):
-                grow.get_deployment_status(first_id)
-            self.assertEqual('pending', sites[grow.get_site_key('app', 'site')]['deploy_result'])
-            check.side_effect = TimeoutError('network')
-            with self.assertRaises(TimeoutError):
-                grow.get_deployment_status(first_id)
-            check.side_effect = None
-            # Stop polling. The completion notice schedules the same verifier for the newer run.
-            grow.deploy_finish(second_code, 'finished')
-            self.assertEqual({first_id, second_id}, set(queued))
-            site_key = grow.get_site_key('app', 'site')
-            for did, lang in ((first_id, 'en'), (second_id, 'ja')):
-                key = grow.deployment_status_key(did) + ':run'
-                record = json.loads(records[key])
-                records[key] = json.dumps({**record, 'default_language': lang}).encode()
-            get_result.json.return_value = {'id': 812, 'status': 'completed', 'conclusion': 'success'}
-            self.assertEqual('succeeded', grow.get_deployment_status(second_id))
-            self.assertTrue(check.call_args.args[0].endswith('/runs/812'))
-            self.assertEqual('ja', sites[site_key]['site_languages_published_default'])
+            def launch(url, *, headers, json, timeout):
+                inputs = json['inputs']
+                version = int(inputs['book_url'].split('/')[-2])
+                launched.append(version)
+                code = inputs['check_url'].split('code=')[1]
+                callback_codes[version] = code
+                dispatch_refs[version] = inputs['dispatch_ref']
+                self.assertEqual('retry', grow.check_deploy(code, 10)['result'])
+                # A second worker picking up the same head cannot send another POST.
+                self.assertIsNone(grow.dispatch_site_queue_head(grow.get_deploy_code(code)['deployment_id']))
+                if version == 991:
+                    raise TimeoutError('dispatch response lost')
+                response = mock.Mock(status_code=422 if version == 995 else 200)
+                response.json.return_value = {'workflow_run_id': version}
+                return response
 
-            # Rechecking the older failure must not undo success or change the published language.
-            get_result.json.return_value = {'id': 731, 'status': 'completed', 'conclusion': 'failure'}
-            self.assertEqual('failed', grow.get_deployment_status(first_id))
-            self.assertTrue(check.call_args.args[0].endswith('/runs/731'))
-            self.assertEqual('success', sites[site_key]['deploy_result'])
-            # Another stale successful run must keep its own receipt without changing the site language.
-            stale_id = middle['deployment_id']
-            key = grow.deployment_status_key(stale_id) + ':run'
-            records[key] = json.dumps({**json.loads(records[key]), 'default_language': 'en'}).encode()
-            get_result.json.return_value = {'id': 798, 'status': 'completed', 'conclusion': 'success'}
-            self.assertEqual('succeeded', grow.get_deployment_status(stale_id))
-            self.assertEqual('ja', sites[site_key]['site_languages_published_default'])
-            check.reset_mock()
-            grow.deploy_finish(code, 'finished')
-            self.assertEqual({first_id, second_id}, set(queued))
-            self.assertEqual('failed', grow.get_deployment_status(first_id))
+            def read_run(url, **kwargs):
+                if url.endswith('/workflows/deploy_sub_site.yml/runs'):
+                    response = mock.Mock(links={})
+                    page = kwargs['params']['page']
+                    if visible_runs and page == 1:
+                        response.links = {'next': {}}
+                    response.json.return_value = {'workflow_runs': visible_runs if page == 2 else []}
+                    return response
+                run_id = int(url.rsplit('/', 1)[-1])
+                outcome = outcomes.get(run_id)
+                if outcome == 'timeout':
+                    raise TimeoutError('status unavailable')
+                response = mock.Mock()
+                response.json.return_value = {'id': run_id, 'status': 'completed' if outcome else 'in_progress',
+                                              'conclusion': outcome}
+                return response
+
+            def tick():
+                nonlocal now
+                now += 31
+                grow.verify_notified_deployments()
+
+            dispatch.side_effect = launch
+            check.side_effect = read_run
+            first = submit(731)
+            second = submit(798, return_run_details=True)
+            third = submit(812)
+            self.assertEqual(first, submit(731, site='second-console-record'))
+            self.assertEqual(second, submit(798, return_run_details=False))
+            self.assertEqual('pending', grow.get_deployment_status(second['deployment_id']))
+            self.assertFalse(launched)
             check.assert_not_called()
-            self.assertEqual(3, dispatch.call_count)
-            for status, run_id in ((204, None), (200, None), (200, 0)):
-                post_result.status_code = status
-                dispatch.reset_mock()
-                accepted, untracked_code = submit(run_id)
-                self.assertEqual({'success': True}, accepted)
-                self.assertTrue(grow.deploy_finish(untracked_code, 'ok')['data']['success'])
-                dispatch.assert_called_once()
+            other = submit(950, 'other', return_run_details=True)
+            self.assertEqual(950, other['workflow_run_id'])
+            tick()
+            self.assertEqual([950, 731], launched)
+            self.assertEqual({'success': True}, grow.check_deploy(callback_codes[731], 10)['data'])
+            self.assertEqual(731, submit(731, return_run_details=True)['workflow_run_id'])
+            self.assertEqual('error', grow.deploy_finish(first['deployment_id'], 'ok')['result'])
+            self.assertIsNone(grow.get_deployment_status(callback_codes[731]))
+            # Duplicate completion notices and repeated timeouts cannot advance the FIFO or submit again.
+            for _ in range(2):
+                grow.deploy_finish(callback_codes[731], 'finished')
+            outcomes.update({731: 'timeout', 950: 'success'})
+            now += 300
+            tick()
+            self.assertEqual('pending', grow.get_deployment_status(second['deployment_id']))
+            self.assertEqual('succeeded', grow.get_deployment_status(other['deployment_id']))
+            self.assertEqual([950, 731], launched)
+            outcomes[731] = 'failure'
+            tick()
+            self.assertEqual([950, 731, 798], launched)
+            self.assertEqual('failed', grow.get_deployment_status(first['deployment_id']))
+            self.assertEqual('error', grow.check_deploy(callback_codes[731], 10)['result'])
+            outcomes[798] = 'success'
+            tick()
+            self.assertEqual([950, 731, 798, 812], launched)
+            outcomes[812] = 'success'
+            tick()
+            self.assertEqual('succeeded', grow.get_deployment_status(third['deployment_id']))
+            self.assertEqual({}, queued)
+            self.assertEqual(first, submit(731))
+
+            # The POST was accepted but its response was lost. An unrelated run and timeout cannot advance the FIFO.
+            missing = submit(991)
+            submit(992)
+            visible_runs.append({'display_title': 'another release', 'id': 123})
+            tick()
+            now += 600
+            tick()
+            self.assertEqual([991], launched[4:])
+            self.assertEqual('pending', grow.get_deployment_status(missing['deployment_id']))
+            self.assertEqual(missing, submit(991, site='another-site-record'))
+            visible_runs.append({'display_title': dispatch_refs[991], 'id': 991})
+            self.assertEqual({'success': True}, grow.check_deploy(callback_codes[991], 10)['data'])
+            outcomes[991] = 'timeout'
+            tick()
+            self.assertEqual([991], launched[4:])
+            outcomes[991] = 'success'
+            tick()
+            self.assertEqual([991, 992], launched[4:])
+            self.assertEqual('succeeded', grow.get_deployment_status(missing['deployment_id']))
+
+            # Recover even if the workflow ended before preflight/notification and the original worker stopped.
+            interrupted = submit(993, 'isolated')
+            submit(994, 'isolated')
+            with mock.patch.object(grow.requests, 'post', side_effect=SystemExit):
+                with self.assertRaises(SystemExit):
+                    grow.dispatch_site_queue_head(interrupted['deployment_id'])
+            now += 121
+            tick()
+            self.assertEqual('pending', grow.get_deployment_status(interrupted['deployment_id']))
+            self.assertNotIn(994, launched)
+            record = json.loads(records[grow.deployment_status_key(interrupted['deployment_id']) + ':run'])
+            visible_runs.append({'display_title': record['dispatch_ref'], 'id': 993})
+            outcomes[993] = 'cancelled'
+            tick()
+            self.assertEqual('failed', grow.get_deployment_status(interrupted['deployment_id']))
+            self.assertEqual(994, launched[-1])
+
+            rejected = submit(995, 'rejected-site')
+            submit(996, 'rejected-site')
+            tick()
+            self.assertEqual('failed', grow.get_deployment_status(rejected['deployment_id']))
+            self.assertEqual([995, 996], launched[-2:])
 
     def test_notice_worker_rechecks_only_due_receipts_until_terminal_or_expired(self):
         grow = self.module
@@ -286,6 +316,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.requests, 'RequestException', OSError, create=True), \
                 mock.patch.object(grow.time, 'time') as clock, \
                 mock.patch.object(grow, 'get_deployment_status', side_effect=[OSError('timeout'), 'pending', 'succeeded', None]) as check, \
+                mock.patch.object(grow, 'dispatch_site_queue_head'), \
                 mock.patch.object(grow, 'start_deploy_github_action') as dispatch:
             for now, count in ((0, 0), (5, 1), (10, 1), (35, 2), (65, 3)):
                 clock.return_value = now
@@ -295,7 +326,7 @@ class GrowAIPatchTest(unittest.TestCase):
             due['expired'] = 60
             grow.verify_notified_deployments()
             self.assertFalse(due)
-            self.assertEqual([mock.call('id')] * 3 + [mock.call('expired')], check.call_args_list)
+            self.assertEqual([mock.call('id', recover_dispatch=True)] * 3 + [mock.call('expired', recover_dispatch=True)], check.call_args_list)
             dispatch.assert_not_called()
 
     def test_deployment_receipt_gets_language_from_release_commit(self):
@@ -311,14 +342,15 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.lanying_utils, 'get_internet_connector_server', create=True, return_value='https://example.test'), \
                 mock.patch.object(grow.requests, 'post', create=True, return_value=mock.Mock(status_code=204)), \
                 mock.patch.object(grow.site_languages, 'read_site_layout') as read, \
-                mock.patch.object(grow, 'set_deploy_code') as save_code, mock.patch.object(grow, 'record_accepted_deployment'):
+                mock.patch.object(grow, 'reserve_site_deployment', return_value='existing') as save_code:
             for layout, expected in (({'default_language': 'zh-hant'}, 'zh-hant'), (None, 'en')):
                 read.return_value = (layout, 'seenical.json', None)
-                grow.start_deploy_github_action('app', '', 'site', 'org', 'docs', 'tag', release_commit='release-sha')
+                grow.start_deploy_github_action('app', '', 'site', 'org', 'docs', 'tag', release_commit='release-sha',
+                                                return_deployment_id=True)
                 read.assert_called_with(repo, 'release-sha', site)
                 if not layout:
                     repo.json.assert_called_with('book.json', 'release-sha')
-                receipt = save_code.call_args.args[1]
+                receipt = save_code.call_args.args[0]
                 self.assertEqual(expected, receipt['default_language'])
 
     def test_in_flight_legacy_codes_sort_by_dispatch_time_before_numbered_runs(self):
@@ -368,24 +400,184 @@ class GrowAIPatchTest(unittest.TestCase):
             grow.deploy_finish('old', 'ok')
             self.assertEqual(('success', 'zh-hant'), (site['deploy_result'], site['site_languages_published_default']))
 
+    def test_new_binding_requires_write_and_uses_github_identity(self):
+        grow = self.module
+        metadata = {'id': 19, 'full_name': 'Org/Renamed', 'permissions': {'push': False}}
+        response = mock.Mock(status_code=200)
+        response.json.return_value = metadata
+        settings = mock.Mock(app_id='app', github_hosting='off', github_token='fixture')
+        settings.to_hmset_fields.return_value = {'github_url': 'https://github.com/org/old?tab=readme#docs'}
+        with mock.patch.object(grow, 'requests', RequestException=OSError) as http, \
+                mock.patch.object(grow, 'generate_site_id') as allocate:
+            http.get.return_value = response
+            self.assertIn('写权限', grow.create_site(settings)['message'])
+            allocate.assert_not_called()
+            self.assertEqual('https://api.github.com/repos/org/old', http.get.call_args.args[0])
+            http.post.assert_not_called()
+            metadata['permissions']['push'] = True
+            http.post.return_value.status_code = 403
+            self.assertIn('写权限', grow.create_site(settings)['message'])
+            allocate.assert_not_called()
+            http.post.assert_called_once_with('https://api.github.com/repos/Org/Renamed/git/blobs',
+                                              headers={'Authorization': 'Bearer fixture'},
+                                              json={'content': '', 'encoding': 'utf-8'}, timeout=10, allow_redirects=False)
+            http.post.return_value.status_code = 201
+            fields = grow.writable_repository_fields('git@github.com:Org/Old.git', 'fixture')
+            self.assertEqual('19', fields['github_repository_id'])
+            self.assertEqual('https://github.com/Org/Renamed', fields['github_url'])
+
+    def test_create_rejects_legacy_binding_under_former_repository_name(self):
+        grow = self.module
+        settings = mock.Mock(app_id='new-app', github_hosting='off', github_token='fixture')
+        settings.to_hmset_fields.return_value = {'github_url': 'git@github.com:ORG/Site.git'}
+        info = {'id': 19, 'full_name': 'Org/Site', 'permissions': {'push': True}}
+        redis, pipe = mock.MagicMock(), mock.Mock()
+        redis.transaction.side_effect = lambda fn, *keys, **kwargs: fn(pipe)
+        read = redis.pipeline.return_value.__enter__.return_value
+        pipe.get.return_value = None
+        read.execute.return_value = [(b'https://github.com/legacy/former', None, None)]
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'get_all_site_list', return_value={'5': 'existing-app'}), \
+                mock.patch.object(grow, 'verify_repository_token_write'), \
+                mock.patch.object(grow, 'github_repository_info', return_value=info) as lookup, \
+                mock.patch.object(grow, 'check_site_num_limit', return_value={'result': 'ok'}), \
+                mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
+                mock.patch.object(grow, 'generate_site_id') as allocate:
+            result = grow.create_site(settings)
+        self.assertIn('已绑定其他正式站点', result['message'])
+        self.assertEqual([mock.call('org/site', 'fixture'), mock.call('legacy/former', 'fixture')], lookup.call_args_list)
+        allocate.assert_not_called()
+
+    def test_stale_owner_rechecks_old_node_writes_even_when_the_old_id_remains(self):
+        grow = self.module
+        redis, writer = mock.MagicMock(), mock.Mock()
+        writer.get.return_value = b'former-owner'
+        writer.hmget.return_value = (b'https://github.com/org/other', b'19', b'https://github.com/org/site')
+        read = redis.pipeline.return_value.__enter__.return_value
+        fields = grow.repository_fields(19, 'org/site')
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'get_all_site_list', return_value={'3': 'app'}):
+            read.execute.return_value = [(b'git@github.com:Org/Site.git', b'22', b'https://github.com/org/previous')]
+            with self.assertRaisesRegex(ValueError, '已绑定'):
+                grow.check_new_site_binding(writer, fields, 'new-owner', 'test')
+            read.execute.return_value = [(b'git@github.com:Org/Site.git', b'22', b'git@github.com:Org/Site.git')]
+            with self.assertRaisesRegex(ValueError, '原站点更新'):
+                grow.check_new_site_binding(writer, fields, 'new-owner', 'test')
+            read.execute.return_value = [(b'https://github.com/private/unrelated', None, None)]
+            with mock.patch.object(grow, 'github_repository_info', side_effect=ValueError('unavailable')):
+                self.assertTrue(grow.check_new_site_binding(writer, fields, 'new-owner', 'test').endswith(':19'))
+            read.execute.return_value = [(None, None, None)]
+            key = grow.check_new_site_binding(writer, fields, 'new-owner', 'test')
+            self.assertTrue(key.endswith(':19'))
+            writer.watch.assert_called_with(key)
+
+    def test_failed_hosting_switch_preserves_credentials_and_can_retry(self):
+        grow = self.module
+        old = dict(app_id='app', site_id='7', create_time=31, type='gitbook', language='en',
+                   github_hosting='off', github_url='https://github.com/org/original',
+                   github_token='fixture', github_base_branch='main')
+        settings = mock.Mock(app_id='app', baidu_token='', type='gitbook', github_hosting='on')
+        settings.to_hmset_fields.side_effect = lambda: dict(github_hosting='on', github_url='', github_token='',
+                                                            github_base_branch='master', language='en')
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.hget.return_value = b'0'
+        github = mock.Mock()
+        created = mock.Mock(id=19, full_name='org/growai-gitbook-7-31')
+        create = github.get_organization.return_value.create_repo_from_template
+        create.side_effect = [TimeoutError(), created]
+        github.get_repo.side_effect = [mock.Mock(), OSError(), mock.Mock()]
+        with mock.patch.object(grow, 'get_site', side_effect=lambda *_: dict(old)), \
+                mock.patch.object(grow, 'get_github', return_value=github), \
+                mock.patch.object(grow, 'verify_repository_token_write'), \
+                mock.patch.object(grow, 'get_github_org', return_value='org'), \
+                mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'check_new_site_binding', return_value='owner'), \
+                mock.patch.object(grow, 'maybe_init_github_site_repo', return_value=old), \
+                mock.patch.object(grow, 'maybe_register_github_site'), mock.patch.object(grow, 'maybe_sync_to_github'), \
+                mock.patch.object(grow, 'maybe_invite_github_member'), mock.patch.object(grow, 'maybe_init_analytics'):
+            self.assertIn('初始化失败', grow.configure_site('7', settings)['message'])
+            pipe.hmset.assert_not_called()
+            self.assertEqual('ok', grow.configure_site('7', settings)['result'])
+            saved = pipe.hmset.call_args.args[1]
+            self.assertEqual(('on', '', '19', 'https://github.com/org/growai-gitbook-7-31'),
+                             (saved['github_hosting'], saved['github_token'], saved['github_repository_id'], saved['github_url']))
+            self.assertEqual(create.call_args_list[0].kwargs['name'], create.call_args_list[1].kwargs['name'])
+
+    def test_invite_retry_only_uses_the_saved_hosted_repository(self):
+        grow = self.module
+        url = 'https://github.com/org/site'
+        site = dict(site_id='7', github_hosting='on', collaborator='alice', github_url=url, github_hosting_url=url)
+        redis, pipe, repo = mock.Mock(), mock.Mock(), mock.Mock()
+        redis.transaction.side_effect = lambda fn, key: fn(pipe)
+        pipe.hmget.return_value = [b'on', url.encode(), b'alice']
+        repo.add_to_collaborators.side_effect = [TimeoutError(), None]
+        with mock.patch.object(grow, 'get_github') as github, \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'configure_site') as save, mock.patch.object(grow, 'prepare_hosted_repository') as bind:
+            github.return_value.get_repo.return_value = repo
+            self.assertFalse(grow.maybe_invite_github_member('app', dict(github_hosting='off', collaborator='alice'), site))
+            key = grow.get_site_key('app', '7')
+            pipe.hset.assert_called_once_with(key, 'github_failed_invite', grow.invite_target(site))
+            site['collaborator_invite_failed'] = True
+            self.assertEqual('ok', grow.retry_collaborator_invite('app', '7')['result'])
+            pipe.hdel.assert_called_once_with(key, 'github_failed_invite')
+            site['collaborator_invite_failed'] = False
+            self.assertEqual('ok', grow.retry_collaborator_invite('app', '7')['result'])
+            self.assertEqual([mock.call('alice', permission='push')] * 2, repo.add_to_collaborators.call_args_list)
+            save.assert_not_called()
+            bind.assert_not_called()
+
+    def test_saving_old_binding_is_allowed_but_switching_to_an_occupied_repo_is_not(self):
+        grow = self.module
+        old = dict(app_id='app', site_id='7', language='en', github_hosting='off',
+                   github_url='https://github.com/org/old', github_hosting_url='https://github.com/org/taken')
+        settings = mock.Mock(app_id='app', baidu_token='')
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.hget.return_value = b'0'
+        with mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
+                mock.patch.object(grow, 'get_site', return_value=old), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'requests', RequestException=Exception), \
+                mock.patch.object(grow, 'maybe_init_github_site_repo', return_value=old), \
+                mock.patch.object(grow, 'maybe_register_github_site'), mock.patch.object(grow, 'maybe_sync_to_github'), \
+                mock.patch.object(grow, 'maybe_invite_github_member'), mock.patch.object(grow, 'maybe_init_analytics'), \
+                mock.patch.object(grow, 'writable_repository_fields', return_value=grow.repository_fields(19, 'org/taken')), \
+                mock.patch.object(grow, 'check_new_site_binding', side_effect=ValueError('taken')) as check:
+            for hosting, url, expected in [('off', 'git@github.com:ORG/old.git', 'ok'),
+                                           ('off', old['github_hosting_url'], 'error'), ('on', '', 'error')]:
+                settings.to_hmset_fields.return_value = dict(github_url=url, github_hosting=hosting, github_token='',
+                                                            github_base_branch='master', language='en')
+                result = grow.configure_site('7', settings)
+                self.assertEqual(expected, result['result'])
+                if expected == 'ok':
+                    check.assert_not_called()
+                else:
+                    self.assertEqual('19', check.call_args.args[1]['github_repository_id'])
+        pipe.hmset.assert_called_once()
+
     def test_hosted_template_selection_only_applies_to_new_repositories(self):
         grow = self.module
         github = mock.Mock()
         for brand, template in [(None, 'growai-gitbook'), ('seenical', 'seenical-gitbook')]:
             with self.subTest(brand=brand):
-                site = {'site_id': 7, 'github_hosting': 'on'}
+                site = {'site_id': 7, 'github_hosting': 'on', 'create_time': 31}
                 if brand:
                     site['site_template'] = brand
                 with mock.patch.object(grow, 'get_github', return_value=github), \
+                        mock.patch.object(grow, 'verify_repository_token_write'), \
                         mock.patch.object(grow, 'get_github_org', return_value='org'), \
-                        mock.patch.object(grow, 'update_site_field'), \
+                        mock.patch.object(grow.lanying_redis, 'get_redis_connection'), \
                         mock.patch.object(grow, 'get_site', return_value=site), \
                         mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True):
-                    grow.maybe_init_github_site_repo('app', site, site)
+                    grow.maybe_init_github_site_repo('app', site)
                     github.get_repo.assert_called_once_with('maxim-top/' + template)
                     github.reset_mock()
                     site['github_hosting_url'] = 'https://github.com/org/existing'
-                    self.assertIs(site, grow.maybe_init_github_site_repo('app', site, site))
+                    self.assertIs(site, grow.maybe_init_github_site_repo('app', site))
                     github.get_repo.assert_not_called()
 
     def test_failed_template_retries_the_saved_site_in_background(self):
@@ -1123,9 +1315,10 @@ class GrowAIPatchTest(unittest.TestCase):
                     mock.patch.object(grow, 'get_github_org', return_value='org'), \
                     mock.patch.object(grow, 'get_site', side_effect=lambda *_: dict(stored)), \
                     mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
-                    mock.patch.object(grow, 'get_github', return_value=github):
-                with self.assertRaises(TimeoutError):
-                    grow.configure_site('7', setting)
+                    mock.patch.object(grow, 'get_github', return_value=github), \
+                    mock.patch.object(grow, 'maybe_register_github_site'), mock.patch.object(grow, 'maybe_init_analytics'), \
+                    mock.patch.object(grow, 'maybe_sync_to_github'):
+                self.assertEqual('ok', grow.configure_site('7', setting)['result'])
             self.assertNotEqual(str(stored['agent_tools_revision']), str(stored['site_languages_adopt_revision']))
             self.assertEqual('maintainer', stored['collaborator'])
             self.assertEqual('queued', stored['site_languages_sync_status'])

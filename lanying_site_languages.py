@@ -47,7 +47,9 @@ TEMPLATE_API = 'https://api.github.com/repos/maxim-top/seenical-gitbook'
 LEGACY_WORKFLOW_SHA256 = '64e2d51eb76f81357df9cd3d8a812cce493a0c849187d93eb30c4928cca2cc3b'
 GITHUB_WAIT_WORKFLOW_SHA256 = '77b689a22915a53587eb1d50b42c6689d9defd4bb31d5ab395b62915080a2548'
 # Immutable file object from seenical-gitbook, independent of the template branch tip.
-CONNECTOR_WAIT_WORKFLOW_BLOB = '67aa552926ba30ce5b218cd43219aa19d0db63f5'
+CONNECTOR_WAIT_WORKFLOW_SHA256 = '6aebd29f63297cb83d24259c4f763bd7daeb3fc64006a754728786d2e2b37ab4'
+QUEUED_WAIT_WORKFLOW_SHA256 = '89b580d066372ffdd11dd742243dc9a58cbc295e990733f25ecacfc27a9529f9'
+CONNECTOR_WAIT_WORKFLOW_BLOB = '76132091830feb329bbb82edb52d86e53c45fdf8'
 COMBINED_LAYOUT_REF = '6b9463cc777603edf4577b4406d2d594f81fb307'
 # The three official pre-manifest builders share main(), but render different public URLs.
 LEGACY_LAYOUT_BUILDERS = {
@@ -196,7 +198,8 @@ def updated_deployment_workflow(repository, workflow, branch):
     normalized = workflow.replace(site_trigger, master_trigger, 2)
     if normalized != workflow and normalized.replace(master_trigger, site_trigger, 2) != workflow:
         return
-    if hashlib.sha256(normalized).hexdigest() not in (LEGACY_WORKFLOW_SHA256, GITHUB_WAIT_WORKFLOW_SHA256):
+    if hashlib.sha256(normalized).hexdigest() not in (LEGACY_WORKFLOW_SHA256, GITHUB_WAIT_WORKFLOW_SHA256,
+                                                       CONNECTOR_WAIT_WORKFLOW_SHA256, QUEUED_WAIT_WORKFLOW_SHA256):
         return
     blob = Repository(TEMPLATE_API, repository.headers).request(
         'GET', f'git/blobs/{CONNECTOR_WAIT_WORKFLOW_BLOB}', missing_ok=True)

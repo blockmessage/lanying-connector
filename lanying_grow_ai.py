@@ -4112,7 +4112,6 @@ def start_deploy_github_action(app_id, task_id, site_id, github_owner, github_re
             conversation_deletion.check_run(app_id, preview['task_run_id'])
     except conversation_deletion.Cancelled:
         return {'result': 'error', 'message': 'conversation_deleting'}
-    deploy_workflow_id = 'deploy_sub_site.yml'
     site_name = get_github_site(github_owner, github_repo)
     cdn_url = make_site_full_url(site_name)
     site = get_site(app_id, site_id)
@@ -4120,7 +4119,6 @@ def start_deploy_github_action(app_id, task_id, site_id, github_owner, github_re
         custom_site_url = site.get('custom_site_url', '')
         if custom_site_url != '':
             cdn_url = custom_site_url
-    deploy_code = f"{uuid.uuid4()}-{int(time.time()*1000000)}"
     receipt = {
         'app_id': app_id,
         'task_id': task_id,
@@ -4143,54 +4141,114 @@ def start_deploy_github_action(app_id, task_id, site_id, github_owner, github_re
         except (ValueError, TimeoutError, requests.RequestException) as error:
             logging.warning('Could not read deployed language for site %s at %s (%s)', site_id, release_commit,
                             type(error).__name__)
-    if return_deployment_id:
-        deploy_code = 'verify-' + deploy_code
-        receipt['verify_workflow_run'] = True
-        receipt['deployment_id'] = uuid.uuid4().hex
-    dispatch_sequence = set_deploy_code(deploy_code, receipt)
-    connector_server = lanying_utils.get_internet_connector_server()
-    # 构建请求头和请求URL
-    headers = get_grow_ai_workflow_headers()
-    url = f'{DEPLOY_ACTIONS_API}/workflows/{deploy_workflow_id}/dispatches'
-    callback_url = f'{connector_server}/grow_ai/deploy_finish?code={deploy_code}'
-    if return_deployment_id:
-        callback_url += '&notify_only=1'
+    receipt.update(deployment_id=uuid.uuid4().hex, verify_workflow_run=True, release=release,
+                   site_name=site_name, cdn_url=cdn_url, site_queue=f'lanying_connector:grow_ai:deploy_fifo:{site_name}')
+    release_key = receipt['site_queue'] + ':release:' + hashlib.sha256(release.encode()).hexdigest()
+    deployment_id = reserve_site_deployment(receipt, release_key)
+    result = {'success': True, 'deployment_id': deployment_id}
+    if return_run_details and not return_deployment_id:
+        # This template polls GitHub directly. Provide its real run ID if the site is available.
+        run_id = dispatch_site_queue_head(deployment_id)
+        if run_id:
+            result['workflow_run_id'] = run_id
+    return {'result': 'ok', 'data': result}
 
-    # 请求体内容
+
+def dispatch_site_queue_head(deployment_id):
+    redis = lanying_redis.get_redis_connection()
+    key = deployment_status_key(deployment_id)
+    run_key = key + ':run'
+    deploy_code = 'fifo-' + uuid.uuid4().hex
+
+    def claim(pipe):
+        receipt = json.loads(pipe.get(run_key) or '{}')
+        if (not receipt.get('release') or receipt.get('dispatch_started_at') or pipe.get(key) != b'pending'
+                or pipe.lindex(receipt['site_queue'], 0) != deployment_id.encode()):
+            return receipt.get('run_id'), None
+        # Mark the attempt before the POST. An ambiguous response must never trigger another dispatch.
+        receipt['dispatch_started_at'] = time.time()
+        receipt['dispatch_ref'] = 'Site deployment ' + uuid.uuid4().hex
+        pipe.multi()
+        pipe.set(run_key, json.dumps(receipt))
+        pipe.setex(deploy_code_key(deploy_code), 7 * 86400, json.dumps(receipt))
+        return None, receipt
+
+    existing_run, receipt = redis.transaction(claim, key, run_key, value_from_callable=True)
+    if not receipt:
+        return existing_run
+    server = lanying_utils.get_internet_connector_server()
+    repository = f"{receipt['github_owner']}/{receipt['github_repo']}"
     data = {
-        'ref': 'master',
+        'ref': 'master', 'return_run_details': True,
         'inputs': {
-            'book_url': f'https://github.com/{github_owner}/{github_repo}/releases/download/{release}/book.tar.gz',
-            'oss_path': f'/{site_name}',
-            'cdn_url': cdn_url,
-            'check_url': f'{connector_server}/grow_ai/check_deploy?code={deploy_code}',
-            'callback_url': callback_url
+            'book_url': f"https://github.com/{repository}/releases/download/{receipt['release']}/book.tar.gz",
+            'dispatch_ref': receipt['dispatch_ref'],
+            'oss_path': '/' + receipt['site_name'],
+            'cdn_url': receipt['cdn_url'],
+            'check_url': f'{server}/grow_ai/check_deploy?code={deploy_code}',
+            'callback_url': f'{server}/grow_ai/deploy_finish?code={deploy_code}&notify_only=1'
         }
     }
-    if return_run_details or return_deployment_id:
-        headers['X-GitHub-Api-Version'] = '2022-11-28'
-        data['return_run_details'] = True
-    response = requests.post(url, headers=headers, json=data, timeout=(10, 45))
-    if response.status_code in (200, 204):
-        result = {'success': True}
-        run_id = None
-        if (return_run_details or return_deployment_id) and response.status_code == 200:
-            try:
-                details = response.json()
-            except ValueError:
-                details = None
+    headers = get_grow_ai_workflow_headers()
+    headers['X-GitHub-Api-Version'] = '2022-11-28'
+    url = f'{DEPLOY_ACTIONS_API}/workflows/deploy_sub_site.yml/dispatches'
+    run_id = None
+    try:
+        response = requests.post(url, headers=headers, json=data, timeout=(10, 45))
+        if response.status_code in (400, 401, 403, 404, 422):
+            record_deployment_result(receipt, 'failed', key, f'deployment submission rejected (HTTP {response.status_code})',
+                                     only_if_unbound=True)
+            return None
+        if response.status_code == 200:
+            details = response.json()
             if isinstance(details, dict):
                 run_id = details.get('workflow_run_id')
-        if type(run_id) is not int or run_id <= 0:
-            run_id = None
-        record_accepted_deployment(receipt, dispatch_sequence, run_id)
-        if run_id and return_deployment_id:
-            result['deployment_id'] = receipt['deployment_id']
-        elif run_id and return_run_details:
-            result['workflow_run_id'] = run_id
-        return {'result': 'ok', 'data': result}
-    logging.warning('Failed to dispatch deployment workflow: HTTP %s', response.status_code)
-    return {'result': 'error', 'message': 'failed to dispatch workflow'}
+    except (requests.RequestException, ValueError) as error:
+        logging.warning('Could not confirm deployment dispatch (%s)', type(error).__name__)
+    if type(run_id) is not int or run_id <= 0:
+        logging.warning('Holding deployment %s for verification (%s)', deployment_id, receipt['dispatch_ref'])
+        return None
+    return bind_deployment_run(receipt, run_id)
+
+
+def bind_deployment_run(receipt, run_id):
+    redis = lanying_redis.get_redis_connection()
+    key = deployment_status_key(receipt['deployment_id'])
+    run_key = key + ':run'
+
+    def bind(pipe):
+        current = json.loads(pipe.get(run_key) or '{}')
+        if current.get('run_id') or pipe.get(key) != b'pending':
+            return current.get('run_id')
+        pipe.multi()
+        pipe.set(run_key, json.dumps({**current, 'run_id': run_id}))
+        return run_id
+
+    return redis.transaction(bind, key, run_key, value_from_callable=True)
+
+
+def recover_deployment_run(receipt):
+    # Match only the unique workflow title generated before this POST. Absence is not a rejection.
+    if not receipt.get('dispatch_ref'):
+        return None
+    started = receipt['dispatch_started_at']
+    since = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(started - 300))
+    until = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(started + 3600))
+    params = {'event': 'workflow_dispatch', 'branch': 'master', 'created': f'{since}..{until}',
+              'per_page': 100, 'page': 1}
+    url = f'{DEPLOY_ACTIONS_API}/workflows/deploy_sub_site.yml/runs'
+    while True:
+        response = requests.get(url, headers=get_grow_ai_workflow_headers(), params=params, timeout=(2, 5))
+        response.raise_for_status()
+        runs = response.json().get('workflow_runs')
+        if not isinstance(runs, list):
+            raise ValueError('Unexpected workflow run list')
+        for run in runs:
+            if run.get('display_title') == receipt['dispatch_ref'] and type(run.get('id')) is int and run['id'] > 0:
+                return bind_deployment_run(receipt, run['id'])
+        if 'next' not in response.links:
+            return None
+        params['page'] += 1
 
 
 def make_site_full_url(site_name):
@@ -4206,31 +4264,36 @@ def deployment_status_key(deployment_id):
     return f'lanying_connector:grow_ai:deployment_status:{deployment_id}'
 
 
-def record_accepted_deployment(receipt, sequence, run_id):
-    site_key = get_site_key(receipt['app_id'], receipt['site_id'])
-    deployment_id = receipt.get('deployment_id')
+def reserve_site_deployment(receipt, release_key):
     redis = lanying_redis.get_redis_connection()
+    queue = receipt['site_queue']
+    deployment_id = receipt['deployment_id']
+    key = deployment_status_key(deployment_id)
+    site_key = get_site_key(receipt['app_id'], receipt['site_id'])
 
-    def record(pipe):
-        # Dispatch responses can arrive out of order. Only an accepted newer submission supersedes the site.
-        latest = int(pipe.hget(site_key, 'latest_deploy_sequence') or 0)
-        update_site = sequence > latest and pipe.hexists(site_key, 'create_time')
+    def reserve(pipe):
+        existing = pipe.get(release_key)
+        if existing:
+            return existing.decode()
+        receipt['dispatch_sequence'] = redis.incr('lanying_connector:grow_ai:deploy_sequence')
+        exists = pipe.hexists(site_key, 'create_time')
+        idle = not pipe.llen(queue)
         pipe.multi()
-        if update_site:
-            pipe.hset(site_key, mapping={'latest_deploy_sequence': sequence, 'deploy_result': 'pending',
-                                         'deploy_failed_reason': ''})
-        if deployment_id:
-            key = deployment_status_key(deployment_id)
-            if run_id:
-                pipe.setex(key + ':run', DEPLOYMENT_RECEIPT_TTL,
-                           json.dumps({**receipt, 'run_id': run_id, 'dispatch_sequence': sequence}))
-            else:
-                pipe.delete(key)  # Accepted without a run ID. There is nothing safe to verify.
+        pipe.set(release_key, deployment_id)
+        pipe.set(key, 'pending')
+        pipe.set(key + ':run', json.dumps(receipt))
+        pipe.rpush(queue, deployment_id)
+        if idle:
+            pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {deployment_id: time.time()})
+        if exists:
+            pipe.hset(site_key, mapping={'latest_deploy_sequence': receipt['dispatch_sequence'],
+                                         'deploy_result': 'pending', 'deploy_failed_reason': ''})
+        return deployment_id
 
-    redis.transaction(record, site_key)
+    return redis.transaction(reserve, release_key, queue, site_key, value_from_callable=True)
 
 
-def get_deployment_status(deployment_id):
+def get_deployment_status(deployment_id, *, recover_dispatch=False):
     if not re.fullmatch(r'[0-9a-f]{32}', deployment_id):
         return None
     redis = lanying_redis.get_redis_connection()
@@ -4242,7 +4305,12 @@ def get_deployment_status(deployment_id):
     if not record:  # In-flight receipts issued before server-side verification.
         return status
     receipt = json.loads(record)
-    run_id = receipt['run_id']
+    run_id = receipt.get('run_id')
+    if not run_id and recover_dispatch:
+        run_id = recover_deployment_run(receipt)
+        receipt['run_id'] = run_id
+    if not run_id:
+        return 'pending'
     response = requests.get(f'{DEPLOY_ACTIONS_API}/runs/{run_id}', headers=get_grow_ai_workflow_headers(),
                             timeout=(2, 5))
     response.raise_for_status()
@@ -4258,16 +4326,21 @@ def get_deployment_status(deployment_id):
     return saved
 
 
-def record_deployment_result(receipt, final, status_key=None, failure_reason='deploy workflow failed'):
+def record_deployment_result(receipt, final, status_key=None, failure_reason='deploy workflow failed', *,
+                             only_if_unbound=False):
     site_key = get_site_key(receipt['app_id'], receipt['site_id'])
     sequence = receipt.get('dispatch_sequence', UNNUMBERED_DEPLOYMENT)
     redis = lanying_redis.get_redis_connection()
+
+    queue = receipt.get('site_queue') if status_key else None
 
     def record(pipe):
         if status_key:
             current = lanying_redis.redis_get(pipe, status_key)
             if current != 'pending':
                 return current, False
+        if only_if_unbound and json.loads(pipe.get(status_key + ':run')).get('run_id'):
+            return 'pending', False
         exists = pipe.hexists(site_key, 'create_time')
         latest = int(pipe.hget(site_key, 'latest_deploy_sequence') or UNNUMBERED_DEPLOYMENT)
         current_site = exists and sequence >= latest
@@ -4281,14 +4354,25 @@ def record_deployment_result(receipt, final, status_key=None, failure_reason='de
                 fields['latest_published_sequence'] = sequence
                 if 'default_language' in receipt or pipe.hexists(site_key, 'site_languages_published_default'):
                     fields['site_languages_published_default'] = receipt.get('default_language', '')
+        successor = pipe.lindex(queue, 1) if queue else None
         pipe.multi()
         if fields:
             pipe.hset(site_key, mapping=fields)
-        if status_key:
+        if queue:
+            pipe.lpop(queue)
+            if successor:
+                pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {successor: time.time()})
+            pipe.set(status_key, final)
+            pipe.set(status_key + ':run', json.dumps({'run_id': receipt.get('run_id')}))
+        elif status_key:
             pipe.setex(status_key, DEPLOYMENT_RECEIPT_TTL, final)
         return final, current_site
 
     keys = (site_key, status_key) if status_key else (site_key,)
+    if queue:
+        keys += (queue,)
+    if only_if_unbound:
+        keys += (status_key + ':run',)
     return redis.transaction(record, *keys, value_from_callable=True)
 
 
@@ -4324,25 +4408,14 @@ def verify_notified_deployments():
         if not deployment_id:
             break
         try:
-            status = get_deployment_status(deployment_id)
+            dispatch_site_queue_head(deployment_id)
+            status = get_deployment_status(deployment_id, recover_dispatch=True)
         except (requests.RequestException, ValueError) as error:
             logging.warning('Could not verify site deployment %s (%s)', deployment_id, type(error).__name__)
             continue
         if status != 'pending':
             redis.zrem(queue, deployment_id)
 
-
-def set_deploy_code(deploy_code, info):
-    redis = lanying_redis.get_redis_connection()
-    key = deploy_code_key(deploy_code)
-    sequence = redis.incr('lanying_connector:grow_ai:deploy_sequence')
-    with redis.pipeline() as pipe:
-        pipe.setex(key, DEPLOYMENT_RECEIPT_TTL, json.dumps({**info, 'dispatch_sequence': sequence}, ensure_ascii=False))
-        if info.get('verify_workflow_run'):
-            # A fast completion notice can arrive before dispatch returns its run ID.
-            pipe.setex(deployment_status_key(info['deployment_id']), DEPLOYMENT_RECEIPT_TTL, 'pending')
-        pipe.execute()
-    return sequence
 
 def get_deploy_code(deploy_code):
     redis = lanying_redis.get_redis_connection()
@@ -4359,6 +4432,8 @@ def get_deploy_code(deploy_code):
 
 def deploy_code_key(deploy_code):
     # An older Connector in a rolling deployment must not accept a verification-only code as a legacy callback.
+    if deploy_code and deploy_code.startswith('fifo-'):
+        return f'lanying_connector:grow_ai:deploy_fifo_code:{deploy_code}'
     namespace = 'deploy_check' if deploy_code and deploy_code.startswith('verify-') else 'deploy_code'
     return f"lanying_connector:grow_ai:{namespace}:{deploy_code}"
 
@@ -4367,6 +4442,15 @@ def check_deploy(deploy_code, release_size):
     code_info = get_deploy_code(deploy_code)
     if code_info is None:
         return {'result': 'error', 'message': 'code not found'}
+    if code_info.get('site_queue'):
+        redis = lanying_redis.get_redis_connection()
+        deployment_id = code_info['deployment_id']
+        key = deployment_status_key(deployment_id)
+        if redis.get(key) != b'pending':
+            return {'result': 'error', 'message': 'deployment is no longer pending'}
+        record = json.loads(redis.get(key + ':run'))
+        if not record.get('run_id') and not recover_deployment_run(record):
+            return {'result': 'retry', 'message': 'recording deployment run ID'}
     app_id = code_info['app_id']
     if str(code_info.get('task_id', '')) in conversation_deletion.deleting_task_ids(app_id):
         return {'result': 'error', 'message': 'conversation_deleting'}
@@ -4478,25 +4562,121 @@ def github_site_name_key():
     return f"lanying_connector:grow_ai:github_site_name"
 
 def parse_github_url(github_url):
-    if github_url.startswith("https://github.com/"):
-        fields = github_url.split("/")
-        if len(fields) < 5 or fields[2] != 'github.com':
-            return {'result': 'error', 'message': 'github_url is bad', 'retry': False}
-        github_owner = fields[3]
-        github_repo = fields[4]
-        if github_repo.endswith(".git"):
-            github_repo = github_repo[:-4]
-        return {'result': 'ok', 'github_owner': github_owner, "github_repo": github_repo}
-    elif github_url.startswith("git@github.com:"):
-        fields = re.split("[:/]{1,}", github_url)
-        if len(fields) < 3:
-            return {'result': 'error', 'message': 'github_url is bad', 'retry': False}
-        github_owner = fields[1]
-        github_repo = fields[2]
-        if github_repo.endswith(".git"):
-            github_repo = github_repo[:-4]
-        return {'result': 'ok', 'github_owner': github_owner, "github_repo": github_repo}
+    match = re.match(r'^(?:https://github[.]com/|git@github[.]com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:[/?#]|$)', github_url)
+    if match:
+        owner, name = match.groups()
+        name = name.removesuffix('.git')
+        if owner not in ('.', '..') and name not in ('', '.', '..'):
+            return {'result': 'ok', 'github_owner': owner, 'github_repo': name}
     return {'result': 'error', 'message': 'github_url is bad', 'retry': False}
+
+
+def site_repository_name(url):
+    parsed = parse_github_url(url or '')
+    if parsed['result'] == 'ok':
+        return f"{parsed['github_owner']}/{parsed['github_repo']}".lower()
+    return ''
+
+
+def github_repository_info(name, token):
+    try:
+        response = requests.get(f'https://api.github.com/repos/{name}',
+                                headers={'Authorization': f'Bearer {token}'}, timeout=10)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        info = response.json()
+        if (type(info.get('id')) is int and info['id'] > 0
+                and re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', info.get('full_name') or '')):
+            return info
+    except (requests.RequestException, ValueError):
+        pass
+    raise ValueError('无法核实 GitHub 仓库信息，请稍后重试。')
+
+
+def repository_fields(repo_id, full_name):
+    url = f'https://github.com/{full_name}'
+    # Old Connectors can change github_url without updating the ID.
+    return dict(github_url=url, github_repository_id=str(repo_id), github_repository_id_url=url)
+
+
+def verify_repository_token_write(name, token):
+    # GitHub reports account permissions on repository metadata. Creating the
+    # same unreferenced empty blob proves Contents: write without changing a ref.
+    try:
+        response = requests.post(f'https://api.github.com/repos/{name}/git/blobs',
+                                 headers={'Authorization': f'Bearer {token}'},
+                                 json={'content': '', 'encoding': 'utf-8'}, timeout=10, allow_redirects=False)
+    except requests.RequestException:
+        raise ValueError('无法核实 GitHub Token 的写权限，请稍后重试。') from None
+    if response.status_code in (401, 403, 404):
+        raise ValueError('请使用对该 GitHub 仓库有内容写权限的 Token。')
+    if response.status_code != 201:
+        raise ValueError('无法核实 GitHub Token 的写权限，请稍后重试。')
+
+
+def writable_repository_fields(url, token):
+    name = site_repository_name(url)
+    if not name or not token:
+        raise ValueError('请填写 GitHub 仓库地址和有写权限的 Token。')
+    info = github_repository_info(name, token)
+    if not info or (info.get('permissions') or {}).get('push') is False or info.get('archived') or info.get('disabled'):
+        raise ValueError('请使用对该 GitHub 仓库有写权限的账号和 Token。')
+    verify_repository_token_write(info['full_name'], token)
+    return repository_fields(info['id'], info['full_name'])
+
+
+def remember_legacy_repository_id(redis, site_key, url, repo_id):
+    def remember(pipe):
+        if pipe.hget(site_key, 'github_url') == url:
+            pipe.multi()
+            pipe.hset(site_key, mapping={'github_repository_id': str(repo_id), 'github_repository_id_url': url})
+
+    redis.transaction(remember, site_key)
+
+
+def check_new_site_binding(pipe, fields, site_key, token):
+    repo_id = fields['github_repository_id']
+    key = f'lanying_connector:grow_ai:site_repository_owner:{repo_id}'
+    pipe.watch(key)
+    redis = lanying_redis.get_redis_connection()
+    conflict = '该 GitHub 仓库已绑定其他正式站点，请选择其他仓库。'
+    owner = pipe.get(key)
+    if owner and owner.decode() != site_key:
+        url, stored_id, id_url = pipe.hmget(owner, 'github_url', 'github_repository_id', 'github_repository_id_url')
+        if url and url == id_url and stored_id == repo_id.encode():
+            raise ValueError(conflict)
+    # The live site records also include legacy writers that never set the owner key.
+    candidates = [get_site_key(app, site) for site, app in get_all_site_list().items()
+                  if get_site_key(app, site) != site_key]
+    with redis.pipeline(transaction=False) as read:
+        for candidate in candidates:
+            read.hmget(candidate, 'github_url', 'github_repository_id', 'github_repository_id_url')
+        records = read.execute()
+    name = site_repository_name(fields['github_url'])
+    for candidate, (url, stored_id, id_url) in zip(candidates, records):
+        if not url:
+            continue
+        legacy_name = site_repository_name(url.decode())
+        if stored_id and id_url == url:
+            matches = stored_id.decode() == repo_id
+            if not matches and legacy_name == name:
+                raise ValueError('该仓库的旧名称已被其他仓库使用，请先在原站点更新改名后的仓库地址，再重试。')
+        else:
+            matches = legacy_name == name
+            if legacy_name and not matches:
+                # A renamed repository can still be reached at its former URL.
+                try:
+                    info = github_repository_info(legacy_name, token)
+                except ValueError:
+                    # This credential may have no access to an unrelated legacy site.
+                    continue
+                if info:
+                    matches = str(info['id']) == repo_id
+                    remember_legacy_repository_id(redis, candidate, url, info['id'])
+        if matches:
+            raise ValueError(conflict)
+    return key
 
 
 def reserve_site(site_setting, fields, writer, retry_key=''):
@@ -4520,9 +4700,16 @@ def reserve_site(site_setting, fields, writer, retry_key=''):
     if result['result'] == 'error':
         return result
 
+    if fields.get('github_repository_id'):
+        try:
+            owner_key = check_new_site_binding(writer, fields, None, site_setting.github_token)
+        except ValueError as error:
+            return {'result': 'error', 'message': str(error)}
     now = int(time.time())
     site_id = generate_site_id()
     record = dict(fields, status='normal', create_time=now, site_id=site_id, agent_tools_revision=0)
+    if site_setting.github_hosting == 'on':
+        record['github_url'] = ''  # Assigned when GitHub creates the repository.
     if retry_key:
         record['template_initialization'] = 'pending'
         record['site_initialization_until'] = now + 1200
@@ -4532,6 +4719,9 @@ def reserve_site(site_setting, fields, writer, retry_key=''):
             fields.get('site_template') == 'seenical' and site_setting.language in ('zh-hant', 'ja'))):
         record['site_language_seed_pending'] = 'on'
         record['site_initialization_until'] = now + 1200
+    if fields.get('github_repository_id'):
+        writer.multi()
+        writer.set(owner_key, get_site_key(app_id, site_id))
     writer.hmset(get_site_key(app_id, site_id), record)
     writer.rpush(get_site_list_key(app_id), site_id)
     writer.hset(get_all_site_list_key(), site_id, app_id)
@@ -4554,6 +4744,13 @@ def create_site(site_setting: SiteSetting, site_template='growai'):
             retry_key, value_from_callable=True)
         if 'retry_site_id' in reservation:
             return retry_site_initialization(app_id, reservation['retry_site_id'])
+    elif site_setting.github_hosting != 'on':
+        try:
+            fields.update(writable_repository_fields(fields['github_url'], site_setting.github_token))
+        except ValueError as error:
+            return {'result': 'error', 'message': str(error)}
+        reservation = redis.transaction(lambda pipe: reserve_site(site_setting, fields, pipe),
+                                        value_from_callable=True)
     else:
         reservation = reserve_site(site_setting, fields, redis)
     if reservation['result'] == 'error':
@@ -4568,7 +4765,10 @@ def create_site(site_setting: SiteSetting, site_template='growai'):
             logging.exception("Could not start English initialization for site %s", site_id)
             redis.hdel(get_site_key(app_id, site_id), 'site_initialization_until')
     else:
-        site = initialize_new_site(app_id, site_id)
+        try:
+            site = initialize_new_site(app_id, site_id)
+        except ValueError as error:
+            return {'result': 'error', 'message': str(error)}
         maybe_sync_to_github({}, site)
     return {'result': 'ok', 'data': {'site_id': site_id}}
 
@@ -4629,7 +4829,7 @@ def retry_site_initialization(app_id, site_id):
 
 def initialize_new_site(app_id, site_id):
     site = get_site(app_id, site_id)
-    site = maybe_init_github_site_repo(app_id, site, site)
+    site = maybe_init_github_site_repo(app_id, site)
     if site.get('template_initialization') and not site.get('github_hosting_url'):
         return site
     maybe_invite_github_member(app_id, {}, site)
@@ -4695,6 +4895,21 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     if fields['github_hosting'] == 'on':
         for field in ['github_url', 'github_token', 'github_base_branch']:
             del fields[field]
+    binding_token = site_setting.github_token
+    try:
+        if fields['github_hosting'] == 'on' and site_info.get('github_hosting') == 'off':
+            if language_settings is not None:
+                return {'result': 'error', 'message': 'Save the hosting change before editing site languages.'}
+            binding_token = get_github_token()
+            fields.update(prepare_hosted_repository(site_info))
+        elif fields['github_hosting'] == 'off':
+            if (site_info.get('github_hosting') != 'off'
+                    or site_repository_name(fields['github_url']) != site_repository_name(site_info.get('github_url'))):
+                fields.update(writable_repository_fields(fields['github_url'], binding_token))
+            else:
+                fields['github_url'] = site_info['github_url']
+    except ValueError as error:
+        return {'result': 'error', 'message': str(error)}
     if (language_settings is not None or site_info.get('site_languages_enabled') or site_info.get('site_languages')
             or site_info.get('site_language_seed_pending') == 'on'):
         fields['language'] = site_info['language']
@@ -4743,7 +4958,12 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
                     proposed = pipe.hget(site_key, 'language_upgrade_sync_state')
                     matches = not proposed or json.loads(proposed) == site_languages.book_sync_state(site_info)
                     fields['language_upgrade_digest'] = site_languages.upgrade_digest(site_info) if matches else 'v2:unknown'
+            owner_key = None
+            if fields.get('github_repository_id'):
+                owner_key = check_new_site_binding(pipe, fields, site_key, binding_token)
             pipe.multi()
+            if owner_key:
+                pipe.set(owner_key, site_key)
             pipe.hsetnx(site_key, 'book_sync_state', json.dumps(site_languages.book_sync_state(site_info)))
             pipe.hmset(site_key, fields)
             pipe.execute()
@@ -4825,7 +5045,10 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
         return {'result': 'ok', 'data': {'success': True, 'language_upgrade_url': ''}}
 
     new_site_info = get_site(app_id, site_id)
-    new_site_info = maybe_init_github_site_repo(app_id, site_info, new_site_info)
+    try:
+        new_site_info = maybe_init_github_site_repo(app_id, new_site_info)
+    except ValueError as error:
+        return {'result': 'error', 'message': str(error)}
     maybe_invite_github_member(app_id, site_info, new_site_info)
     maybe_register_github_site(app_id, new_site_info)
     maybe_init_analytics(app_id, site_id)
@@ -4853,6 +5076,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
         'data': {
             'success': True,
             'language_upgrade_url': (sync_result or {}).get('upgrade_url', ''),
+            'collaborator_invite_failed': bool(new_site_info.get('collaborator_invite_failed')),
         }
     }
 
@@ -5541,7 +5765,7 @@ def get_site(app_id, site_id):
             if key in ['create_time', 'update_time', 'website_storage', 'max_latest_num', 'baidu_index_pages', 'google_index_pages']:
                 dto[key] = int(value)
             elif key in ('book_sync_state', 'language_upgrade_sync_state', 'site_languages_sync_queued_at',
-                          'latest_deploy_sequence', 'latest_published_sequence'):
+                          'latest_deploy_sequence', 'latest_published_sequence', 'github_repository_id', 'github_repository_id_url'):
                 continue
             elif key == 'site_languages_withdrawable':
                 if info.get('site_languages_sync_status') == 'failed':
@@ -5600,6 +5824,9 @@ def get_site(app_id, site_id):
             dto['github_hosting'] = 'off'
         if 'collaborator' not in dto:
             dto['collaborator'] = ''
+        failed_invite = dto.pop('github_failed_invite', '')
+        dto['collaborator_invite_failed'] = bool(failed_invite and dto['github_hosting'] == 'on'
+                                                 and failed_invite == invite_target(dto))
         dto['site_languages_supported'] = is_standard_hosted_site(dto)
         dto['site_supported_languages'] = list(site_languages.LANGUAGES)
         sync_status = dto.get('site_languages_sync_status')
@@ -5953,62 +6180,70 @@ def check_site_setting(site_setting: SiteSetting):
         "Accept": "application/vnd.github.v3+json"
     }
     # 获取基础分支的最后一次提交SHA
-    response = requests.get(f"{github_api_url}/git/refs/heads/{base_branch}", headers=headers)
+    try:
+        response = requests.get(f"{github_api_url}/git/refs/heads/{quote(base_branch, safe='/')}",
+                                headers=headers, timeout=10)
+    except requests.RequestException:
+        return {'result': 'error', 'message': '无法核实 GitHub 分支，请稍后重试。'}
     if response.status_code != 200:
         return {'result': 'error', 'message': 'github token is bad'}
     return {'result': 'ok'}
 
-def maybe_init_github_site_repo(app_id, old_site_info, site_info):
-    if site_info['github_hosting'] == 'on':
-        site_id = site_info['site_id']
-        if 'github_hosting_url' in site_info and site_info['github_hosting_url'] != '':
-            if old_site_info['github_hosting'] == 'off':
-                update_site_field(app_id, site_id, "github_url", site_info['github_hosting_url'])
-                update_site_field(app_id, site_id, "github_token", '')
-                update_site_field(app_id, site_id, "github_base_branch", 'master')
-                site_info = get_site(app_id, site_id)
-            return site_info
-        repo_org = get_github_org()
-        template_name = 'seenical-gitbook' if site_info.get('site_template') == 'seenical' else 'growai-gitbook'
-        timestamp = site_info.get('create_time') if site_info.get('template_initialization') else None
-        repo_name = f'{template_name}-{site_id}-{timestamp or int(time.time())}'
-        repo_full_name = f'{repo_org}/{repo_name}'
+def prepare_hosted_repository(site):
+    """Resolve the target before replacing any existing site settings."""
+    org = get_github_org()
+    if site.get('github_hosting_url'):
+        fields = writable_repository_fields(site['github_hosting_url'], get_github_token())
+    else:
+        template_name = 'seenical-gitbook' if site.get('site_template') == 'seenical' else 'growai-gitbook'
+        name = f"{template_name}-{site['site_id']}-{site['create_time']}"
+        source = f'maxim-top/{template_name}'
+        description = f'Created from {source}'
         try:
-            logging.info(f"create github repo start | repo_name:{repo_name}")
             github = get_github()
-            my_org = github.get_organization(get_github_org())
-            template = github.get_repo(f"maxim-top/{template_name}")
+            organization = github.get_organization(org)
+            template = github.get_repo(source)
             try:
-                result = my_org.create_repo_from_template(
-                    repo=template,
-                    name=repo_name,
-                    description=f"Created from maxim-top/{template_name}",
-                    private=False,
-                    include_all_branches=False
-                )
+                repo = organization.create_repo_from_template(repo=template, name=name, description=description,
+                                                              private=False, include_all_branches=False)
             except Exception:
-                # GitHub may have created the repository before the response was lost.
-                if not site_info.get('template_initialization'):
-                    raise
-                result = github.get_repo(repo_full_name)
-                if result.description != f"Created from maxim-top/{template_name}":
+                # Retry the same deterministic repository after an ambiguous create.
+                repo = github.get_repo(f'{org}/{name}')
+                if repo.description != description:
                     raise ValueError('Repository exists with a different template.')
-            logging.info(f"create github repo finish | app_id:{app_id}, repo_full_name:{repo_full_name}, result:{result}")
-            ## enable_workflow_action(f'{repo_org}/{repo_name}')
-            github_url = f'https://github.com/{repo_full_name}'
-            update_site_field(app_id, site_id, "github_hosting_url", github_url)
-            update_site_field(app_id, site_id, "github_hosting_org", repo_org)
-            update_site_field(app_id, site_id, "github_url", github_url)
-            update_site_field(app_id, site_id, "github_token", '')
-            update_site_field(app_id, site_id, "github_base_branch", 'master')
-            update_site_field(app_id, site_id, "github_base_dir", '/')
-            site_info = get_site(app_id, site_id)
-            lanying_slack.async_send_grafana_message(f'create github repo success: app_id:{app_id}, repo_full_name: {repo_full_name}')
-        except Exception as e:
-            logging.error(f'create github repo failed: {repo_name}')
-            logging.exception(e)
-            lanying_slack.async_send_grafana_message(f'create github repo failed: app_id:{app_id}, repo_full_name: {repo_full_name}')
-    return site_info
+                fields = writable_repository_fields(repo.html_url, get_github_token())
+            else:
+                verify_repository_token_write(repo.full_name, get_github_token())
+                fields = repository_fields(repo.id, repo.full_name)
+        except ValueError:
+            raise
+        except Exception as error:
+            lanying_slack.async_send_grafana_message(f"create github repo failed: site_id:{site['site_id']}, repo: {org}/{name}")
+            logging.warning('Could not initialize hosted repository for site %s (%s)', site['site_id'], type(error).__name__)
+            raise ValueError('托管仓库初始化失败，请稍后重试。') from None
+        fields['github_base_dir'] = '/'
+        lanying_slack.async_send_grafana_message(f"create github repo success: site_id:{site['site_id']}, repo: {org}/{name}")
+    fields.update(github_hosting_url=fields['github_url'], github_hosting_org=org,
+                  github_token='', github_base_branch='master')
+    return fields
+
+
+def maybe_init_github_site_repo(app_id, site_info):
+    if site_info['github_hosting'] != 'on' or site_info.get('github_hosting_url'):
+        return site_info
+    fields = prepare_hosted_repository(site_info)
+    site_key = get_site_key(app_id, site_info['site_id'])
+
+    def bind_hosted_repo(pipe):
+        if pipe.hget(site_key, 'github_hosting') != b'on' or pipe.hget(site_key, 'github_hosting_url'):
+            return
+        owner_key = check_new_site_binding(pipe, fields, site_key, get_github_token())
+        pipe.multi()
+        pipe.set(owner_key, site_key)
+        pipe.hmset(site_key, fields)
+
+    lanying_redis.get_redis_connection().transaction(bind_hosted_repo, site_key)
+    return get_site(app_id, site_info['site_id'])
 
 # def enable_workflow_action(repo_full_name):
 #     try:
@@ -7018,31 +7253,49 @@ def upload_image(app_id, site_id, file_name):
         'data': result['data']
     }
 
+def invite_target(site):
+    return json.dumps([site.get('github_url'), site.get('collaborator')], ensure_ascii=False)
+
+
 def maybe_invite_github_member(app_id, old_site_info, new_site_info):
-    collaborator = new_site_info['collaborator']
-    old_collaborator = old_site_info.get('collaborator','')
-    if new_site_info['github_hosting'] == 'on' and collaborator != old_collaborator and collaborator != '':
-        site_id = new_site_info['site_id']
-        result = parse_github_url(new_site_info['github_url'])
-        if result['result'] == 'error':
-            return result
-        github_owner = result['github_owner']
-        github_repo = result['github_repo']
-        repo_full_name = f'{github_owner}/{github_repo}'
-        g = get_github()
-        repo = g.get_repo(repo_full_name)
-        perrmission = 'push'
-        # 发送邀请
-        try:
-            logging.info(f"maybe_invite_github_member invite start | app_id:{app_id}, site_id:{site_id}, username:{collaborator}, repo_full_name:{repo_full_name}")
-            lanying_slack.async_send_grafana_message(f"maybe_invite_github_member invite start | app_id:{app_id}, site_id:{site_id}, username:{collaborator}, repo_full_name:{repo_full_name}")
-            result = repo.add_to_collaborators(collaborator, permission=perrmission)
-            logging.info(f"maybe_invite_github_member invite finish | app_id:{app_id}, site_id:{site_id}, username:{collaborator}, repo_full_name:{repo_full_name}, result:{result}")
-            lanying_slack.async_send_grafana_message(f"maybe_invite_github_member invite finish | app_id:{app_id}, site_id:{site_id}, username:{collaborator}, repo_full_name:{repo_full_name}")
-        except Exception as e:
-            logging.exception(e)
-            logging.info(f"maybe_invite_github_member invite finish | app_id:{app_id}, site_id:{site_id}, username:{collaborator}, repo_full_name:{repo_full_name}, result:exception")
-            lanying_slack.async_send_grafana_message(f"maybe_invite_github_member invite finish | app_id:{app_id}, site_id:{site_id}, username:{collaborator}, repo_full_name:{repo_full_name}, result:exception")
+    collaborator = new_site_info.get('collaborator')
+    if new_site_info.get('github_hosting') != 'on' or not collaborator:
+        return True
+    if old_site_info.get('github_hosting') == 'on' and invite_target(old_site_info) == invite_target(new_site_info):
+        return True
+    key = get_site_key(app_id, new_site_info['site_id'])
+    url = new_site_info['github_url']
+    name = site_repository_name(url)
+    try:
+        if not name or site_repository_name(new_site_info.get('github_hosting_url')) != name:
+            raise ValueError('Expected the platform-hosted repository')
+        get_github().get_repo(name).add_to_collaborators(collaborator, permission='push')
+        success = True
+    except Exception:
+        logging.exception('GitHub collaborator invite failed for site %s', new_site_info['site_id'])
+        success = False
+
+    def save_result(pipe):
+        if pipe.hmget(key, 'github_hosting', 'github_url', 'collaborator') != [b'on', url.encode(), collaborator.encode()]:
+            return
+        pipe.multi()
+        if success:
+            pipe.hdel(key, 'github_failed_invite')
+        else:
+            pipe.hset(key, 'github_failed_invite', invite_target(new_site_info))
+
+    lanying_redis.get_redis_connection().transaction(save_result, key)
+    return success
+
+
+def retry_collaborator_invite(app_id, site_id):
+    site = get_site(app_id, site_id)
+    if not site:
+        return {'result': 'error', 'message': 'Site not found.'}
+    if site.get('collaborator_invite_failed') and not maybe_invite_github_member(app_id, {}, site):
+        return {'result': 'error', 'message': '协作者邀请失败，请检查 GitHub 用户名后重试。'}
+    return {'result': 'ok', 'data': {'success': True}}
+
 
 def get_github():
     github_token = get_github_token()

@@ -565,6 +565,8 @@ def check_deploy():
     code = request.args.get('code')
     release_size = int(data['release_size'])
     result = lanying_grow_ai.check_deploy(code, release_size)
+    if result['result'] == 'retry':
+        return make_response({'code': 503, 'message': result['message']}, 503)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -685,6 +687,13 @@ def configure_site():
     tenement_id = str(data.get('tenement_id', ''))
     site_id = str(data['site_id'])
     adopt = data.pop('site_template', None) == 'seenical'
+    if 'retry_collaborator_invite' in data:
+        if data['retry_collaborator_invite'] is not True or set(data) - {'site_id', 'app_id', 'tenement_id', 'retry_collaborator_invite'}:
+            return make_response({'code': 400, 'message': 'Retry the invitation separately from saving site settings.'})
+        result = lanying_grow_ai.retry_collaborator_invite(app_id, site_id)
+        if result['result'] == 'error':
+            return make_response({'code': 400, 'message': result['message']})
+        return make_response({'code': 200, 'data': result['data']})
     if 'retry_language_sync' in data:
         if data['retry_language_sync'] is not True or set(data) - {'site_id', 'app_id', 'tenement_id', 'retry_language_sync'}:
             return make_response({'code': 400, 'message': 'Retry sync separately from saving site settings.'})
