@@ -172,10 +172,13 @@ class _PageMarkdown(MarkdownConverter):
         'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'kbd',
         'li', 'ol', 'p', 'pre', 's', 'samp', 'strong', 'sub', 'sup',
         'table', 'td', 'th', 'tr', 'ul',
+        'audio', 'video', 'source', 'track', 'input', 'math', 'svg',
     })
     BLOCK_TAGS = frozenset({
         'address', 'article', 'aside', 'body', 'dd', 'details', 'div', 'dl',
         'dt', 'figcaption', 'figure', 'main', 'section', 'summary',
+        'header', 'footer', 'nav', 'form', 'fieldset', 'legend', 'noscript',
+        'option',
     })
 
     def __init__(self, url, deadline):
@@ -207,28 +210,129 @@ class _PageMarkdown(MarkdownConverter):
         text = re.sub(r'([\\\[\]`!])', r'\\\1', text)
         return super().escape(text).replace('<', '&lt;').replace('>', '&gt;')
 
-    def convert_a(self, el, text, convert_as_inline):
-        href = el.get('href', '')
+    def _markdown_url(self, href):
+        """Normalize a reference only; never resolve or request its destination."""
         if not href or len(href) > MAX_URL_CHARS or any(ord(c) < 32 or ord(c) == 127 for c in href) or '\\' in href:
-            return text
+            return None
         try:
             target = urljoin(self.url, href)
             parts = urlsplit(target)
             if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
-                return text
+                return None
             parts.port  # Reject malformed ports without resolving the hostname.
         except ValueError:
+            return None
+        return quote(target, safe="/:?#@!$&'*+,;=%-._~[]")
+
+    def convert_a(self, el, text, convert_as_inline):
+        href = el.get('href', '')
+        # Contact addresses are useful data, but need not become active links.
+        if (href.lower().startswith(('mailto:', 'tel:')) and len(href) <= MAX_URL_CHARS
+                and not any(ord(c) < 32 or ord(c) == 127 for c in href) and '\\' not in href):
+            return text + ' (' + self.escape(href) + ')'
+        target = self._markdown_url(href)
+        if target is None:
             return text
-        target = quote(target, safe="/:?#@!$&'*+,;=%-._~[]")
+        if el.find(['audio', 'video', 'track']) is not None:
+            # Media conversion introduces links of its own. Keep the card
+            # destination beside its content, never around those links.
+            label = ' '.join((el.get('aria-label') or el.get('title') or 'Link').split())
+            return '[' + self.escape(label) + '](' + target + ') ' + text.strip()
         # A card link may wrap several blocks. Blank lines break Markdown link
         # labels; join nonempty lines without collapsing whitespace inside code.
         label = ' '.join(line.strip() for line in text.splitlines() if line.strip())
         return '[' + label + '](' + target + ')' if label else ''
 
     def convert_img(self, el, text, convert_as_inline):
-        # Keep useful alternative text without introducing image requests in
-        # downstream Markdown renderers.
-        return self.escape(el.get('alt', ''))
+        alt = self.escape(el.get('alt', ''))
+        candidates = [el.get('data-src', ''), el.get('data-original', '')]
+        for attr in ('data-srcset', 'srcset'):
+            candidates.extend(self._srcset_urls(el.get(attr, '')))
+        candidates.append(el.get('src', ''))
+        if el.parent.name == 'picture':
+            for source in el.parent.find_all('source', recursive=False):
+                for attr in ('data-srcset', 'srcset'):
+                    candidates.extend(self._srcset_urls(source.get(attr, '')))
+        target = next((url for candidate in candidates
+                       if (url := self._markdown_url(candidate)) is not None), None)
+        if target is None:
+            return alt
+        label = ' '.join(alt.splitlines())
+        return '![' + label + '](' + target + ')'
+
+    def _srcset_urls(self, value):
+        # URLs are whitespace-delimited; commas inside a URL (notably data:)
+        # must not turn its suffix into a separate relative URL.
+        position = 0
+        while position < len(value):
+            if time.monotonic() >= self.deadline:
+                raise WebpageError('timeout', 'The webpage took too long to respond.')
+            while position < len(value) and value[position] in ' \t\n\r\f,':
+                position += 1
+            match = re.compile(r'[^ \t\n\r\f]+').match(value, position)
+            if match is None:
+                break
+            candidate = match.group()
+            position = match.end()
+            if candidate.endswith(','):
+                yield candidate.rstrip(',')
+                continue
+            delimiter = value.find(',', position)
+            end = len(value) if delimiter < 0 else delimiter
+            descriptors = value[position:end].split()
+            if not descriptors or (len(descriptors) == 1 and re.fullmatch(
+                    r'(?:[1-9][0-9]*w|(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)x)', descriptors[0])):
+                yield candidate
+            position = end + 1
+
+    def convert_source(self, el, text, convert_as_inline):
+        if el.parent.name not in ('audio', 'video'):
+            return ''
+        target = self._markdown_url(el.get('src', ''))
+        return ' [Media](' + target + ') ' if target else ''
+
+    def convert_track(self, el, text, convert_as_inline):
+        target = self._markdown_url(el.get('src', ''))
+        label = self.escape(el.get('label') or el.get('srclang') or 'Subtitles')
+        label = ' '.join(label.splitlines())
+        return ' [' + label + '](' + target + ') ' if target else ''
+
+    def convert_video(self, el, text, convert_as_inline):
+        links = []
+        for attr, label in (('src', 'Media'), ('poster', 'Poster')):
+            target = self._markdown_url(el.get(attr, ''))
+            if target:
+                links.append('[' + label + '](' + target + ')')
+        separator = ' ' if convert_as_inline else '\n\n'
+        return separator + ' '.join(links + [text.strip()]).strip() + separator
+
+    convert_audio = convert_video
+
+    def convert_input(self, el, text, convert_as_inline):
+        if el.get('type', '').lower() in ('checkbox', 'radio'):
+            marker = '☑ ' if el.has_attr('checked') else '☐ '
+            label = ' '.join(el.get('aria-label', '').split())
+            return marker + self.escape(label) + (' ' if label else '')
+        # Do not expose hidden/password/default values or produce controls.
+        return ''
+
+    def convert_sup(self, el, text, convert_as_inline):
+        return '^(' + text + ')' if text else ''
+
+    def convert_sub(self, el, text, convert_as_inline):
+        return r'\_(' + text + ')' if text else ''
+
+    def convert_math(self, el, text, convert_as_inline):
+        if el.get('alttext'):
+            return self.escape(el['alttext'])
+        # Preserve structure without relying on a MathML renderer. Escaped
+        # text stays inert even when the output limit cuts through the formula.
+        return self.escape(str(el))
+
+    def convert_svg(self, el, text, convert_as_inline):
+        labels = [el.get('aria-label', '')]
+        labels.extend(node.get_text(' ', strip=True) for node in el.find_all(['title', 'desc', 'text']))
+        return self.escape(' '.join(label for label in labels if label))
 
     def convert_td(self, el, text, convert_as_inline):
         return ' ' + ' '.join(text.split()).replace('|', r'\|') + ' |'
@@ -273,7 +377,11 @@ class _PageMarkdown(MarkdownConverter):
     def convert_code(self, el, text, convert_as_inline):
         if el.parent.name == 'pre':
             return text
-        text = el.get_text().replace('\n', ' ')
+        return self._inline_code(el.get_text())
+
+    @staticmethod
+    def _inline_code(text):
+        text = text.replace('\r', ' ').replace('\n', ' ')
         fence = '`' * (max((len(run) for run in re.findall(r'`+', text)), default=0) + 1)
         return fence + ' ' + text + ' ' + fence
 
@@ -294,12 +402,35 @@ def _page_text(body, content_type, url, deadline):
     else:
         soup = BeautifulSoup(body, 'html.parser', from_encoding=charset)
         title = soup.title.get_text(' ', strip=True)[:300] if soup.title else ''
-        for tag in soup(['script', 'style', 'noscript', 'template', 'iframe', 'object',
-                         'embed', 'svg', 'math', 'form', 'nav', 'header', 'footer',
-                         'head', 'title', 'meta', 'link', 'base']):
+        for tag in soup(['script', 'style', 'template', 'iframe', 'object',
+                         'embed', 'head', 'meta', 'link', 'base']):
             tag.decompose()
-        root = soup.find('main') or soup.find('article') or soup.body or soup
-        text = _PageMarkdown(url, deadline).convert_soup(root)
+        for tag in soup.find_all('title'):
+            if tag.find_parent('svg') is None:
+                tag.decompose()
+        # Content outside the first main/article can contain titles, other
+        # articles, references and contact details. Preserve the static body.
+        root = soup.body or soup
+        converter = _PageMarkdown(url, deadline)
+        text = converter.convert_soup(root)
+        if len(text.strip()) > MAX_TEXT_CHARS:
+            # Preserve normal document order unless the output would truncate.
+            # Only cross plain layout wrappers when identifying global chrome.
+            # Semantic/custom containers own their headings and descriptions;
+            # extracting those children would destroy their context.
+            auxiliary = []
+            for node in root.find_all(['nav', 'header', 'footer', 'aside']):
+                parent = node.parent
+                while parent is not root and parent.name == 'div' and not parent.get('role'):
+                    parent = parent.parent
+                if parent is root and node.find(['main', 'article', 'section']) is None:
+                    auxiliary.append(node)
+            if auxiliary:
+                trailing = []
+                for node in auxiliary:
+                    trailing.append(converter.process_tag(node, False).strip())
+                    node.extract()
+                text = '\n\n'.join(part for part in [converter.convert_soup(root).strip(), *trailing] if part)
     text = text.strip()
     if time.monotonic() >= deadline:
         raise WebpageError('timeout', 'The webpage took too long to respond.')

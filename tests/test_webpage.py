@@ -145,7 +145,7 @@ class WebpageTests(unittest.TestCase):
           <img src="http://10.0.0.1"><a href="http://127.0.0.1">Link text</a></main></body></html>'''
         result, factory, _ = self.read([response(html)])
         self.assertEqual('Title', result['title'])
-        self.assertEqual('# Heading\n\nFacts & details\n\n[Link text](http://127.0.0.1)',
+        self.assertEqual('Menu\n\n# Heading\n\nFacts & details\n\n![](http://10.0.0.1)[Link text](http://127.0.0.1)',
                          re.sub(r'\n{3,}', '\n\n', result['content']))
         self.assertTrue(result['content_is_untrusted'])
         self.assertFalse(result['truncated'])
@@ -164,6 +164,310 @@ class WebpageTests(unittest.TestCase):
                          r'| A \| B | [Docs](https://example.com/docs) More |'):
             self.assertIn(expected, text)
         self.assertTrue(result['content_is_untrusted'])
+
+    def test_preserves_page_and_article_metadata_and_all_content_regions(self):
+        html = b'''<html><head><title>Site title</title></head><body>
+        <header><h1>Page title</h1></header><nav><a href="#second">Contents</a></nav>
+        <article><header><h2>First article</h2><p>Author: Alice</p></header><p>First body</p>
+        <footer><a href="/references">References</a></footer></article>
+        <article id="second"><h2>Second article</h2><p>Second body</p></article>
+        <main><p>Another region</p></main><footer>Contact: Bob</footer></body></html>'''
+        result, _, _ = self.read([response(html)])
+        self.assertEqual('Site title', result['title'])
+        text = result['content']
+        for value in ('# Page title', '[Contents](https://example.com/#second)', '## First article',
+                      'Author: Alice', 'First body', '[References](https://example.com/references)',
+                      '## Second article', 'Second body', 'Another region', 'Contact: Bob'):
+            self.assertIn(value, text)
+        self.assertNotIn('Site title', text)
+
+    def test_multiple_articles_without_main_are_all_preserved(self):
+        result, _, _ = self.read([response(
+            b'<body><h1>News</h1><article>First</article><article>Second</article></body>')])
+        self.assertEqual(['# News', 'First', 'Second'],
+                         [line for line in result['content'].splitlines() if line.strip()])
+
+    def test_long_global_navigation_cannot_displace_main_or_multiple_articles(self):
+        navigation = '<nav>' + ''.join(f'<a href="/category/{i}">Category {i}</a>'
+                                      for i in range(650)) + '</nav>'
+        for content in ('<main><h1>Title</h1><p>Actual body</p></main>',
+                        '<article>First body</article><article>Second body</article>'):
+            with self.subTest(content=content):
+                result, factory, _ = self.read([response(('<body>' + navigation + content + '</body>').encode())])
+                text = result['content']
+                self.assertTrue(text.startswith('# Title') or text.startswith('First body'))
+                for body in ('Actual body',) if '<main>' in content else ('First body', 'Second body'):
+                    self.assertIn(body, text)
+                self.assertIn('[Category 0](https://example.com/category/0)', text)
+                self.assertTrue(result['truncated'])
+                self.assertEqual(webpage.MAX_TEXT_CHARS, len(text))
+                self.assertTrue(result['content_is_untrusted'])
+                self.assertEqual(1, factory.call_count)
+
+    def test_long_page_defers_global_chrome_without_duplicating_nested_blocks(self):
+        html = ('<body><header>Site header<nav>Site nav</nav></header>'
+                '<aside>' + 'x' * 25000 + '</aside>'
+                '<main><article><header>Article heading</header>Body'
+                '<footer>References</footer></article></main><footer>Site footer</footer></body>')
+        result, _, _ = self.read([response(html.encode())])
+        text = result['content']
+        self.assertTrue(text.startswith('Article heading'))
+        self.assertLess(text.index('References'), text.index('Site header'))
+        self.assertEqual(1, text.count('Site header'))
+        self.assertEqual(1, text.count('Site nav'))
+
+    def test_short_page_keeps_document_order_and_linked_article_context(self):
+        html = b'<body><nav>Menu</nav><a href="/story"><article>Story</article></a><footer>Contact</footer></body>'
+        result, _, _ = self.read([response(html)])
+        text = result['content']
+        self.assertLess(text.index('Menu'), text.index('[Story](https://example.com/story)'))
+        self.assertLess(text.index('[Story]'), text.index('Contact'))
+        self.assertFalse(result['truncated'])
+        # The long-page path must retain the enclosing anchor too.
+        html = html.replace(b'Menu', b'x' * 25000)
+        result, _, _ = self.read([response(html)])
+        self.assertTrue(result['content'].startswith('[Story](https://example.com/story)'))
+        # A linked sidebar/card must not lose its enclosing destination either.
+        html = html.replace(b'<article>Story</article>', b'<aside>Story</aside>')
+        result, _, _ = self.read([response(html)])
+        self.assertTrue(result['content'].startswith('[Story](https://example.com/story)'))
+
+    def test_priority_conversion_keeps_deadline_and_closes_resources(self):
+        reply = response(b'<body><nav>' + b'x' * 25000 + b'</nav><main>Body</main></body>')
+        original = webpage._PageMarkdown.process_tag
+        roots = []
+
+        def expire(converter, node, convert_as_inline, children_only=False):
+            if node.name == 'body' and children_only:
+                roots.append(node)
+                if len(roots) == 2:
+                    converter.deadline = 0
+            return original(converter, node, convert_as_inline, children_only)
+
+        with mock.patch.object(webpage._PageMarkdown, 'process_tag', expire):
+            result, _, _ = self.read([reply])
+        self.assertEqual('timeout', result['code'])
+        self.assertTrue(reply.closed)
+
+    def test_long_page_keeps_section_heading_and_references_in_place(self):
+        html = ('<body><section><header><h1>Section title</h1></header><p>Section body</p>'
+                '<footer>Section references</footer></section><p>' + 'x' * 25000 + '</p></body>')
+        result, _, _ = self.read([response(html.encode())])
+        text = result['content']
+        self.assertTrue(text.startswith('# Section title'))
+        self.assertLess(text.index('Section title'), text.index('Section body'))
+        self.assertLess(text.index('Section body'), text.index('Section references'))
+        self.assertLess(text.index('Section references'), text.index('xxxxx'))
+        self.assertTrue(result['truncated'])
+
+    def test_long_page_keeps_list_headings_with_their_prices(self):
+        html = ('<body><ul><li><header>Plan A</header>100 per month</li>'
+                '<li><header>Plan B</header>200 per month</li></ul><p>' + 'x' * 25000 + '</p></body>')
+        result, _, _ = self.read([response(html.encode())])
+        self.assertTrue(result['content'].startswith(
+            '- Plan A\n\n  100 per month\n- Plan B\n\n  200 per month'))
+        self.assertTrue(result['truncated'])
+
+    def test_long_page_keeps_quote_attribution_inside_quote(self):
+        html = ('<body><blockquote><header>Author: Alice</header><p>Quoted statement</p>'
+                '<footer>Quote source</footer></blockquote><p>' + 'x' * 25000 + '</p></body>')
+        result, _, _ = self.read([response(html.encode())])
+        for expected in ('> Author: Alice', '> Quoted statement', '> Quote source'):
+            self.assertIn(expected, result['content'])
+        self.assertTrue(result['truncated'])
+
+    def test_long_page_preserves_auxiliary_blocks_inside_content_containers(self):
+        for opening, closing in (('<figure>', '</figure>'), ('<details>', '</details>'),
+                                 ('<form>', '</form>'), ('<table><tr><td>', '</td></tr></table>'),
+                                 ('<div role="article">', '</div>'), ('<story-card>', '</story-card>')):
+            for tag in ('header', 'footer', 'nav', 'aside'):
+                with self.subTest(container=opening, tag=tag):
+                    local = opening + '<div><' + tag + '>Local label</' + tag + '>Local body</div>' + closing
+                    short, _, _ = self.read([response(('<body>' + local + '</body>').encode())])
+                    long, _, _ = self.read([response(
+                        ('<body>' + local + '<p>' + 'x' * 25000 + '</p></body>').encode())])
+                    self.assertIn('Local label', short['content'])
+                    self.assertTrue(long['content'].startswith(short['content']))
+                    self.assertTrue(long['truncated'])
+
+    def test_wrapped_global_navigation_still_yields_budget_to_body(self):
+        html = ('<body><div id="layout"><div class="shell"><header>Global header'
+                '<nav>' + 'x' * 25000 + '</nav></header></div>'
+                '<section><header>Local heading</header>Local body</section></div></body>')
+        result, factory, _ = self.read([response(html.encode())])
+        text = result['content']
+        self.assertTrue(text.startswith('Local heading'))
+        self.assertLess(text.index('Local body'), text.index('Global header'))
+        self.assertEqual(1, text.count('Global header'))
+        self.assertTrue(result['truncated'])
+        self.assertTrue(result['content_is_untrusted'])
+        self.assertEqual(1, factory.call_count)
+
+    def test_global_wrapper_containing_section_is_not_detached(self):
+        html = ('<body><header><section><h1>Section title</h1><p>Actual body</p></section></header>'
+                '<p>' + 'x' * 25000 + '</p></body>')
+        result, _, _ = self.read([response(html.encode())])
+        self.assertTrue(result['content'].startswith('# Section title'))
+        self.assertIn('Actual body', result['content'])
+
+    def test_forms_preserve_instructions_and_selection_without_controls_or_values(self):
+        html = b'''<form action="http://127.0.0.1" onsubmit="bad()"><fieldset><legend>Registration</legend>
+        <p>Deadline: December 10</p><label><input type="checkbox" checked>Agreed</label>
+        <label><input type="checkbox">Subscribe</label><label><input type="radio" checked="false">A</label>
+        <label><input type="radio">B</label><label>Name<input value="private default"></label>
+        <input type="hidden" value="secret token"><input type="password" value="secret password">
+        <select><option>Basic</option><option>Premium</option></select></fieldset></form>'''
+        result, factory, _ = self.read([response(html)])
+        for text in ('Registration', 'Deadline: December 10', '☑ Agreed', '☐ Subscribe', '☑ A', '☐ B',
+                     'Name', 'Basic', 'Premium'):
+            self.assertIn(text, result['content'])
+        for forbidden in ('<form', '<input', 'onsubmit', '127.0.0.1', 'private default', 'secret'):
+            self.assertNotIn(forbidden, result['content'])
+        self.assertEqual(1, factory.call_count)
+
+    def test_srcset_does_not_treat_data_url_payload_as_another_candidate(self):
+        html = b'<p>Visible</p><img srcset="data:image/svg+xml,PHN2Zz4= 1x" alt="Diagram">'
+        result, _, _ = self.read([response(html)])
+        self.assertIn('Diagram', result['content'])
+        self.assertNotIn('![', result['content'])
+        self.assertNotIn('PHN2Zz4', result['content'])
+
+    def test_noscript_content_keeps_structure_but_still_filters_active_content(self):
+        html = b'''<main><noscript><h2>Static article</h2><p>Readable without scripts</p>
+        <img src="/static.jpg" alt="Product"><a href="/details">Details</a>
+        <script>bad_script()</script><style>bad_style</style><iframe src="/frame">bad_frame</iframe>
+        <a href="javascript:void(0)" onclick="bad()">Safe label</a></noscript></main>'''
+        result, factory, _ = self.read([response(html)])
+        for text in ('## Static article', 'Readable without scripts', '![Product](https://example.com/static.jpg)',
+                     '[Details](https://example.com/details)', 'Safe label'):
+            self.assertIn(text, result['content'])
+        for forbidden in ('bad_', 'javascript:', 'onclick', '<script', '<iframe'):
+            self.assertNotIn(forbidden, result['content'])
+        self.assertEqual(1, factory.call_count)
+
+    def test_lazy_and_responsive_images_keep_a_usable_reference(self):
+        cases = (
+            ('<img src="/placeholder.gif" data-src="../real.jpg">', '/real.jpg'),
+            ('<img data-original="//cdn.example.com/original.jpg">', '//cdn.example.com/original.jpg'),
+            ('<img src="data:image/gif;base64,AAAA" data-srcset="/lazy.jpg 1x, /large.jpg 2x">', '/lazy.jpg'),
+            ('<img srcset="/small.jpg 400w, /large.jpg 800w">', '/small.jpg'),
+            ('<picture><source srcset="/wide.jpg 2x"><img alt="Picture"></picture>', '/wide.jpg'),
+            ('<img srcset="data:image/png;base64,AAAA 1x, /valid.jpg 2x">', '/valid.jpg'),
+            ('<img srcset="javascript:void(0), /valid.jpg 2x">', '/valid.jpg'),
+        )
+        for html, path in cases:
+            with self.subTest(html=html):
+                result, factory, _ = self.read([response(html.encode())], url='https://example.com/section/page')
+                url = 'https:' + path if path.startswith('//') else 'https://example.com' + path
+                self.assertIn('](' + url + ')', result['content'])
+                self.assertNotIn('data:', result['content'])
+                self.assertNotIn('javascript:', result['content'])
+                self.assertEqual(1, factory.call_count)
+
+    def test_media_references_remain_links_and_never_fetch_assets(self):
+        html = b'''<video src="../movie.mp4" poster="/poster.jpg" autoplay onerror="bad()">
+        <source src="http://169.254.169.254/movie.webm"><track src="/captions.vtt" label="English">
+        Watch the demo</video><audio><source src="//cdn.example.com/audio.mp3">Listen</audio>'''
+        result, factory, _ = self.read([response(html)], url='https://example.com/section/page')
+        for link in ('[Media](https://example.com/movie.mp4)', '[Poster](https://example.com/poster.jpg)',
+                     '[Media](http://169.254.169.254/movie.webm)', '[English](https://example.com/captions.vtt)',
+                     '[Media](https://cdn.example.com/audio.mp3)', 'Watch the demo', 'Listen'):
+            self.assertIn(link, result['content'])
+        for forbidden in ('![', '<video', '<audio', 'autoplay', 'onerror'):
+            self.assertNotIn(forbidden, result['content'])
+        self.assertEqual(1, factory.call_count)
+        self.resolve.assert_called_once()
+
+    def test_linked_media_cards_keep_destinations_as_separate_links(self):
+        for media in ('video', 'audio'):
+            for container in ('div', 'h2', 'td'):
+                with self.subTest(media=media, container=container):
+                    html = (f'<{container}><a href="/product"><{media} src="/demo.mp4" poster="/poster.jpg">'
+                            '<source src="/alternate.webm"><track src="/subtitles.vtt">'
+                            f'Product demo</{media}></a></{container}>')
+                    result, factory, _ = self.read([response(html.encode())])
+                    text = result['content']
+                    for link in ('[Link](https://example.com/product)', '[Media](https://example.com/demo.mp4)',
+                                 '[Poster](https://example.com/poster.jpg)', '[Media](https://example.com/alternate.webm)',
+                                 '[Subtitles](https://example.com/subtitles.vtt)', 'Product demo'):
+                        self.assertIn(link, text)
+                    self.assertNotIn('[[', text)
+                    self.assertEqual(1, factory.call_count)
+
+    def test_media_card_labels_are_escaped_and_unsafe_outer_urls_stay_inert(self):
+        html = '<a href="/product" aria-label="Product [1] &lt;tag&gt;!"><video src="/demo.mp4"></video></a>'
+        result, _, _ = self.read([response(html.encode())])
+        self.assertIn(r'[Product \[1\] &lt;tag&gt;\!](https://example.com/product)', result['content'])
+        html = html.replace('/product', 'javascript:void(0)')
+        result, _, _ = self.read([response(html.encode())])
+        self.assertNotIn('javascript:', result['content'])
+        self.assertIn('[Media](https://example.com/demo.mp4)', result['content'])
+
+    def test_checkable_inputs_keep_escaped_accessible_names(self):
+        for kind, checked, expected in (('checkbox', 'checked', '☑'), ('radio', '', '☐')):
+            with self.subTest(kind=kind):
+                html = f'<form><input type="{kind}" {checked} aria-label="Accept [terms] &lt;tag&gt;!&#10;Now"></form>'
+                result, factory, _ = self.read([response(html.encode())])
+                self.assertEqual(expected + r' Accept \[terms\] &lt;tag&gt;\! Now', result['content'])
+                self.assertEqual(1, factory.call_count)
+        result, _, _ = self.read([response(
+            b'<p>Public</p><input type="hidden" aria-label="Hidden name" value="secret">'
+            b'<input type="password" aria-label="Password name" value="secret">')])
+        self.assertEqual('Public', result['content'])
+
+    def test_resource_fallbacks_do_not_bypass_url_filter(self):
+        for url in ('javascript:void(0)', 'data:text/html,bad', 'file:///secret',
+                    'https://user:pass@example.com/a', 'https://[broken', '/bad\\path', '/bad&#10;path'):
+            with self.subTest(url=url):
+                html = f'''<p>Visible</p><img data-src="{url}"><img srcset="{url} 1x">
+                <video src="{url}" poster="{url}"><source src="{url}"><track src="{url}"></video>'''
+                result, factory, _ = self.read([response(html.encode())])
+                self.assertEqual('Visible', result['content'])
+                self.assertEqual(1, factory.call_count)
+
+    def test_contact_addresses_are_preserved_as_text(self):
+        html = b'<p><a href="mailto:help@example.com">Support</a> <a href="tel:+123456">Call</a></p>'
+        result, factory, _ = self.read([response(html)])
+        self.assertEqual('Support (mailto:help@example.com) Call (tel:+123456)', result['content'])
+        self.assertEqual(1, factory.call_count)
+
+    def test_superscripts_subscripts_and_math_keep_meaning(self):
+        html = b'''<p>10<sup>2</sup>; H<sub>2</sub>O; x<sup>n+1</sup></p>
+        <math alttext="x squared + 1"><msup><mi>x</mi><mn>2</mn></msup></math>
+        <math><mfrac><mn>1</mn><mi>x</mi></mfrac></math>'''
+        result, _, _ = self.read([response(html)])
+        self.assertIn(r'10^(2); H\_(2)O; x^(n+1)', result['content'])
+        self.assertIn('x squared + 1', result['content'])
+        self.assertIn('&lt;math&gt;&lt;mfrac&gt;&lt;mn&gt;1&lt;/mn&gt;&lt;mi&gt;x&lt;/mi&gt;'
+                      '&lt;/mfrac&gt;&lt;/math&gt;', result['content'])
+
+    def test_math_markup_remains_escaped_even_when_truncated(self):
+        html = b'<p>' + b'x' * 23950 + b'</p><math onload="void(0)"><mtext>' + b'y' * 100 + b'</mtext></math>'
+        result, _, _ = self.read([response(html)])
+        self.assertTrue(result['truncated'])
+        self.assertIn('&lt;math', result['content'])
+        self.assertNotIn('<math', result['content'])
+        self.assertNotIn('<mtext', result['content'])
+
+    def test_svg_keeps_descriptions_without_executable_markup(self):
+        html = b'''<svg aria-label="Sales chart"><title>Quarterly totals</title><desc>Up 20%</desc>
+        <text>Q1</text><path d="M0 0" onload="bad()"></path><script>bad_script()</script>
+        <foreignObject><a href="javascript:void(0)">hidden foreign text</a></foreignObject></svg>'''
+        result, _, _ = self.read([response(html)])
+        self.assertEqual('Sales chart Quarterly totals Up 20% Q1', result['content'])
+
+    def test_srcset_conversion_keeps_deadline_and_resource_cleanup(self):
+        reply = response(b'<img srcset="/first.jpg 1x, /second.jpg 2x">')
+        original = webpage._PageMarkdown._srcset_urls
+
+        def expire(converter, value):
+            converter.deadline = 0
+            return original(converter, value)
+
+        with mock.patch.object(webpage._PageMarkdown, '_srcset_urls', expire):
+            result, _, _ = self.read([reply])
+        self.assertEqual('timeout', result['code'])
+        self.assertTrue(reply.closed)
 
     def test_external_tag_names_cannot_dispatch_converter_helpers_or_large_headings(self):
         original = webpage.MarkdownConverter.convert_hn
@@ -299,10 +603,55 @@ class WebpageTests(unittest.TestCase):
         for label in ('JS', 'Data', 'File', 'Credentials', 'Malformed', 'Picture'):
             self.assertIn(label, text)
         self.assertIn('&lt;img src=x onerror=alert(1)&gt;', text)
-        for forbidden in ('javascript:', 'data:', 'file:', 'user:pass', '![', '<img', '10.0.0.1'):
+        self.assertIn('![Picture](http://10.0.0.1)', text)
+        for forbidden in ('javascript:', 'data:', 'file:', 'user:pass', '<img'):
             self.assertNotIn(forbidden, text)
         self.assertEqual(2, factory.call_count)
         self.assertEqual(2, self.resolve.call_count)
+
+    def test_images_preserve_sources_relative_to_final_url_without_fetching_them(self):
+        html = b'''<head><base href="http://127.0.0.1/"></head><main>
+        <p><img src="../images/chart(1).png" alt="Chart [1]!"></p>
+        <p><img src="//cdn.example.com/logo.png"></p>
+        <p><img src="http://169.254.169.254/image" alt="Reference only"></p></main>'''
+        result, factory, _ = self.read([
+            response(status=302, headers={'Location': '/section/page'}), response(html)])
+        self.assertIn(r'![Chart \[1\]\!](https://example.com/images/chart%281%29.png)', result['content'])
+        self.assertIn('![](https://cdn.example.com/logo.png)', result['content'])
+        self.assertIn('![Reference only](http://169.254.169.254/image)', result['content'])
+        # Only the page and its redirect are fetched/resolved, never any image.
+        self.assertEqual(2, factory.call_count)
+        self.assertEqual(2, self.resolve.call_count)
+        self.assertTrue(result['content_is_untrusted'])
+        self.assertEqual({'result', 'url', 'title', 'content', 'truncated', 'content_is_untrusted'}, set(result))
+
+    def test_unsupported_image_sources_preserve_only_alternative_text(self):
+        sources = ('', 'javascript:void(0)', 'data:image/png;base64,AAAA',
+                   'file:///etc/passwd', 'https://user:pass@example.com/image',
+                   'https://[broken', '/bad\\image', '/bad&#10;image', 'x' * 4097)
+        for src in sources:
+            with self.subTest(src=src[:60]):
+                result, factory, _ = self.read([response(
+                    f'<main><img src="{src}" alt="Picture [1]!"></main>'.encode())])
+                self.assertEqual(r'Picture \[1\]\!', result['content'])
+                self.assertEqual(1, factory.call_count)
+        result, _, _ = self.read([response(b'<main><img alt="No source"><img></main>')])
+        self.assertEqual('No source', result['content'])
+
+    def test_linked_images_keep_image_and_link_destinations(self):
+        html = b'<main><a href="/product"><img src="/thumbnail.png" alt="Product"></a></main>'
+        result, _, _ = self.read([response(html)])
+        self.assertEqual('[![Product](https://example.com/thumbnail.png)](https://example.com/product)',
+                         result['content'])
+
+    def test_images_keep_safe_labels_in_headings_and_tables(self):
+        html = b'''<main><h2><img src="/icon.png" alt="Icon"></h2>
+        <table><tr><td><img src="/chart.png" alt="A | B"></td></tr></table>
+        <p><img src="/quote%22.png" alt="Line 1&#10;Line 2 &lt;tag&gt;"></p></main>'''
+        result, _, _ = self.read([response(html)])
+        self.assertIn('## ![Icon](https://example.com/icon.png)', result['content'])
+        self.assertIn(r'| ![A \| B](https://example.com/chart.png) |', result['content'])
+        self.assertIn('![Line 1 Line 2 &lt;tag&gt;](https://example.com/quote%22.png)', result['content'])
 
     def test_code_whitespace_and_invalid_list_start(self):
         html = b'<main><pre><code>if x:\n    print("``` &lt;tag&gt;")\n</code></pre><p><code>a`b</code></p><ol start="invalid"><li>Item</li></ol></main>'
