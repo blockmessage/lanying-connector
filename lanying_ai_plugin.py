@@ -377,7 +377,7 @@ def _save_plugin_binding_revisions(app_id, relation, preset_names):
     return {'result': 'ok', 'chatbot_ids': chatbot_ids}
 
 
-def bind_ai_plugin(app_id, type, name, list):
+def bind_ai_plugin(app_id, type, name, value_list):
     relation = get_ai_plugin_bind_relation(app_id)
     affected_names = set()
     if type == 'plugin_list':
@@ -385,7 +385,7 @@ def bind_ai_plugin(app_id, type, name, list):
         if name not in preset_names:
             return {'result':'error', 'message': 'preset_name not exist'}
         plugin_id_list = []
-        for plugin_id in list:
+        for plugin_id in value_list:
             ai_plugin_info = get_ai_plugin(app_id, plugin_id)
             if ai_plugin_info:
                 plugin_id_list.append(plugin_id)
@@ -400,7 +400,7 @@ def bind_ai_plugin(app_id, type, name, list):
         preset_names = lanying_embedding.get_preset_names(app_id)
         for preset_name in preset_names:
             before = list(relation.get(preset_name, []))
-            if preset_name in list:
+            if preset_name in value_list:
                 if preset_name in relation:
                     if plugin_id not in relation[preset_name]:
                         relation[preset_name].append(plugin_id)
