@@ -844,11 +844,17 @@ def create_custom_domain():
     app_id = str(data['app_id'])
     site_id = str(data['site_id'])
     tenement_id = str(data['tenement_id'])
-    domain_name = str(data['domain_name']).strip()
-    scope = str(data.get('scope', 'global'))
     max_domain_num = int(data['max_domain_num'])
-    check_verify_owner = str(data.get('check_verify_owner', 'off'))
-    result = lanying_grow_ai.create_custum_domain(app_id, site_id, domain_name, scope, tenement_id, check_verify_owner, max_domain_num, data.get("domain_id"))
+    if data.get('sync_cdn_quota') is True:
+        result = lanying_grow_ai.retry_bound_domain_quota(app_id, site_id, str(data['domain_id']), max_domain_num)
+    else:
+        domain_name = str(data['domain_name']).strip()
+        scope = str(data.get('scope', 'global'))
+        check_verify_owner = str(data.get('check_verify_owner', 'off'))
+        result = lanying_grow_ai.create_custum_domain(app_id, site_id, domain_name, scope, tenement_id, check_verify_owner, max_domain_num, data.get("domain_id"))
+    pending = result.get('data', {})
+    if not data.get('include_pending') and pending.get('state') == 'verify_domain_owner' and not pending.get('records'):
+        return make_response({'code': 400, 'message': pending.get('notice') or 'domain_verification_query_retry'})
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -879,7 +885,7 @@ def get_site_custom_domain_info_list():
     text = request.get_data(as_text=True)
     data = json.loads(text)
     app_id = str(data['app_id'])
-    result = lanying_grow_ai.get_site_custom_domain_info_list(app_id, data.get("max_domain_num"))
+    result = lanying_grow_ai.get_site_custom_domain_info_list(app_id, data.get("max_domain_num"), data.get("tenement_id"))
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:

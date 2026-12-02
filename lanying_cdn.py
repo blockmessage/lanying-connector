@@ -1,28 +1,91 @@
 import os
 import sys
 import logging
+from datetime import datetime
 from typing import List
 import json
+import socket
+import ssl
 import time
 
+from lanying_domain_proof import ProviderAccountError
 from alibabacloud_cdn20180510.client import Client as Cdn20180510Client
 from alibabacloud_tea_openapi import models as open_api_models
 from alibabacloud_cdn20180510 import models as cdn_20180510_models
 from alibabacloud_tea_util import models as util_models
+from Tea.exceptions import RetryError, UnretryableException
+from requests import exceptions as request_errors
+from urllib3 import exceptions as pool_errors
+from urllib3.util.ssl_match_hostname import CertificateError as HostnameVerificationError
 
 def test():
     pass
 
 def create_client() -> Cdn20180510Client:
-    config = open_api_models.Config(
-        access_key_id=os.environ['ALIBABA_CLOUD_CDN_ACCESS_KEY_ID'],
-        access_key_secret=os.environ['ALIBABA_CLOUD_CDN_ACCESS_KEY_SECRET']
-    )
+    access_key = os.environ.get('ALIBABA_CLOUD_CDN_ACCESS_KEY_ID')
+    secret = os.environ.get('ALIBABA_CLOUD_CDN_ACCESS_KEY_SECRET')
+    if not access_key or not secret:
+        raise PermissionError('Missing CDN credentials')
+    config = open_api_models.Config(access_key_id=access_key, access_key_secret=secret)
     config.endpoint = f'cdn.aliyuncs.com'
     return Cdn20180510Client(config)
 
+def error_code(error):
+    code = getattr(error, 'code', None)
+    if not code and error.args and isinstance(error.args[0], dict):
+        code = error.args[0].get('code')
+    return code or ''
+
+
+def http_status(error):
+    data = getattr(error, 'data', None)
+    return str(getattr(error, 'statusCode', None) or (data.get('statusCode') if isinstance(data, dict) else ''))
+
+
+def provider_notice(error):
+    code = error_code(error).lower()
+    if code == 'accountexception':
+        return 'domain_provider_account_exception'
+    if (isinstance(error, PermissionError) or code in ('forbidden', 'forbidden.ram', 'operationdenied', 'nopermission')
+            or code.startswith(('invalidaccesskey', 'accessdenied', 'invalidsecuritytoken', 'invalidcredentials',
+                                'incompletesignature', 'signaturedoesnotmatch', 'unauthorized'))
+            or (not code and http_status(error) == '401')):
+        return 'domain_provider_access_denied'
+    return None
+
+
+def raise_provider_error(error):
+    notice = provider_notice(error)
+    if notice == 'domain_provider_account_exception':
+        raise ProviderAccountError from error
+    if notice == 'domain_provider_access_denied':
+        raise PermissionError from error
+
+
+def connection_was_not_established(error):
+    # Tea retains the transport exception as the context of its RetryError.
+    if isinstance(error, UnretryableException):
+        error = error.inner_exception
+    if isinstance(error, RetryError):
+        error = error.__context__
+    if isinstance(error, request_errors.ConnectTimeout):
+        return True
+    if isinstance(error, request_errors.ConnectionError) and error.args:
+        error = error.args[0]
+    if isinstance(error, pool_errors.MaxRetryError):
+        error = error.reason
+    if isinstance(error, pool_errors.ProxyError):
+        error = error.original_error
+    if isinstance(error, pool_errors.SSLError) and error.args:
+        error = error.args[0]
+    # urllib3 also uses ConnectTimeoutError for NewConnectionError (e.g. DNS).
+    return isinstance(error, (pool_errors.ConnectTimeoutError, socket.gaierror, ConnectionRefusedError,
+                              ssl.SSLCertVerificationError, HostnameVerificationError))
+
+
 def add_cdn(domain_name, source_domain, scope='global'):
     logging.info(f"Add cdn | domain_name:{domain_name}, source_domain:{source_domain}, scope:{scope}")
+    sending = False
     try:
         client = create_client()
         sources = json.dumps([
@@ -40,29 +103,52 @@ def add_cdn(domain_name, source_domain, scope='global'):
             sources = sources,
             scope = scope
         )
-        response = client.add_cdn_domain_with_options(add_cdn_domain_request, util_models.RuntimeOptions())
+        options = util_models.RuntimeOptions(autoretry=False)
+        sending = True
+        response = client.add_cdn_domain_with_options(add_cdn_domain_request, options)
         logging.info(f"add_cdn response: {response}")
         return {
             'result': 'ok'
         }
     except Exception as e:
-        logging.exception(e)
-        if isinstance(e.args[0], dict):
-            code = e.args[0].get('code', '')
-            if code == 'DomainNotRegistration':
-                return {
-                    'result': 'error',
-                    'message': 'domain_not_registration'
-                }
-            elif code == 'DomainAlreadyExist':
-                return {
-                    'result': 'error',
-                    'message': 'domain_name_exist'
-                }
-        return {
-            'result': 'error',
-            'message': 'fail_to_create_cdn'
-            }
+        code = error_code(e)
+        logging.warning('CDN domain creation failed | domain=%s code=%s', domain_name, code)
+        notice = provider_notice(e)
+        if code in ('DomainNotRegistration', 'Domain.BeianInvalid'):
+            message = 'domain_not_registration'
+        elif code == 'DomainAlreadyExist':
+            message = 'domain_name_exist'
+        elif notice:
+            message = notice
+        elif not sending or connection_was_not_established(e):
+            message = 'fail_to_create_cdn'
+        elif not code or http_status(e).startswith('5') or http_status(e) == '408' or code == 'RequestTimeout':
+            message = 'domain_binding_unconfirmed'
+        else:
+            message = 'fail_to_create_cdn'
+        return {'result': 'error', 'message': message}
+
+
+def check_binding_target(domain_name, source_domain, scope, submitted_at):
+    try:
+        request = cdn_20180510_models.DescribeCdnDomainDetailRequest(domain_name=domain_name)
+        response = create_client().describe_cdn_domain_detail_with_options(
+            request, util_models.RuntimeOptions(connect_timeout=2000, read_timeout=4000))
+        detail = response.body.get_domain_detail_model
+        sources = detail.source_models.source_model if detail and detail.source_models else None
+        if not sources or not detail.gmt_created:
+            return 'domain_binding_unconfirmed'
+        created = datetime.fromisoformat(detail.gmt_created.replace('Z', '+00:00'))
+        if (created.timestamp() >= submitted_at and detail.domain_name and detail.domain_name.lower() == domain_name and detail.scope == scope
+                and detail.cdn_type == 'web' and len(sources) == 1 and sources[0].type == 'domain'
+                and str(sources[0].port) == '443' and sources[0].content
+                and sources[0].content.lower().rstrip('.') == source_domain.lower().rstrip('.')):
+            return 'matched'
+        return 'domain_binding_target_mismatch'
+    except Exception as error:
+        logging.warning('Could not confirm CDN binding | domain=%s code=%s', domain_name, error_code(error))
+        return provider_notice(error) or 'domain_binding_unconfirmed'
+
 
 def update_cdn_scope(domain_name, scope):
     try:
@@ -118,17 +204,22 @@ def show_result(result):
 def verify_domain_owner(domain_name, verify_type='dnsCheck'):
     try:
         client = create_client()
-        result = client.verify_domain_owner(cdn_20180510_models.VerifyDomainOwnerRequest(domain_name=domain_name, verify_type=verify_type))
+        request = cdn_20180510_models.VerifyDomainOwnerRequest(domain_name=domain_name, verify_type=verify_type)
+        result = client.verify_domain_owner_with_options(request, util_models.RuntimeOptions(connect_timeout=2000, read_timeout=4000))
         show_result(result)
-        return True
+        return not bool(result.body.content)
     except Exception as e:
-        logging.exception(e)
-        return False
+        raise_provider_error(e)
+        if error_code(e) in ('DomainOwnerVerifyFail', 'VerifyError'):
+            return False
+        logging.exception('Could not query CDN domain ownership')
+        return None
 
 def describe_domain_verify_data(domain_name):
     try:
         client = create_client()
-        result = client.describe_domain_verify_data(cdn_20180510_models.DescribeDomainVerifyDataRequest(domain_name=domain_name))
+        request = cdn_20180510_models.DescribeDomainVerifyDataRequest(domain_name=domain_name)
+        result = client.describe_domain_verify_data_with_options(request, util_models.RuntimeOptions(connect_timeout=2000, read_timeout=4000))
         show_result(result)
         return {
             'result': 'ok',
@@ -139,6 +230,7 @@ def describe_domain_verify_data(domain_name):
             }
         }
     except Exception as e:
+        raise_provider_error(e)
         logging.exception(e)
         return {
             'result': 'error',

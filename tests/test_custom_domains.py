@@ -1,6 +1,9 @@
 import copy
 import json
+import socket
+import ssl
 import sys
+import time
 import types
 import unittest
 from contextlib import nullcontext
@@ -12,6 +15,8 @@ class Redis:
     def __init__(self):
         self.hashes = {}
         self.values = {}
+        self.expires = {}
+        self.sorted_sets = {}
     def lock(self, *args, **kwargs):
         return nullcontext()
     def pipeline(self):
@@ -29,18 +34,44 @@ class Redis:
     def hget(self, key, field):
         value = self.hashes.get(key, {}).get(field)
         return value.encode() if value is not None else None
+    def hlen(self, key):
+        return len(self.hashes.get(key, {}))
+    def hvals(self, key):
+        return [value.encode() for value in self.hashes.get(key, {}).values()]
+    def hexists(self, key, field):
+        return field in self.hashes.get(key, {})
     def hdel(self, key, field):
         self.hashes.get(key, {}).pop(field, None)
     def delete(self, key):
         self.hashes.pop(key, None)
         self.values.pop(key, None)
-    def set(self, key, value, nx=False):
-        if nx and key in self.values:
+    def set(self, key, value, nx=False, ex=None):
+        if nx and self.get(key) is not None:
             return False
         self.values[key] = value
+        self.expires.pop(key, None)
+        if ex:
+            self.expire(key, ex)
         return True
     def get(self, key):
+        if key in self.expires and self.expires[key] <= time.time():
+            self.delete(key)
         return self.values.get(key)
+    def expire(self, key, seconds):
+        self.expireat(key, int(time.time()) + seconds)
+    def expireat(self, key, until):
+        self.expires[key] = until
+    def zadd(self, key, values):
+        self.sorted_sets.setdefault(key, {}).update(values)
+    def zremrangebyscore(self, key, lower, upper):
+        items = self.sorted_sets.get(key, {})
+        self.sorted_sets[key] = {k: v for k, v in items.items() if v > upper}
+    def zrange(self, key, start, end):
+        return list(self.sorted_sets.get(key, {}))
+    def zcount(self, key, lower, upper):
+        return sum(v > int(lower[1:]) for v in self.sorted_sets.get(key, {}).values())
+    def mget(self, keys):
+        return [self.get(key) for key in keys]
     def incrby(self, key, amount):
         self.values[key] = self.values.get(key, 0) + amount
         return self.values[key]
@@ -57,7 +88,10 @@ class CustomDomainsTest(unittest.TestCase):
         self.g.get_site = lambda app, site: dict(self.r.hashes.get(self.g.get_site_key(app, site), {})) or None
         self.g.get_site_list = lambda app: {'data': {'list': [self.g.get_site(app, site) for site in ['s1', 's2'] if self.g.get_site(app, site)]}}
         self.g.lanying_cdn = types.SimpleNamespace(add_cdn=mock.Mock(return_value={'result':'ok'}), delete_cdn=mock.Mock(), update_cdn_scope=mock.Mock(return_value={'result':'ok'}), stop_cdn=mock.Mock(), start_cdn=mock.Mock())
-        self.g.check_domain_owner = mock.Mock(return_value={'result':'ok', 'data':{'success':True}})
+        self.real_check = self.g.check_domain_owner
+        self.g.check_domain_owner = mock.Mock(side_effect=lambda app, site, domain, tenant, scope: {
+            'result': 'ok', 'data': {'success': True}, 'attempt': {
+                'site_id': site, 'domain_name': domain, 'scope': scope, 'expires_at': int(time.time()) + 86400}})
         self.g.get_cdn_source_domain = lambda: 'origin.test'
         self.r.hset(self.g.get_site_key('app', 's1'), mapping={'site_id':'s1','site_name':'site1','domain_id':'','canonical_link':'https://seo.test/'})
     def patch(self, p):
@@ -68,6 +102,341 @@ class CustomDomainsTest(unittest.TestCase):
         domain=result['data']; domain_id=domain['domain_id']
         self.g.update_custom_domain_info('app',domain['site_id'],domain_id,'state','ready')
         return domain_id
+    def enable_proof(self, verified=False):
+        self.g.check_domain_owner = self.real_check
+        self.g.lanying_cdn.describe_domain_verify_data = mock.Mock(return_value={
+            'result': 'ok', 'data': {'root_domain': 'brand.test', 'verify_key': 'verification', 'verify_code': 'ali'}})
+        self.g.lanying_cdn.verify_domain_owner = mock.Mock(return_value=verified)
+        self.records = {}
+        self.patch(mock.patch.object(self.g.domain_proof, 'txt_values', side_effect=lambda host: self.records.get(host, set())))
+
+    def test_sole_request_resumes_and_acquires_one_binding(self):
+        self.enable_proof()
+        pending = self.add('kb.brand.test')['data']
+        self.assertEqual(['aliyun'], [r['kind'] for r in pending['records']])
+        self.assertEqual([], self.g.get_site_custom_domain_info_list('app', 3, 'other')['data']['pending'])
+        listed = self.g.get_site_custom_domain_info_list('app', 3, 'tenant')['data']
+        self.assertEqual(([pending], 0), (listed['pending'], listed['total']))
+        self.g.lanying_cdn.verify_domain_owner.return_value = True
+        self.records['verification.brand.test'] = None
+        self.assertTrue(self.add('kb.brand.test')['data']['query_retry'])
+        self.g.lanying_cdn.add_cdn.assert_not_called()
+        self.records['verification.brand.test'] = {b'ali'}
+        domain = self.add('KB.BRAND.TEST.')['data']
+        self.assertEqual(domain, self.add('kb.brand.test')['data'])
+        self.g.lanying_cdn.add_cdn.assert_called_once()
+        self.assertFalse(self.g.get_site_custom_domain_info_list('app', 3, 'tenant')['data']['pending'])
+
+    def test_initially_verified_needs_this_requests_token(self):
+        self.enable_proof(True)
+        data = self.add('kb.brand.test')['data']
+        self.assertEqual('_seenical.kb', data['verify_key'])
+        self.assertTrue(data['verify_code'].startswith('seenical_verify='))
+        self.records['_seenical.kb.brand.test'] = {b'seenical_verify=wrong'}
+        self.assertEqual(data, self.add('kb.brand.test')['data'])
+        self.g.lanying_cdn.add_cdn.assert_not_called()
+        self.records['_seenical.kb.brand.test'] = {data['verify_code'].encode()}
+        self.assertEqual('wait_cname', self.add('kb.brand.test')['data']['state'])
+
+    def test_sibling_application_invalidates_both_exemptions(self):
+        self.enable_proof()
+        self.add('kb.brand.test')
+        self.r.hset(self.g.get_site_key('other', 's2'), mapping={'site_id':'s2','site_name':'another'})
+        second = self.g.create_custum_domain('other', 's2', 'news.brand.test', 'global', 'other-tenant', 'off', 3)['data']
+        self.assertEqual(['aliyun', 'seenical'], [r['kind'] for r in second['records']])
+        self.g.lanying_cdn.verify_domain_owner.return_value = True
+        self.records['verification.brand.test'] = {b'ali'}
+        self.records['_seenical.kb.brand.test'] = {second['records'][1]['verify_code'].encode()}
+        first = self.add('kb.brand.test')['data']
+        self.assertEqual('_seenical.kb', first['verify_key'])
+        self.assertNotEqual(first['verify_code'], second['records'][1]['verify_code'])
+        self.g.lanying_cdn.add_cdn.assert_not_called()
+
+    def test_unresolved_application_still_counts_as_competing(self):
+        self.enable_proof()
+        self.add('kb.brand.test')
+        describe = self.g.lanying_cdn.describe_domain_verify_data
+        metadata = describe.return_value
+        describe.return_value = {'result': 'error'}
+        self.assertTrue(self.add('shop.brand.test')['data']['query_retry'])
+        describe.return_value = metadata
+        self.g.lanying_cdn.verify_domain_owner.return_value = True
+        self.records['verification.brand.test'] = {b'ali'}
+        self.assertEqual('seenical', self.add('kb.brand.test')['data']['kind'])
+        self.g.lanying_cdn.add_cdn.assert_not_called()
+
+    def test_timeout_does_not_establish_a_negative_baseline(self):
+        self.enable_proof(None)
+        pending = self.add('brand.test')['data']
+        self.assertTrue(pending['query_retry'])
+        self.g.lanying_cdn.verify_domain_owner.return_value = True
+        self.records['verification.brand.test'] = {b'ali'}
+        pending = self.add('brand.test')['data']
+        self.assertEqual('_seenical', pending['verify_key'])
+        self.g.lanying_cdn.add_cdn.assert_not_called()
+
+    def test_preexisting_or_changed_provider_record_cannot_grant_exemption(self):
+        self.enable_proof()
+        self.records['verification.brand.test'] = {b'ali'}
+        self.assertEqual(2, len(self.add('brand.test')['data']['records']))
+        self.g.lanying_cdn.verify_domain_owner.return_value = True
+        self.assertEqual('seenical', self.add('brand.test')['data']['kind'])
+        self.g.lanying_cdn.add_cdn.assert_not_called()
+
+    def test_request_expires_at_original_deadline(self):
+        self.enable_proof(True)
+        with mock.patch('time.time', return_value=1000):
+            first = self.add('kb.brand.test')['data']
+        with mock.patch('time.time', return_value=1000 + 86399):
+            self.assertEqual(first, self.add('kb.brand.test')['data'])
+        with mock.patch('time.time', return_value=1000 + 86400):
+            self.assertFalse(self.g.get_site_custom_domain_info_list('app', 3, 'tenant')['data']['pending'])
+            self.records['_seenical.kb.brand.test'] = {first['verify_code'].encode()}
+            fresh = self.add('kb.brand.test')['data']
+            self.assertNotEqual(first['verify_code'], fresh['verify_code'])
+            self.g.lanying_cdn.add_cdn.assert_not_called()
+
+    def test_local_dns_propagation_preserves_sole_applicants_exemption(self):
+        self.enable_proof()
+        first = self.add('kb.brand.test')['data']
+        self.g.lanying_cdn.verify_domain_owner.return_value = True
+        waiting = self.add('kb.brand.test')['data']
+        self.assertEqual('wait_dns', waiting['notice'])
+        self.assertEqual(first['records'], waiting['records'])
+        self.assertEqual([waiting], self.g.get_site_custom_domain_info_list('app', 3, 'tenant')['data']['pending'])
+        self.g.lanying_cdn.add_cdn.assert_not_called()
+        self.records['verification.brand.test'] = {b'ali'}
+        self.assertEqual('wait_cname', self.add('kb.brand.test')['data']['state'])
+
+    def test_permission_errors_preserve_challenge_and_deadline(self):
+        self.enable_proof(True)
+        first = self.add('kb.brand.test')['data']
+        for api in (self.g.lanying_cdn.describe_domain_verify_data, self.g.lanying_cdn.verify_domain_owner):
+            api.side_effect = PermissionError()
+            waiting = self.add('kb.brand.test')['data']
+            self.assertEqual('domain_provider_access_denied', waiting['notice'])
+            self.assertEqual(first['records'], waiting['records'])
+            self.assertEqual(first['expires_at'], waiting['expires_at'])
+            self.assertEqual([waiting], self.g.get_site_custom_domain_info_list('app', 3, 'tenant')['data']['pending'])
+            api.side_effect = None
+        self.records['_seenical.kb.brand.test'] = {first['verify_code'].encode()}
+        self.assertEqual('wait_cname', self.add('kb.brand.test')['data']['state'])
+
+    def test_lost_binding_response_rechecks_only_the_original_target(self):
+        self.enable_proof(True)
+        first = self.add('kb.brand.test')['data']
+        self.records['_seenical.kb.brand.test'] = {first['verify_code'].encode()}
+        provider = self.g.lanying_cdn
+        provider.add_cdn.return_value = {'result': 'error', 'message': 'domain_binding_unconfirmed'}
+        outcomes = ('domain_binding_unconfirmed', 'domain_provider_access_denied',
+                    'domain_binding_target_mismatch', 'matched')
+        provider.check_binding_target = mock.Mock(side_effect=outcomes)
+        for reason in outcomes[:-1]:
+            waiting = self.add('kb.brand.test')['data']
+            self.assertEqual(reason, waiting['notice'])
+            listing = self.g.get_site_custom_domain_info_list('app', 3, 'tenant')['data']
+            self.assertEqual(([], [waiting]), (listing['list'], listing['pending']))
+        self.g.get_cdn_source_domain = lambda: 'different.test'
+        done = self.add('kb.brand.test', scope='overseas')['data']
+        self.assertEqual(('wait_cname', 'global'), (done['state'], done['scope']))
+        self.assertEqual('origin.test', done['cdn_source_domain'])
+        provider.add_cdn.assert_called_once_with('kb.brand.test', 'origin.test', 'global')
+        self.assertEqual([mock.call('kb.brand.test', 'origin.test', 'global', mock.ANY)] * 4, provider.check_binding_target.call_args_list)
+        self.assertEqual(done, self.add('kb.brand.test')['data'])
+
+    def test_submission_survives_expiry_and_reserves_the_last_slot(self):
+        self.enable_proof(True)
+        name = 'kb.brand.test'
+        provider = self.g.lanying_cdn
+        provider.add_cdn.return_value = {'result': 'error', 'message': 'domain_binding_unconfirmed'}
+        provider.check_binding_target = mock.Mock(side_effect=['domain_binding_unconfirmed', 'matched'])
+        with mock.patch('time.time', return_value=1000):
+            first = self.add(name, 1)['data']
+            self.records['_seenical.' + name] = {first['verify_code'].encode()}
+            waiting = self.add(name, 1)['data']
+        self.assertTrue(waiting['binding_submitted'])
+        self.assertNotIn('expires_at', waiting)
+        self.assertEqual([], waiting['records'])
+        key = self.g.domain_proof.application_key('tenant', 'app', 's1', name)
+        with mock.patch('time.time', return_value=first['expires_at'] + 1):
+            self.assertIsNone(self.r.get(key))
+            self.assertEqual([waiting], self.g.get_site_custom_domain_info_list('app', 1, 'tenant')['data']['pending'])
+            self.assertEqual([], self.g.get_site_custom_domain_info_list('app', 1, 'other')['data']['pending'])
+            self.assertEqual('domain_num_exceed(2/1)', self.add('other.brand.test', 1)['message'])
+            self.r.hset(self.g.get_site_key('app', 's2'), mapping={'site_id': 's2', 'site_name': 'second'})
+            self.assertEqual('domain_operation_busy', self.add(name, 1, site='s2')['message'])
+            self.r.set('lanying_connector:custom_domain_limit:app', 0)
+            domain = self.add(name, 0)['data']
+            self.assertEqual('wait_cname', domain['state'])
+            self.assertEqual('offline', domain['cdn_status'])
+            provider.stop_cdn.assert_called_once_with(name)
+            self.assertEqual(0, self.r.hlen(self.g.domain_proof.submissions_key('app')))
+            self.assertFalse(self.g.get_site_custom_domain_info_list('app', 0, 'tenant')['data']['pending'])
+        provider.add_cdn.assert_called_once()
+        self.assertEqual([mock.call(name, 'origin.test', 'global', 1000)] * 2, provider.check_binding_target.call_args_list)
+        self.assertEqual(2, provider.verify_domain_owner.call_count)
+
+    def test_dns_failure_before_send_releases_slot_for_retry(self):
+        import lanying_cdn as cdn
+        self.enable_proof(True)
+        name = 'kb.brand.test'
+        first = self.add(name, 1)['data']
+        self.records['_seenical.' + name] = {first['verify_code'].encode()}
+        provider = self.g.lanying_cdn
+        provider.add_cdn.side_effect = cdn.add_cdn
+        provider.check_binding_target = mock.Mock()
+        credentials = {'ALIBABA_CLOUD_CDN_ACCESS_KEY_ID': 'test', 'ALIBABA_CLOUD_CDN_ACCESS_KEY_SECRET': 'test'}
+        with mock.patch.dict('os.environ', credentials, clear=True), mock.patch(
+                'socket.getaddrinfo', side_effect=socket.gaierror('lookup failed')) as lookup:
+            self.assertEqual('fail_to_create_cdn', self.add(name, 1)['message'])
+            lookup.assert_called_once()
+        provider.check_binding_target.assert_not_called()
+        self.assertIsNone(self.r.get(self.g.domain_binding_key(name)))
+        self.assertEqual(0, self.r.hlen(self.g.domain_proof.submissions_key('app')))
+        key = self.g.domain_proof.application_key('tenant', 'app', 's1', name)
+        saved = json.loads(self.r.get(key))
+        self.assertEqual(first['verify_code'], 'seenical_verify=' + saved['token'])
+        self.assertEqual(first['expires_at'], saved['expires_at'])
+        provider.add_cdn.side_effect = None
+        self.assertEqual('wait_cname', self.add(name, 1)['data']['state'])
+
+    def test_recovered_binding_retries_quota_sync_after_stop_failure(self):
+        provider = self.g.lanying_cdn
+        provider.add_cdn.return_value = {'result': 'error', 'message': 'domain_binding_unconfirmed'}
+        provider.check_binding_target = mock.Mock(side_effect=['domain_binding_unconfirmed', 'matched'])
+        self.add('first.test', 1)
+        self.g.domain_num_limit_changed('app', 0, 'tenant')
+        provider.stop_cdn.side_effect = RuntimeError('provider unavailable')
+        task = mock.Mock()
+        with mock.patch.dict(sys.modules, {'lanying_tasks': types.SimpleNamespace(grow_ai_domain_limit_sync_task=task)}):
+            recovered = self.add('first.test', 0)['data']
+        task.apply_async.assert_called_once_with(args=['app'], countdown=30)
+        self.assertNotEqual('offline', recovered.get('cdn_status'))
+        provider.stop_cdn.side_effect = None
+        self.g.sync_custom_domain_limit('app')
+        retry = self.add('first.test', 0)['data']
+        self.assertEqual((recovered['domain_id'], 'offline'), (retry['domain_id'], retry['cdn_status']))
+        provider.add_cdn.assert_called_once()
+
+    def test_certificate_verification_failure_releases_slot_for_original_request(self):
+        import lanying_cdn as cdn
+        from urllib3.connection import HTTPSConnection
+        from urllib3.util.ssl_match_hostname import CertificateError
+
+        self.enable_proof(True)
+        name = 'kb.brand.test'
+        first = self.add(name, 1)['data']
+        self.records['_seenical.' + name] = {first['verify_code'].encode()}
+        provider = self.g.lanying_cdn
+        provider.add_cdn.side_effect = cdn.add_cdn
+        provider.check_binding_target = mock.Mock()
+        credentials = {'ALIBABA_CLOUD_CDN_ACCESS_KEY_ID': 'test', 'ALIBABA_CLOUD_CDN_ACCESS_KEY_SECRET': 'test'}
+        for error in (ssl.SSLCertVerificationError('certificate verify failed'), CertificateError('hostname mismatch')):
+            with self.subTest(error=type(error).__name__), mock.patch.dict('os.environ', credentials, clear=True), \
+                    mock.patch.object(HTTPSConnection, 'connect', side_effect=error), mock.patch.object(HTTPSConnection, 'request') as send:
+                self.assertEqual('fail_to_create_cdn', self.add(name, 1)['message'])
+                send.assert_not_called()
+                self.assertEqual(0, self.r.hlen(self.g.domain_proof.submissions_key('app')))
+                self.assertIsNone(self.r.get(self.g.domain_binding_key(name)))
+        provider.check_binding_target.assert_not_called()
+        provider.add_cdn.side_effect = None
+        self.assertEqual('wait_cname', self.add(name, 1)['data']['state'])
+
+    def test_uncertain_ssl_error_preserves_reservation_and_only_checks_original_target(self):
+        import lanying_cdn as cdn
+        from urllib3.connection import HTTPSConnection
+
+        name = 'kb.brand.test'
+        provider = self.g.lanying_cdn
+        provider.add_cdn.side_effect = cdn.add_cdn
+        provider.check_binding_target = mock.Mock(side_effect=['domain_binding_unconfirmed', 'matched'])
+        credentials = {'ALIBABA_CLOUD_CDN_ACCESS_KEY_ID': 'test', 'ALIBABA_CLOUD_CDN_ACCESS_KEY_SECRET': 'test'}
+        with mock.patch.dict('os.environ', credentials, clear=True), mock.patch.object(HTTPSConnection, 'connect'), \
+                mock.patch.object(HTTPSConnection, 'request', side_effect=ssl.SSLError('TLS stream interrupted')) as send:
+            self.assertTrue(self.add(name, 1)['data']['binding_submitted'])
+            self.assertEqual('domain_num_exceed(2/1)', self.add('other.test', 1)['message'])
+            self.assertEqual('wait_cname', self.add(name, 1)['data']['state'])
+            send.assert_called_once()
+        provider.add_cdn.assert_called_once()
+        self.assertEqual(2, provider.check_binding_target.call_count)
+
+    def test_original_request_reconciles_when_stop_and_queue_both_fail(self):
+        name = 'first.test'
+        provider = self.g.lanying_cdn
+        provider.add_cdn.return_value = {'result': 'error', 'message': 'domain_binding_unconfirmed'}
+        provider.check_binding_target = mock.Mock(side_effect=['domain_binding_unconfirmed', 'matched'])
+        self.add(name, 1)
+        self.g.domain_num_limit_changed('app', 0, 'tenant')
+        provider.stop_cdn.side_effect = TimeoutError()
+        task = mock.Mock()
+        task.apply_async.side_effect = ConnectionError('queue unavailable')
+        with mock.patch.dict(sys.modules, {'lanying_tasks': types.SimpleNamespace(grow_ai_domain_limit_sync_task=task)}):
+            with self.assertRaisesRegex(ConnectionError, 'queue unavailable'):
+                self.add(name, 1)
+        stored = self.g.app_custom_domains('app')[0]
+        provider.stop_cdn.side_effect = None
+        def refreshed_row():
+            return self.g.get_site_custom_domain_info_list('app', 1, 'tenant')['data']['list'][0]
+        row = refreshed_row()
+        self.assertTrue(row['cdn_quota_sync_needed'])
+        def retry_from_list(site='s1'):
+            return self.g.retry_bound_domain_quota('app', site, row['domain_id'], 1)
+        self.assertEqual('domain_not_exist', retry_from_list('s2')['message'])
+        # If the quota has recovered during the outage, the old stop is obsolete.
+        self.r.set('lanying_connector:custom_domain_limit:app', 1)
+        self.assertEqual('ok', retry_from_list()['result'])
+        self.assertFalse(refreshed_row()['cdn_quota_sync_needed'])
+        self.assertEqual(stored['domain_id'], self.add(name, 0)['data']['domain_id'])
+        provider.stop_cdn.assert_called_once_with(name)
+        # A paused subscription has zero slots; stale request parameters cannot override it.
+        self.billing.state = lambda app: {'max_domain_num': 1}
+        self.billing.paused = lambda config: True
+        self.assertTrue(refreshed_row()['cdn_quota_sync_needed'])
+        self.assertEqual('ok', retry_from_list()['result'])
+        self.assertEqual('ok', retry_from_list()['result'])
+        self.assertFalse(refreshed_row()['cdn_quota_sync_needed'])
+        result = self.add(name, 1)['data']
+        self.assertEqual((stored['domain_id'], 'offline'), (result['domain_id'], result['cdn_status']))
+        self.assertEqual(result, self.add(name, 1)['data'])
+        self.assertEqual(2, provider.stop_cdn.call_count)
+        self.assertEqual('service_is_expired', self.add('other.test', 1)['message'])
+        provider.add_cdn.assert_called_once()
+        task.apply_async.assert_called_once()
+
+    def test_account_rejection_releases_reservation_and_preserves_proof(self):
+        self.enable_proof(True)
+        name = 'kb.brand.test'
+        first = self.add(name, 1)['data']
+        self.records['_seenical.' + name] = {first['verify_code'].encode()}
+        provider = self.g.lanying_cdn
+        provider.add_cdn.return_value = {'result': 'error', 'message': 'domain_provider_account_exception'}
+        denied = self.add(name, 1)['data']
+        self.assertEqual(('domain_provider_account_exception', first['expires_at']),
+                         (denied['notice'], denied['expires_at']))
+        self.assertEqual(0, self.r.hlen(self.g.domain_proof.submissions_key('app')))
+        self.assertIsNone(self.r.get(self.g.domain_binding_key(name)))
+        for api in (provider.describe_domain_verify_data, provider.verify_domain_owner):
+            api.side_effect = self.g.domain_proof.ProviderAccountError()
+            self.assertEqual(denied, self.add(name, 1)['data'])
+            api.side_effect = None
+        provider.add_cdn.return_value = {'result': 'ok'}
+        self.assertEqual('wait_cname', self.add(name, 1)['data']['state'])
+
+    def test_cdn_configuration_uses_saved_origin_with_legacy_fallback(self):
+        domain = self.add('origin-check.test')['data']
+        self.g.get_cdn_source_domain = lambda: 'new-origin.test'
+        cdn = self.g.lanying_cdn
+        cdn.set_cdn_domain_config = mock.Mock()
+        cdn.set_cdn_domain_cert = mock.Mock()
+        self.g.maybe_init_analytics = mock.Mock()
+        self.g.maybe_sync_to_github = mock.Mock()
+        domain.update(cdn_ready='ready', http_ready='ready', cert_ready='ready', cert_pem='pem', cert_key='key')
+        for origin in ('origin.test', 'new-origin.test'):
+            result = self.g.do_cdn_config_task_run_internal('app', 's1', domain['domain_id'], domain, 'tenant')
+            self.assertEqual('ok', result['result'])
+            cdn.set_cdn_domain_config.assert_called_with('origin-check.test', origin, 'site1')
+            domain.pop('cdn_source_domain', None)
+
     def test_add_preserves_primary_and_counts_every_domain(self):
         first=self.ready(self.add('first.test',2))
         self.assertEqual('ok', self.g.set_primary_custom_domain('app','s1',first)['result'])
@@ -302,5 +671,75 @@ class CustomDomainsTest(unittest.TestCase):
             self.assertTrue(namespace['site_access']('s1','first.test')['allowed'])
             self.assertFalse(namespace['site_access']('s1','second.test')['allowed'])
             self.assertTrue(namespace['site_access']('s1','hosted.test')['allowed'])
+
+class CdnResponseTest(unittest.TestCase):
+    def test_sdk_read_timeout_or_connection_reset_keeps_submission_uncertain(self):
+        import lanying_cdn as cdn
+        from requests import exceptions as request_errors
+        from Tea.core import TeaCore
+        credentials = {'ALIBABA_CLOUD_CDN_ACCESS_KEY_ID': 'test', 'ALIBABA_CLOUD_CDN_ACCESS_KEY_SECRET': 'test'}
+        with mock.patch.dict('os.environ', credentials, clear=True):
+            for error in (request_errors.ReadTimeout(), request_errors.ConnectionError(ConnectionResetError())):
+                with self.subTest(error=type(error).__name__), mock.patch.object(
+                        TeaCore.https_adapter, 'send', side_effect=error) as send:
+                    self.assertEqual('domain_binding_unconfirmed', cdn.add_cdn('kb.brand.test', 'origin.test')['message'])
+                    send.assert_called_once()
+
+    def test_only_matching_recent_hosting_target_is_accepted(self):
+        import lanying_cdn as cdn
+        from alibabacloud_cdn20180510 import models
+        target = {'DomainName': 'kb.brand.test', 'CdnType': 'web', 'Scope': 'global',
+                  'GmtCreated': '2026-01-01T00:00:00Z', 'SourceModels': {'SourceModel': [
+                      {'Type': 'domain', 'Content': 'origin.test', 'Port': 443}]}}
+        with mock.patch.object(cdn, 'create_client') as factory:
+            def check(data, submitted=1767225600):
+                response = models.DescribeCdnDomainDetailResponse().from_map({'body': {'GetDomainDetailModel': data}})
+                factory.return_value.describe_cdn_domain_detail_with_options.return_value = response
+                return cdn.check_binding_target('kb.brand.test', 'origin.test', 'global', submitted)
+            self.assertEqual('matched', check(target))
+            self.assertEqual('domain_binding_target_mismatch', check(target, 1767225601))
+            for field, value in [('DomainName', 'other.test'), ('Scope', 'domestic'), ('CdnType', 'download'),
+                                 ('SourceModels', {'SourceModel': [{'Type': 'domain', 'Content': 'other.test', 'Port': 443}]})]:
+                self.assertEqual('domain_binding_target_mismatch', check({**target, field: value}))
+            self.assertEqual('domain_binding_unconfirmed', check({}))
+
+    def test_403_uses_provider_business_code(self):
+        import lanying_cdn as cdn
+        from Tea.exceptions import TeaException
+        with mock.patch.object(cdn, 'create_client') as factory:
+            client = factory.return_value
+            for code, reason, exc in [('AccountException', 'domain_provider_account_exception', cdn.ProviderAccountError),
+                                      ('OperationDenied', 'domain_provider_access_denied', PermissionError)]:
+                error = TeaException({'code': code, 'data': {'statusCode': 403}})
+                client.add_cdn_domain_with_options.side_effect = error
+                client.describe_cdn_domain_detail_with_options.side_effect = error
+                client.verify_domain_owner_with_options.side_effect = error
+                client.describe_domain_verify_data_with_options.side_effect = error
+                self.assertEqual(reason, cdn.add_cdn('kb.brand.test', 'origin.test')['message'])
+                self.assertEqual(reason, cdn.check_binding_target('kb.brand.test', 'origin.test', 'global', 1))
+                for query in (cdn.verify_domain_owner, cdn.describe_domain_verify_data):
+                    with self.assertRaises(exc):
+                        query('kb.brand.test')
+            self.assertIsNone(cdn.provider_notice(TeaException({'code': 'ServiceBusy', 'data': {'statusCode': 403}})))
+
+    def test_provider_access_errors_are_distinct_from_transport_errors(self):
+        import lanying_cdn as cdn
+        from Tea.exceptions import TeaException
+        with mock.patch.dict('os.environ', {'ALIBABA_CLOUD_CDN_ACCESS_KEY_ID': ''}):
+            with self.assertRaises(PermissionError):
+                cdn.describe_domain_verify_data('kb.brand.test')
+        with mock.patch.object(cdn, 'create_client') as factory:
+            client = factory.return_value
+            for code in ['Forbidden.RAM', 'InvalidAccessKeyId.NotFound', 'SignatureDoesNotMatch']:
+                error = TeaException({'code': code})
+                client.verify_domain_owner_with_options.side_effect = error
+                with self.assertRaises(PermissionError):
+                    cdn.verify_domain_owner('kb.brand.test')
+                client.add_cdn_domain_with_options.side_effect = error
+                self.assertEqual('domain_provider_access_denied', cdn.add_cdn('kb.brand.test', 'origin.test')['message'])
+            for error in (TimeoutError(), TeaException({'code': 'InternalError', 'data': {'statusCode': 503}})):
+                client.add_cdn_domain_with_options.side_effect = error
+                self.assertEqual('domain_binding_unconfirmed', cdn.add_cdn('kb.brand.test', 'origin.test')['message'])
+
 
 if __name__ == '__main__': unittest.main()
