@@ -11,6 +11,7 @@ from functools import partial
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
+from markdownify import MarkdownConverter
 import urllib3
 
 
@@ -161,7 +162,128 @@ def _pool(scheme, host, port, address, deadline):
     return pool
 
 
-def _page_text(body, content_type, url):
+class _PageMarkdown(MarkdownConverter):
+    """Convert already downloaded HTML; link handling never resolves or fetches URLs."""
+
+    # markdownify dispatches to convert_<tag>, including helpers and arbitrary
+    # h<number> methods. Never let an external tag name select those methods.
+    CONVERT_TAGS = frozenset({
+        'a', 'b', 'blockquote', 'br', 'caption', 'code', 'del', 'em',
+        'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'kbd',
+        'li', 'ol', 'p', 'pre', 's', 'samp', 'strong', 'sub', 'sup',
+        'table', 'td', 'th', 'tr', 'ul',
+    })
+    BLOCK_TAGS = frozenset({
+        'address', 'article', 'aside', 'body', 'dd', 'details', 'div', 'dl',
+        'dt', 'figcaption', 'figure', 'main', 'section', 'summary',
+    })
+
+    def __init__(self, url, deadline):
+        super().__init__(heading_style='ATX', bullets='-', autolinks=False)
+        self.url = url
+        self.deadline = deadline
+        self.depth = 0
+
+    def process_tag(self, node, convert_as_inline, children_only=False):
+        if time.monotonic() >= self.deadline:
+            raise WebpageError('timeout', 'The webpage took too long to respond.')
+        # markdownify recursively visits external HTML. Bound nesting before it
+        # can exhaust the Python stack, including for malformed documents.
+        if self.depth >= 80:
+            raise WebpageError('page_too_complex', 'The webpage HTML is nested too deeply.')
+        self.depth += 1
+        try:
+            text = super().process_tag(
+                node, convert_as_inline,
+                children_only=children_only or node.name not in self.CONVERT_TAGS)
+            if not children_only and node.name in self.BLOCK_TAGS and text.strip():
+                separator = ' ' if convert_as_inline else '\n\n'
+                return separator + text.strip('\n') + separator
+            return text
+        finally:
+            self.depth -= 1
+
+    def escape(self, text):
+        text = re.sub(r'([\\\[\]`!])', r'\\\1', text)
+        return super().escape(text).replace('<', '&lt;').replace('>', '&gt;')
+
+    def convert_a(self, el, text, convert_as_inline):
+        href = el.get('href', '')
+        if not href or len(href) > MAX_URL_CHARS or any(ord(c) < 32 or ord(c) == 127 for c in href) or '\\' in href:
+            return text
+        try:
+            target = urljoin(self.url, href)
+            parts = urlsplit(target)
+            if parts.scheme not in ('http', 'https') or not parts.hostname or parts.username or parts.password:
+                return text
+            parts.port  # Reject malformed ports without resolving the hostname.
+        except ValueError:
+            return text
+        target = quote(target, safe="/:?#@!$&'*+,;=%-._~[]")
+        # A card link may wrap several blocks. Blank lines break Markdown link
+        # labels; join nonempty lines without collapsing whitespace inside code.
+        label = ' '.join(line.strip() for line in text.splitlines() if line.strip())
+        return '[' + label + '](' + target + ')' if label else ''
+
+    def convert_img(self, el, text, convert_as_inline):
+        # Keep useful alternative text without introducing image requests in
+        # downstream Markdown renderers.
+        return self.escape(el.get('alt', ''))
+
+    def convert_td(self, el, text, convert_as_inline):
+        return ' ' + ' '.join(text.split()).replace('|', r'\|') + ' |'
+
+    convert_th = convert_td
+
+    def convert_caption(self, el, text, convert_as_inline):
+        return text.strip() + '\n\n'
+
+    def convert_tr(self, el, text, convert_as_inline):
+        row = '|' + text + '\n'
+        table = el.find_parent('table')
+        if table is not None and table.find('tr') is el:
+            cells = el.find_all(['td', 'th'], recursive=False)
+            separator = '| ' + ' | '.join(['---'] * len(cells)) + ' |\n'
+            if cells and all(cell.name == 'th' for cell in cells):
+                return row + separator
+            return '| ' + ' | '.join([''] * len(cells)) + ' |\n' + separator + row
+        return row
+
+    def convert_br(self, el, text, convert_as_inline):
+        return ' ' if convert_as_inline else '  \n'
+
+    def convert_li(self, el, text, convert_as_inline):
+        if el.parent.name == 'ol':
+            start = el.parent.get('start', '1')
+            if not re.fullmatch(r'-?[0-9]{1,9}', start):
+                el.parent['start'] = '1'
+        item = super().convert_li(el, text, convert_as_inline)
+        first, *rest = item.splitlines(keepends=True)
+        # Continuations must align after the complete marker (also 10., 100.,
+        # etc.). Nested lists receive their indentation here, exactly once.
+        indent = ' ' * (len(first.partition(' ')[0]) + 1)
+        return first + ''.join(indent + line if line.strip() else line for line in rest)
+
+    def convert_list(self, el, text, convert_as_inline):
+        return '\n' + text.rstrip() + '\n\n'
+
+    convert_ul = convert_list
+    convert_ol = convert_list
+
+    def convert_code(self, el, text, convert_as_inline):
+        if el.parent.name == 'pre':
+            return text
+        text = el.get_text().replace('\n', ' ')
+        fence = '`' * (max((len(run) for run in re.findall(r'`+', text)), default=0) + 1)
+        return fence + ' ' + text + ' ' + fence
+
+    def convert_pre(self, el, text, convert_as_inline):
+        text = el.get_text()
+        fence = '`' * max(3, max((len(run) for run in re.findall(r'`+', text)), default=0) + 1)
+        return '\n\n' + fence + '\n' + text.rstrip('\n') + '\n' + fence + '\n\n'
+
+
+def _page_text(body, content_type, url, deadline):
     charset = content_type.get_content_charset()
     if content_type.get_content_type() == 'text/plain':
         try:
@@ -173,11 +295,14 @@ def _page_text(body, content_type, url):
         soup = BeautifulSoup(body, 'html.parser', from_encoding=charset)
         title = soup.title.get_text(' ', strip=True)[:300] if soup.title else ''
         for tag in soup(['script', 'style', 'noscript', 'template', 'iframe', 'object',
-                         'embed', 'svg', 'form', 'nav', 'header', 'footer']):
+                         'embed', 'svg', 'math', 'form', 'nav', 'header', 'footer',
+                         'head', 'title', 'meta', 'link', 'base']):
             tag.decompose()
         root = soup.find('main') or soup.find('article') or soup.body or soup
-        text = root.get_text('\n', strip=True)
-    text = '\n'.join(line.strip() for line in text.splitlines() if line.strip())
+        text = _PageMarkdown(url, deadline).convert_soup(root)
+    text = text.strip()
+    if time.monotonic() >= deadline:
+        raise WebpageError('timeout', 'The webpage took too long to respond.')
     if not text:
         raise WebpageError('empty_page', 'No readable text was found. The page may require login or JavaScript.')
     return {'result': 'ok', 'url': url, 'title': title,
@@ -235,7 +360,7 @@ def read_webpage(url):
                     body.extend(chunk)
                     if len(body) > MAX_RESPONSE_BYTES:
                         raise WebpageError('page_too_large', 'The webpage exceeds the download size limit.')
-                return _page_text(bytes(body), content_type, normalized)
+                return _page_text(bytes(body), content_type, normalized, deadline)
             finally:
                 if response is not None:
                     response.close()
