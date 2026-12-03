@@ -3646,7 +3646,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             stack.enter_context(mock.patch.object(assist, 'service_config', return_value={'product_id': 1}))
             stack.enter_context(mock.patch.object(assist, 'get_model', return_value=('openai', 'whisper-1', model)))
             stack.enter_context(mock.patch.object(assist, 'authorize_model', return_value={'api_key': 'private-api-key'}))
-            stack.enter_context(mock.patch.object(assist, 'audio_duration', return_value=7))
+            stack.enter_context(mock.patch.object(assist, 'audio_duration', return_value=61.2))
             stack.enter_context(mock.patch.object(assist.subprocess, 'run', side_effect=lambda args, **kwargs: Path(args[-1]).write_bytes(b'normalized')))
             stack.enter_context(mock.patch.object(assist, 'audio_request', return_value=b'{"text":"private-transcription","language":"en"}'))
             stack.enter_context(mock.patch.object(m, 'executor', None))
@@ -3660,13 +3660,94 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual('private-transcription', result['text'])
             recorded.assert_called_once(); saved.assert_called_once()
             entry = saved.call_args.args[0]
-            self.assertEqual(2.25, entry['quota'])
+            self.assertEqual(4.5, entry['quota'])
+            self.assertEqual(entry['quota'], recorded.call_args.args[3])
             self.assertEqual('call-1', entry['extra_metadata']['call_id'])
-            self.assertEqual(7, entry['extra_metadata']['speech_to_text_duration'])
+            self.assertEqual(62, entry['extra_metadata']['speech_to_text_duration'])
+            self.assertEqual({'unit': 'seconds', 'quantity': 62, 'unit_size': 60,
+                'unit_quota': 2.25, 'rounding': 'ceil', 'minimum_units': 1, 'billed_units': 2},
+                entry['extra_metadata']['billing'])
             self.assertNotIn('private-', output.getvalue())
             self.assertIn('model request content omitted', output.getvalue())
             logging.info('after-real-statistics')
             self.assertIn('after-real-statistics', output.getvalue())
+
+    def test_message_assist_chat_scenes_record_actual_pricing_and_rounding(self):
+        import lanying_message_assist as assist
+        m = importlib.import_module('openai_service')
+        package = types.ModuleType('services'); package.openai_service = m
+        cases = [('translate', 40, 'off', 1, 0.75), ('reply', 3072, 'on', 2, 2.25),
+                 ('summarize_unread', 5120, 'off', 2, 0.75), ('analyze_image', 7168, 'on', 4, 2.25)]
+        for scene, tokens, security, units, price in cases:
+            with self.subTest(scene=scene), ExitStack() as stack:
+                model = {'vendor': 'openai', 'model': 'model', 'api_key_type': 'share',
+                         'type': 'chat', 'quota': 2.25, 'quota_without_content_security': 0.75}
+                vendor = types.ModuleType('lanying_vendor')
+                vendor.prepare_chat = mock.Mock(return_value={})
+                vendor.chat = mock.Mock(return_value={'usage': {'total_tokens': tokens},
+                    'reply': json.dumps({'text': 'answer', 'summary': 'summary', 'key_points': [], 'todos': []})})
+                stack.enter_context(mock.patch.dict(sys.modules, {'services': package, 'services.openai_service': m,
+                                                                  'lanying_vendor': vendor}))
+                stack.enter_context(mock.patch.object(assist, 'service_config', return_value={
+                    'product_id': 1, 'chatbot': {'content_security': security}}))
+                stack.enter_context(mock.patch.object(assist, 'get_model', return_value=('openai', 'model', model)))
+                stack.enter_context(mock.patch.object(assist, 'authorize_model', return_value={}))
+                stack.enter_context(mock.patch.object(assist, 'decode_media', return_value=(b'image', 'image/png')))
+                stack.enter_context(mock.patch.object(m, 'executor', None))
+                stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=object(), create=True))
+                recorded = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+                for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage', 'maybe_statistic_ai_capsule'):
+                    stack.enter_context(mock.patch.object(m, name))
+                saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage,
+                    'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
+                result = assist.execute({'scene': scene, 'app_id': 'app', 'user_id': '16', 'call_id': 'call-1',
+                                         'text': 'hello', 'target_language': 'en', 'messages': []})
+                self.assertNotIn('billing', result)
+                vendor.chat.assert_called_once(); recorded.assert_called_once(); saved.assert_called_once()
+                entry = saved.call_args.args[0]
+                self.assertEqual(units * price, entry['quota'])
+                self.assertEqual(entry['quota'], recorded.call_args.args[3])
+                self.assertEqual(scene, entry['extra_metadata']['scene'])
+                self.assertEqual({'unit': 'tokens', 'quantity': tokens, 'unit_size': 2048,
+                    'unit_quota': price, 'rounding': 'half_even', 'minimum_units': 1, 'billed_units': units},
+                    entry['extra_metadata']['billing'])
+                model['quota'] = model['quota_without_content_security'] = 999
+                self.assertEqual(price, entry['extra_metadata']['billing']['unit_quota'])
+                json.dumps(entry['extra_metadata'])
+
+    def test_message_assist_synthesis_records_utf8_bytes_and_original_unit_price(self):
+        import lanying_message_assist as assist
+        m = importlib.import_module('openai_service')
+        package = types.ModuleType('services'); package.openai_service = m
+        for text, size, units in [('hi', 2, 1), ('你好a', 7, 2)]:
+            with self.subTest(text=text), ExitStack() as stack:
+                model = {'vendor': 'openai', 'model': 'tts-1', 'api_key_type': 'share',
+                         'type': 'text_to_speech', 'quota': 2.25, 'quota_count_value': 6}
+                stack.enter_context(mock.patch.dict(sys.modules, {'services': package, 'services.openai_service': m}))
+                stack.enter_context(mock.patch.object(assist, 'service_config', return_value={'product_id': 1}))
+                stack.enter_context(mock.patch.object(assist, 'get_model', return_value=('openai', 'tts-1', model)))
+                stack.enter_context(mock.patch.object(assist, 'authorize_model', return_value={}))
+                stack.enter_context(mock.patch.object(assist, 'audio_duration', return_value=7))
+                called = stack.enter_context(mock.patch.object(assist, 'audio_request', return_value=b'audio'))
+                stack.enter_context(mock.patch.object(m, 'executor', None))
+                stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=object(), create=True))
+                recorded = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+                for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage'):
+                    stack.enter_context(mock.patch.object(m, name))
+                saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage,
+                    'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
+                result = assist.execute({'scene': 'synthesize', 'app_id': 'app', 'user_id': '16',
+                                         'call_id': 'call-1', 'text': text, 'language': 'en'})
+                self.assertNotIn('billing', result)
+                called.assert_called_once(); recorded.assert_called_once(); saved.assert_called_once()
+                entry = saved.call_args.args[0]
+                self.assertEqual(size, entry['text_size'])
+                self.assertEqual(units * 2.25, entry['quota'])
+                self.assertEqual(entry['quota'], recorded.call_args.args[3])
+                self.assertEqual({'unit': 'utf8_bytes', 'quantity': size, 'unit_size': 6,
+                    'unit_quota': 2.25, 'rounding': 'ceil', 'minimum_units': 1, 'billed_units': units},
+                    entry['extra_metadata']['billing'])
+                self.assertNotIn(text, json.dumps(entry['extra_metadata'], ensure_ascii=False))
 
     def test_ai_usage_mysql_failure_does_not_retry_or_raise_after_statistics(self):
         m = importlib.import_module('openai_service')

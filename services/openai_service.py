@@ -3693,7 +3693,7 @@ def check_image_quota(model_config, preset):
     else:
         return {'result':'error', 'message': 'The size is not supported by this model.'}
 
-def check_text_to_speech_quota(model_config, preset):
+def check_text_to_speech_quota(model_config, preset, usage_metadata=None):
     input = preset.get('input', '')
     byte_size = text_byte_size(input)
     quota_count_value = model_config['quota_count_value']
@@ -3701,6 +3701,12 @@ def check_text_to_speech_quota(model_config, preset):
     if  count < 1:
         count = 1
     quota = model_config['quota'] * count
+    if usage_metadata is not None:
+        usage_metadata['billing'] = {
+            'unit': 'utf8_bytes', 'quantity': byte_size, 'unit_size': quota_count_value,
+            'unit_quota': model_config['quota'], 'rounding': 'ceil',
+            'minimum_units': 1, 'billed_units': count,
+        }
     logging.info(f"check_text_to_speech_quota | byte_size:{byte_size}, count: {count}, quota:{quota}")
     return {'result':'ok', 'quota': quota}
 
@@ -3831,6 +3837,8 @@ def build_fallback_usage_for_stat(app_id, preset, response, model_config, estima
 
 def add_message_statistic(app_id, config, preset, response, model_config, usage_metadata=None):
     try:
+        # Enrich a local copy; callers may reuse attribution across model calls.
+        usage_metadata = dict(usage_metadata) if usage_metadata is not None else None
         api_key_type = model_config['api_key_type']
         model_type = model_config.get('type', '')
         vendor = model_config.get('vendor', '')
@@ -3894,7 +3902,7 @@ def add_message_statistic(app_id, config, preset, response, model_config, usage_
                     'total_tokens': 0,
                     'prompt_tokens': 0,
                     'completion_tokens': 0,
-                    'text_size': 0,
+                    'text_size': text_byte_size(preset.get('input', '')) if model_type == 'text_to_speech' else 0,
                     'content_security': '',
                     'product_id': int(config.get('product_id', 0) or 0),
                     'extra_metadata': {
@@ -3931,7 +3939,7 @@ def add_message_statistic(app_id, config, preset, response, model_config, usage_
                     chatbot = config['chatbot']
                     if 'content_security' in chatbot:
                         content_security = chatbot['content_security']
-            message_count_quota = calc_message_quota(model_config, total_tokens, content_security)
+            message_count_quota = calc_message_quota(model_config, total_tokens, content_security, usage_metadata=usage_metadata)
             if message_count_quota < 0:
                 message_count_quota = 0
             redis = lanying_redis.get_redis_connection()
@@ -4380,7 +4388,7 @@ def check_model_allow(model_config, model):
         return {'result':'ok'}
     return {'result':'error', 'msg':f'model {model} is not supported'}
 
-def calc_message_quota(model_config, total_tokens, content_security):
+def calc_message_quota(model_config, total_tokens, content_security, usage_metadata=None):
     if content_security == 'off' and 'quota_without_content_security' in model_config:
         multi = model_config['quota_without_content_security']
     else:
@@ -4388,6 +4396,12 @@ def calc_message_quota(model_config, total_tokens, content_security):
     count = round(total_tokens / 2048)
     if  count < 1:
         count = 1
+    if usage_metadata is not None:
+        usage_metadata['billing'] = {
+            'unit': 'tokens', 'quantity': total_tokens, 'unit_size': 2048,
+            'unit_quota': multi, 'rounding': 'half_even',
+            'minimum_units': 1, 'billed_units': count,
+        }
     return count * multi
 
 def calc_used_text_size(preset, response, model_config):

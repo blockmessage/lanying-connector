@@ -265,9 +265,17 @@ def execute(data):
                 raise
             except Exception:
                 raise AssistError(10026, '音频无法解码')
-            quota = model_config['quota'] * max(1, math.ceil(math.ceil(duration) / model_config['quota_count_value']))
+            seconds = math.ceil(duration)
+            count = max(1, math.ceil(seconds / model_config['quota_count_value']))
+            # Capture the configured unit price before quota becomes the call total.
+            metadata['billing'] = {
+                'unit': 'seconds', 'quantity': seconds, 'unit_size': model_config['quota_count_value'],
+                'unit_quota': model_config['quota'], 'rounding': 'ceil',
+                'minimum_units': 1, 'billed_units': count,
+            }
+            quota = model_config['quota'] * count
             model_config['quota'] = config['quota_pre_check'] = quota
-            config['speech_to_text_duration'] = math.ceil(duration)
+            config['speech_to_text_duration'] = seconds
             auth = authorize_model(app, config, model_config, timeout)
             preset = {'model': model, 'response_format': 'verbose_json'}
             if data.get('source_language', 'auto') != 'auto': preset['language'] = data['source_language'].split('-')[0]
@@ -282,7 +290,7 @@ def execute(data):
             return {'text': response['text'], 'source_language': language if language in LANGUAGES else None}
     if scene == 'synthesize':
         preset = {'model': model, 'input': data['text'], 'voice': VOICE, 'response_format': 'mp3'}
-        quota = ai.check_text_to_speech_quota(model_config, preset)['quota']
+        quota = ai.check_text_to_speech_quota(model_config, preset, usage_metadata=metadata)['quota']
         model_config['quota'] = config['quota_pre_check'] = quota
         auth = authorize_model(app, config, model_config, timeout)
         raw = audio_request(auth, 'speech', remaining(deadline), json=preset)
