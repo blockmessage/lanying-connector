@@ -3601,6 +3601,87 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         self.assertEqual('chat', captured[0]['model_type'])
         self.assertEqual('openai', captured[0]['vendor'])
 
+    def test_ai_usage_attribution_reaches_existing_mysql_log_for_each_model_type(self):
+        m = importlib.import_module('openai_service')
+        attribution = {'feature': 'message_assist', 'call_id': 'call-1', 'user_id': '16',
+                       'source': 'app', 'request_id': 'r1', 'request_scene': 'transcribe', 'scene': 'translate'}
+        for kind in ('chat', 'speech_to_text', 'text_to_speech', 'image'):
+            with self.subTest(kind=kind), ExitStack() as stack:
+                stack.enter_context(mock.patch.object(m, 'executor', None))
+                stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=object(), create=True))
+                recorded = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+                stack.enter_context(mock.patch.object(m, 'calc_used_text_size', return_value=12))
+                stack.enter_context(mock.patch.object(m, 'calc_message_quota', return_value=1.5))
+                for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage', 'maybe_statistic_ai_capsule'):
+                    stack.enter_context(mock.patch.object(m, name))
+                saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage, 'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
+                m.add_message_statistic('app', {'product_id': 1, 'speech_to_text_duration': 7}, {'model': 'model'},
+                    {'usage': {'total_tokens': 40, 'prompt_tokens': 30, 'completion_tokens': 10}},
+                    {'api_key_type': 'share', 'type': kind, 'vendor': 'openai', 'quota': 2.25}, usage_metadata=attribution)
+                recorded.assert_called_once(); saved.assert_called_once()
+                entry = saved.call_args.args[0]
+                self.assertEqual(1.5 if kind == 'chat' else 2.25, entry['quota'])
+                for key, value in attribution.items(): self.assertEqual(value, entry['extra_metadata'][key])
+                if kind == 'speech_to_text': self.assertEqual(7, entry['extra_metadata']['speech_to_text_duration'])
+                if kind == 'chat': self.assertEqual(40, entry['total_tokens'])
+        self.assertNotIn('speech_to_text_duration', attribution)
+
+    def test_message_assist_hides_real_transcription_statistics_logs_but_records_usage(self):
+        import io
+        import logging
+        import base64
+        import lanying_message_assist as assist
+        from lanying_logging import RedactingFormatter
+        m = importlib.import_module('openai_service')
+        output = io.StringIO()
+        handler = logging.StreamHandler(output); handler.setFormatter(RedactingFormatter('%(message)s'))
+        package = types.ModuleType('services'); package.openai_service = m
+        model = {'vendor': 'openai', 'model': 'whisper-1', 'api_key_type': 'share',
+                 'type': 'speech_to_text', 'quota': 2.25, 'quota_count_value': 60}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {'services': package, 'services.openai_service': m}))
+            stack.enter_context(mock.patch.object(logging.getLogger(), 'handlers', [handler]))
+            stack.callback(logging.getLogger().setLevel, logging.getLogger().level)
+            logging.getLogger().setLevel(logging.INFO)
+            stack.enter_context(mock.patch.object(assist, 'service_config', return_value={'product_id': 1}))
+            stack.enter_context(mock.patch.object(assist, 'get_model', return_value=('openai', 'whisper-1', model)))
+            stack.enter_context(mock.patch.object(assist, 'authorize_model', return_value={'api_key': 'private-api-key'}))
+            stack.enter_context(mock.patch.object(assist, 'audio_duration', return_value=7))
+            stack.enter_context(mock.patch.object(assist.subprocess, 'run', side_effect=lambda args, **kwargs: Path(args[-1]).write_bytes(b'normalized')))
+            stack.enter_context(mock.patch.object(assist, 'audio_request', return_value=b'{"text":"private-transcription","language":"en"}'))
+            stack.enter_context(mock.patch.object(m, 'executor', None))
+            stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=object(), create=True))
+            recorded = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+            for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage'):
+                stack.enter_context(mock.patch.object(m, name))
+            saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage, 'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
+            result = assist.execute({'scene': 'transcribe', 'app_id': 'app', 'user_id': '16',
+                                     'call_id': 'call-1', 'media_base64': base64.b64encode(b'input audio').decode()})
+            self.assertEqual('private-transcription', result['text'])
+            recorded.assert_called_once(); saved.assert_called_once()
+            entry = saved.call_args.args[0]
+            self.assertEqual(2.25, entry['quota'])
+            self.assertEqual('call-1', entry['extra_metadata']['call_id'])
+            self.assertEqual(7, entry['extra_metadata']['speech_to_text_duration'])
+            self.assertNotIn('private-', output.getvalue())
+            self.assertIn('model request content omitted', output.getvalue())
+            logging.info('after-real-statistics')
+            self.assertIn('after-real-statistics', output.getvalue())
+
+    def test_ai_usage_mysql_failure_does_not_retry_or_raise_after_statistics(self):
+        m = importlib.import_module('openai_service')
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m, 'executor', None))
+            stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=object(), create=True))
+            recorded = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+            for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage'):
+                stack.enter_context(mock.patch.object(m, name))
+            saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage, 'append_message_quota_usage_log', side_effect=RuntimeError('database unavailable'), create=True))
+            logged = stack.enter_context(mock.patch.object(m.logging, 'exception'))
+            m.add_message_statistic('app', {'product_id': 1}, {'model': 'tts-1'}, {'result': 'ok'},
+                {'api_key_type': 'share', 'type': 'text_to_speech', 'vendor': 'openai', 'quota': 2.25}, usage_metadata={'call_id': 'c1'})
+            recorded.assert_called_once(); saved.assert_called_once(); logged.assert_called_once()
+
     def test_list_models_openai_api_returns_vendor_prefixed_ids(self):
         try:
             m = importlib.import_module('openai_service')

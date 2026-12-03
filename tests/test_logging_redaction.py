@@ -10,6 +10,35 @@ import lanying_utils
 
 
 class LoggingRedactionTests(unittest.TestCase):
+    def test_message_assist_http_bodies_and_query_are_omitted_even_on_rejection(self):
+        app = Flask(__name__)
+        lanying_logging.register_http_logging(app)
+
+        @app.post('/service/ai/message/assist')
+        def api():
+            from flask import request
+            return {'code': 401 if request.args.get('reject') else 200,
+                    'data': {'text': 'private-response', 'audio_base64': 'private-generated-audio'}}
+
+        payload = {'text': 'private-message', 'context': [{'text': 'private-context'}],
+                   'media_base64': 'private-input-media', 'url': 'https://example.com/private-file'}
+        for reject in ('', '1'):
+            with self.subTest(reject=reject), self.assertLogs(level='INFO') as captured:
+                response = app.test_client().post(
+                    '/service/ai/message/assist?reject=' + reject + '&extra=private-query', json=payload,
+                    headers={'access-token': 'private-token'})
+            self.assertEqual(401 if reject else 200, response.get_json()['code'])
+            logs = '\n'.join(captured.output)
+            self.assertNotIn('private-', logs)
+            self.assertIn('conversation content', logs)
+            self.assertIn('connector http request', logs)
+            self.assertIn('connector http response', logs)
+            self.assertIn('request_id:', logs)
+        with self.assertLogs(level='INFO') as captured:
+            app.test_client().post('/service/ai/message/assist', data='{"text":"private-malformed', content_type='application/json')
+        self.assertNotIn('private-malformed', '\n'.join(captured.output))
+
+
     def test_webpage_request_and_response_content_are_not_logged(self):
         app = Flask(__name__)
         lanying_logging.register_http_logging(app)

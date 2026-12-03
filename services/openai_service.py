@@ -3701,7 +3701,7 @@ def check_text_to_speech_quota(model_config, preset):
     if  count < 1:
         count = 1
     quota = model_config['quota'] * count
-    logging.info(f"check_text_to_speech_quota | input:{input}, byte_size:{byte_size}, count: {count}, quota:{quota}")
+    logging.info(f"check_text_to_speech_quota | byte_size:{byte_size}, count: {count}, quota:{quota}")
     return {'result':'ok', 'quota': quota}
 
 def check_speech_to_text_quota(model_config, preset, request):
@@ -3829,7 +3829,7 @@ def build_fallback_usage_for_stat(app_id, preset, response, model_config, estima
     usage.setdefault('total_tokens', usage['prompt_tokens'] + usage['completion_tokens'])
     return usage
 
-def add_message_statistic(app_id, config, preset, response, model_config):
+def add_message_statistic(app_id, config, preset, response, model_config, usage_metadata=None):
     try:
         api_key_type = model_config['api_key_type']
         model_type = model_config.get('type', '')
@@ -3863,7 +3863,7 @@ def add_message_statistic(app_id, config, preset, response, model_config):
                     'text_size': 0,
                     'content_security': '',
                     'product_id': int(config.get('product_id', 0) or 0),
-                    'extra_metadata': {},
+                    'extra_metadata': dict(usage_metadata or {}),
                 })
                 maybe_trace_message_quota_usage(config, message_count_quota)
             else:
@@ -3898,6 +3898,7 @@ def add_message_statistic(app_id, config, preset, response, model_config):
                     'content_security': '',
                     'product_id': int(config.get('product_id', 0) or 0),
                     'extra_metadata': {
+                        **(usage_metadata or {}),
                         'speech_to_text_duration': int(config.get('speech_to_text_duration', 0) or 0) if model_type == 'speech_to_text' else 0
                     },
                 })
@@ -3957,7 +3958,7 @@ def add_message_statistic(app_id, config, preset, response, model_config):
                     'text_size': text_size,
                     'content_security': content_security,
                     'product_id': int(product_id or 0),
-                    'extra_metadata': {},
+                    'extra_metadata': dict(usage_metadata or {}),
                 })
                 maybe_trace_message_quota_usage(config, message_count_quota)
                 try:
@@ -7402,3 +7403,9 @@ def parse_doc_tags_attr(doc):
         for key,value in doc.tags.items():
             results.append(f' {key}="{value}"')
     return "".join(results)
+
+
+@bp.route('/service/ai/message/assist', methods=['POST'])
+def message_assist():
+    import lanying_message_assist
+    return lanying_message_assist.handle(request)

@@ -121,7 +121,7 @@ def _omitted_body_for_log(path):
         return {'_omitted': 'webpage URL and content'}
     if path in _GROW_AI_TASK_PATHS:
         return {'_omitted': 'Grow AI task content'}
-    if path in ('/messages', '/service/openai/sync_messages', '/v1/chat/completions') or path.startswith((
+    if path in ('/messages', '/service/openai/sync_messages', '/v1/chat/completions', '/service/ai/message/assist') or path.startswith((
             '/service/agent_tools/seenical/conversations/history',
             '/service/agent_tools/seenical/conversations/configuration',
             '/service/agent_tools/seenical/conversations/writing_preferences')):
