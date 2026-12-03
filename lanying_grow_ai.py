@@ -49,9 +49,10 @@ SITE_LANGUAGE_SYNC_REQUEUE_SECONDS = 300
 
 
 class TaskSetting:
-    def __init__(self, app_id, name, note, chatbot_id, prompt, keywords, word_count_min, word_count_max, image_count, article_count, cycle_type, cycle_interval, file_list, deploy, title_reuse, site_id_list, target_dir, commit_type, target_summary_dir, embedding_condition, auto_deploy, article_prompt='', article_language='auto', reference_document_ids=None):
+    def __init__(self, app_id, name, note, chatbot_id, prompt, keywords, word_count_min, word_count_max, image_count, article_count, cycle_type, cycle_interval, file_list, deploy, title_reuse, site_id_list, target_dir, commit_type, target_summary_dir, embedding_condition, auto_deploy, article_prompt='', article_language='auto', reference_document_ids=None, conversation_language=None):
         self.app_id = app_id
         self.reference_document_ids = reference_document_ids
+        self.conversation_language = conversation_language
         self.name = name
         self.note = note
         self.chatbot_id = chatbot_id
@@ -84,6 +85,7 @@ class TaskSetting:
             'prompt': self.prompt,
             'article_prompt': self.article_prompt,
             'article_language': self.article_language,
+            **({'conversation_language': self.conversation_language} if self.conversation_language is not None else {}),
             'article_language_scoped': 'on',
             'keywords': self.keywords,
             'word_count_min': self.word_count_min,
@@ -377,12 +379,45 @@ def get_service_statistic_key_list(app_id, field):
             f'lanying-connector:grow_ai:staistic:{field}:app:{app_id}'
         ]
 
+def prepare_seenical_loop_language(setting, previous=None):
+    """Freeze new LOOPs once. Recheck publishing only when its destination changes."""
+    default_publish = previous is None and setting.auto_deploy is None
+    if default_publish:
+        setting.auto_deploy = 'on' if setting.site_id_list else 'off'
+    freeze = previous is None and setting.article_language == 'auto'
+    check_publish = setting.auto_deploy == 'on' and (
+        previous is None or previous.get('auto_deploy') != 'on'
+        or previous.get('site_id_list', []) != setting.site_id_list
+        or (previous.get('article_language') or 'auto') != setting.article_language)
+    if not freeze and not check_publish:
+        return
+    sites = [get_site(setting.app_id, site_id) for site_id in setting.site_id_list]
+    primary = sites[0] if sites and sites[0] else {}
+    if freeze:
+        default = (primary.get('site_languages') or {}).get('default_language') or primary.get('language')
+        setting.article_language = next((lang for lang in (setting.conversation_language, default)
+                                         if lang in site_languages.LANGUAGES), 'zh-hans')
+    if check_publish:
+        language = resolve_article_language({'article_language': setting.article_language}, [primary])
+        if any(not site for site in sites):
+            return {'result': 'error', 'message': 'site_id_list contains an invalid site'}
+        if not sites or any(language not in site['site_ready_languages'] for site in sites):
+            if default_publish:
+                setting.auto_deploy = 'off'
+            else:
+                return {'result': 'error', 'message': 'Turn off auto-publishing until the target site language is ready.'}
+
+
 def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
     result = validate_task_chatbot(app_id, task_setting)
     if result['result'] == 'error':
         return result
+    if adopt_seenical:
+        error = prepare_seenical_loop_language(task_setting)
+        if error:
+            return error
     set_admin_token(app_id)
     task_id = generate_task_id()
     result = handle_task_file_list(app_id, task_id, task_setting.file_list)
@@ -448,6 +483,10 @@ def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=Fal
     result = validate_task_chatbot(app_id, task_setting)
     if result['result'] == 'error':
         return result
+    if adopt_seenical:
+        error = prepare_seenical_loop_language(task_setting, task_info)
+        if error:
+            return error
     result = handle_task_file_list(app_id, task_id, task_setting.file_list)
     if result['result'] == 'error':
         return result
@@ -540,6 +579,7 @@ TASK_PATCH_JSON_FIELDS = {
 }
 TASK_PATCH_ENUM_FIELDS = {
     'article_language': ARTICLE_LANGUAGE_VALUES,
+    'conversation_language': ARTICLE_LANGUAGE_VALUES,
     'cycle_type': {'none', 'cycle'},
     'title_reuse': {'on', 'off'},
     'auto_deploy': {'on', 'off'},
@@ -572,6 +612,7 @@ def _task_setting_from_info(app_id, task_info):
         prompt=str(task_info.get('prompt', '')),
         article_prompt=str(task_info.get('article_prompt', '')),
         article_language=str(task_info.get('article_language', 'auto')),
+        conversation_language=task_info.get('conversation_language'),
         keywords=str(task_info.get('keywords', '')),
         word_count_min=int(task_info.get('word_count_min', 0)),
         word_count_max=int(task_info.get('word_count_max', 0)),
@@ -730,6 +771,10 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     if int(merged.get('word_count_max', 0)) < int(merged.get('word_count_min', 0)):
         return {'result': 'error', 'message': 'word_count_max must be greater than or equal to word_count_min'}
     task_setting = _task_setting_from_info(app_id, merged)
+    if adopt_seenical:
+        error = prepare_seenical_loop_language(task_setting, task_info)
+        if error:
+            return error
     security_result = validate_task_chatbot(app_id, task_setting)
     if security_result['result'] == 'error':
         return security_result
@@ -6318,6 +6363,21 @@ def calc_site_cdn_token(site_name):
     secret_key = os.getenv('LANYING_CONNECTOR_GROW_AI_CDN_SECRET')
     return lanying_utils.md5hex(f"{secret_key}{site_name}{secret_key}")
 
+def ready_site_languages(site, synced):
+    if (site.get('template_initialization') or site.get('site_language_seed_pending') == 'on'
+            or needs_seenical_template(site)):
+        return []
+    primary = site.get('language') or 'zh-hans'
+    configured = [primary, *(site.get('site_languages') or {}).get('overrides', {})]
+    if site.get('site_languages_supported') is False:
+        # Self-managed repositories use the languages configured in Console.
+        return configured
+    if site.get('site_languages_enabled') != 'on':
+        return [primary]
+    return [code for code in configured if (synced is None or code in synced)
+            and code not in site.get('site_languages_pending_deletions', [])]
+
+
 def get_site(app_id, site_id):
     redis = lanying_redis.get_redis_connection()
     key = get_site_key(app_id, site_id)
@@ -6403,6 +6463,8 @@ def get_site(app_id, site_id):
         dto['collaborator_invite_failed'] = bool(failed_invite and dto['github_hosting'] == 'on'
                                                  and failed_invite == invite_target(dto))
         dto['site_languages_supported'] = is_standard_hosted_site(dto)
+        synced = json.loads(info.get('book_sync_state') or 'null') if dto['site_languages_supported'] else None
+        dto['site_ready_languages'] = ready_site_languages(dto, synced)
         dto['site_language_deletion_supported'] = dto['site_languages_supported'] and dto.get('site_languages_enabled') == 'on'
         dto['site_supported_languages'] = list(site_languages.LANGUAGES)
         sync_status = dto.get('site_languages_sync_status')

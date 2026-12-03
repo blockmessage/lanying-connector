@@ -124,6 +124,67 @@ class GrowAIPatchTest(unittest.TestCase):
     def setUp(self):
         self.module = load_grow_ai()
 
+    def test_conversation_language_is_optional_and_independent_of_batch_language(self):
+        grow = self.module
+        settings = task()
+        self.assertNotIn('conversation_language', grow._task_setting_from_info('app', settings).to_hmset_fields())
+        settings.update(conversation_language='ja', article_language='en')
+        stored = grow._task_setting_from_info('app', settings).to_hmset_fields()
+        self.assertEqual('ja', stored['conversation_language'])
+        self.assertEqual('en', grow.resolve_article_language(settings, []))
+        self.assertEqual('en', grow.resolve_article_language(dict(settings, article_language='auto'), [{'language': 'en'}]))
+        self.assertEqual('error', grow._normalize_task_patch({'conversation_language': ''})['result'])
+
+    def test_seenical_loop_language_freezes_only_on_creation_and_allows_drafts(self):
+        grow = self.module
+        site = {'language': 'zh-hans', 'site_languages_enabled': 'on',
+                'site_languages': {'default_language': 'en', 'overrides': {'ja': {}, 'en': {}}}}
+        ready = grow.ready_site_languages(site, {'zh-hans': {}, 'en': {}})
+        self.assertEqual(['zh-hans', 'en'], ready)
+        self.assertEqual(['zh-hans'], grow.ready_site_languages(dict(site, site_languages_enabled='off'), None))
+        self.assertEqual([], grow.ready_site_languages(dict(site, template_initialization='pending'), None))
+        site['site_ready_languages'] = ready
+        setting = grow._task_setting_from_info('app', dict(task(), site_id_list=['1'], article_language='auto'))
+        with mock.patch.object(grow, 'get_site', return_value=site) as read_site:
+            self.assertIsNone(grow.prepare_seenical_loop_language(setting))
+            self.assertEqual('en', setting.article_language)
+            setting.article_language = 'auto'
+            setting.conversation_language = 'ja'
+            self.assertIsNone(grow.prepare_seenical_loop_language(setting))
+            self.assertEqual('ja', setting.article_language)
+            setting.auto_deploy = None
+            self.assertIsNone(grow.prepare_seenical_loop_language(setting))
+            self.assertEqual('off', setting.to_hmset_fields()['auto_deploy'])
+            setting.auto_deploy = 'on'
+            self.assertEqual('error', grow.prepare_seenical_loop_language(setting)['result'])
+            setting.article_language = 'en'
+            setting.auto_deploy = None
+            self.assertIsNone(grow.prepare_seenical_loop_language(setting))
+            self.assertEqual('on', setting.to_hmset_fields()['auto_deploy'])
+            setting.article_language = 'auto'
+            read_site.reset_mock()
+            for previous in ({}, {'article_language': 'auto'}):
+                self.assertIsNone(grow.prepare_seenical_loop_language(setting, dict(previous, auto_deploy='on', site_id_list=['1'])))
+                self.assertEqual('auto', setting.article_language)
+            read_site.assert_not_called()
+
+    def test_self_managed_loop_auto_publish_uses_configured_site_languages(self):
+        grow = self.module
+        site = {'create_time': '1', 'type': 'gitbook', 'github_url': 'https://github.com/owner/docs',
+                'language': 'en', 'site_languages': json.dumps({'overrides': {'zh-hant': {}}})}
+        with mock.patch.object(grow.lanying_redis, 'redis_hgetall', create=True, side_effect=lambda *_: dict(site)), \
+                mock.patch.object(grow, 'maybe_add_site_url'):
+            for language, expected in [('en', 'on'), ('zh-hant', 'on'), ('ja', 'off')]:
+                with self.subTest(language=language):
+                    setting = grow._task_setting_from_info('app', dict(task(), site_id_list=['1'], article_language=language))
+                    setting.auto_deploy = None
+                    self.assertIsNone(grow.prepare_seenical_loop_language(setting))
+                    self.assertEqual(expected, setting.auto_deploy)
+            setting.auto_deploy = 'on'
+            self.assertEqual('error', grow.prepare_seenical_loop_language(setting)['result'])
+            setting.auto_deploy = 'off'
+            self.assertIsNone(grow.prepare_seenical_loop_language(setting))
+
     def test_manual_publication_remains_pending_until_worker_starts(self):
         grow = self.module
         run = {'status': 'success', 'deploy_status': 'wait', 'zip_file': 'zip', 'task_id': 'loop'}

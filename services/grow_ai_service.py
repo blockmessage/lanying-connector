@@ -126,6 +126,9 @@ def create_task():
     note = str(data.get('note', prompt))
     article_prompt = str(data.get('article_prompt', ''))
     article_language = str(data.get('article_language', 'auto'))
+    conversation_language = data.get('conversation_language')
+    if 'conversation_language' in data and (not isinstance(conversation_language, str) or conversation_language not in lanying_grow_ai.ARTICLE_LANGUAGE_VALUES):
+        return make_response({'code': 400, 'message': 'invalid conversation_language'})
     keywords = str(data.get('keywords', ''))
     word_count_min = int(data.get('word_count_min', 800))
     word_count_max = int(data.get('word_count_max', 1200))
@@ -140,7 +143,12 @@ def create_task():
     deploy = dict(data.get('deploy', {'type': 'none'}))
     title_reuse = str(data.get('title_reuse', 'off'))
     site_id_list = list(data.get('site_id_list', []))
-    auto_deploy = 'on' if str(data.get('auto_deploy', 'on' if site_id_list else 'off')) == 'on' else 'off'
+    seenical = data.get('site_template') == 'seenical'
+    if 'auto_deploy' in data:
+        auto_deploy = 'on' if data['auto_deploy'] == 'on' else 'off'
+    else:
+        # Seenical chooses the default after checking the target language.
+        auto_deploy = None if seenical else ('on' if site_id_list else 'off')
     if 'target_dir' in data:
         target_dir = str(data.get('target_dir')).strip()
     else:
@@ -155,6 +163,7 @@ def create_task():
         app_id = app_id,
         name = name,
         reference_document_ids = data.get('reference_document_ids'),
+        conversation_language = conversation_language,
         note = note,
         chatbot_id = chatbot_id,
         prompt = prompt,
@@ -182,7 +191,7 @@ def create_task():
     # out. Seenical and conversational tools send false because they expose a
     # separate, confirmed run action.
     run_immediately = data.get('run_immediately', True) is True
-    result = lanying_grow_ai.create_task(task_setting, run_immediately=run_immediately, adopt_seenical=data.get('site_template') == 'seenical')
+    result = lanying_grow_ai.create_task(task_setting, run_immediately=run_immediately, adopt_seenical=seenical)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -215,7 +224,7 @@ def configure_task():
         'commit_type', 'embedding_condition'
     }
     if (not legacy_required.issubset(data) or 'reference_document_ids' in data
-            or 'expected_article_prompt' in data):
+            or 'expected_article_prompt' in data or 'conversation_language' in data):
         changes = {
             key: value for key, value in data.items()
             if key not in ['app_id', 'task_id', 'expected_article_prompt']

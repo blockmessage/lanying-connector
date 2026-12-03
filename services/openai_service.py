@@ -1713,6 +1713,7 @@ def resume_client_tool_request(request_info, execution_result):
         base_config = lanying_config.get_lanying_connector(app_id) or {}
         config = copy.deepcopy(base_config)
         config.update(copy.deepcopy(continuation.get('config', {})))
+        config['seenical_verified_workspace_context'] = copy.deepcopy(request_info.get('workspace_context') or {})
         config['app_id'] = app_id
         deduct_res = check_message_deduct_failed(app_id, config)
         if deduct_res.get('result') == 'error':

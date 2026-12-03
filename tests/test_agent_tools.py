@@ -671,11 +671,24 @@ class AgentToolsTest(unittest.TestCase):
             self.assertEqual("ok", created["result"])
             self.assertEqual(args, created["data"]["arguments"])
             self.assertEqual("pending", created["data"]["status"])
+            config["seenical_verified_workspace_context"] = {"content_language": "ja"}
+            for extra, expected in (({}, "ja"), ({"article_language": "auto"}, "ja"), ({"article_language": "en"}, "en")):
+                created = request("seenical.plan.create", dict(args, **extra))
+                self.assertEqual(expected, created["data"]["arguments"]["article_language"])
             del context["workflow"]
             self.assertEqual("ok", request("seenical.plan.update", {"task_id": "task", "auto_deploy": "on"})["result"])
             ordinary = dict(args)
             del ordinary["keywords"]
             self.assertEqual("ok", request("seenical.plan.create", ordinary)["result"])
+
+    def test_plan_create_keeps_source_language_when_article_language_is_explicit(self):
+        grow = self.module.lanying_grow_ai
+        with mock.patch.object(grow, "TaskSetting", create=True) as setting, \
+                mock.patch.object(grow, "create_task", create=True):
+            self.module._plan_create("app", {"name": "English wiki", "article_language": "en"},
+                                     {"workspace_context": {"content_language": "zh-hans"}})
+            self.assertEqual("zh-hans", setting.call_args.kwargs["conversation_language"])
+            self.assertEqual("en", setting.call_args.kwargs["article_language"])
 
     def test_chat_article_language_is_applied_without_online_tools(self):
         self.bind_app(user_id="22")
@@ -705,7 +718,10 @@ class AgentToolsTest(unittest.TestCase):
                     task.update(chatbot_id=owner, article_language=saved)
                     messages, _ = self.module.apply_active_skills("app", config, [{"role": "user", "content": "写文章"}], [])
                     self.assertIn("Write requested articles in " + self.module.LANGUAGES[expected], messages[0]["content"])
-            self.assertEqual(3, get_task.call_count)
+            task.update(chatbot_id="bot", article_language="en", conversation_language="ja")
+            messages, _ = self.module.apply_active_skills("app", config, [{"role": "user", "content": "写文章"}], [])
+            self.assertIn("Write requested articles in " + self.module.LANGUAGES["ja"], messages[0]["content"])
+            self.assertEqual(4, get_task.call_count)
 
     def test_verified_workspace_context_is_injected_as_reference_data(self):
         self.activate_catalog()

@@ -907,6 +907,7 @@ def _plan_create(app_id, arguments, request_info):
         prompt=str(arguments.get('prompt', '')),
         article_prompt=str(arguments.get('article_prompt', '')),
         article_language=str(arguments.get('article_language', 'auto')),
+        conversation_language=(request_info.get('workspace_context') or {}).get('content_language'),
         keywords=str(arguments.get('keywords', '')),
         word_count_min=int(arguments.get('word_count_min', 800)),
         word_count_max=int(arguments.get('word_count_max', 1200)),
@@ -923,7 +924,7 @@ def _plan_create(app_id, arguments, request_info):
         commit_type=str(arguments.get('commit_type', 'branch')),
         target_summary_dir=str(arguments.get('target_summary_dir', '')),
         embedding_condition=dict(arguments.get('embedding_condition', {})),
-        auto_deploy=str(arguments.get('auto_deploy', 'on' if site_ids else 'off')),
+        auto_deploy=arguments.get('auto_deploy'),
     )
     # Creating a plan and executing it are separate user-confirmed operations.
     # Keep the existing Console create API unchanged; conversational Tools use
@@ -1447,7 +1448,7 @@ def create_client_request(app_id, config, tool_call, function_info, arguments, c
     tool = tool_definition(tool_id)
     if tool is None:
         return {'result': 'error', 'message': 'client tool is not registered'}
-    if tool_id == 'seenical.plan.create' and isinstance(arguments, dict) and 'article_language' not in arguments:
+    if tool_id == 'seenical.plan.create' and isinstance(arguments, dict) and arguments.get('article_language', 'auto') == 'auto':
         language = config.get('seenical_verified_workspace_context', {}).get('content_language')
         if language in LANGUAGES:
             arguments = dict(arguments, article_language=language)
@@ -3038,10 +3039,12 @@ def _verified_workspace_context(app_id, config, *, writing_only=False):
         else:
             task = None
             invalid.append('task_id')
-    if task and task.get('article_language') == 'auto':
-        context['content_language'] = lanying_grow_ai.resolve_article_language(task)
-    elif task and task.get('article_language') in LANGUAGES:
-        context['content_language'] = task['article_language']
+    if task:
+        language = task.get('conversation_language') or task.get('article_language') or 'auto'
+        if language == 'auto':
+            context['content_language'] = lanying_grow_ai.resolve_article_language(dict(task, article_language='auto'))
+        elif language in LANGUAGES:
+            context['content_language'] = language
     if writing_only:
         return context
     chatbot = lanying_chatbot.get_chatbot(app_id, chatbot_id)

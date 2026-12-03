@@ -1550,6 +1550,52 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             save_group.assert_not_called()
             vendor_call.assert_not_called()
 
+    def test_plan_list_then_create_preserves_conversation_and_article_languages(self):
+        m = importlib.import_module('openai_service')
+        tools = m.lanying_agent_tools
+        client = {'client_instance_id': 'tab', 'seenical_session_id': 'primary:bot'}
+        args = {'name': 'Wiki', 'prompt': '产品介绍', 'article_language': 'ja'}
+        with ExitStack() as stack:
+            def stub(module, name, **kwargs):
+                return stack.enter_context(mock.patch.object(module, name, create=True, **kwargs))
+
+            stub(tools, 'dynamic_tool', return_value=None)
+            create = dict(tools.registry_function('seenical.plan.create'), seenical_builtin_tool=True)
+            request = {
+                'app_id': 'app', 'request_id': 'list', 'chatbot_id': 'bot', 'tool_id': 'seenical.plan.list',
+                'workspace_context': {'content_language': 'zh-hans'},
+                'tool_call': {'id': 'list-call'},
+                'continuation': {'config': {'chatbot_id': 'bot', 'seenical_client_context': client},
+                                 'preset': {'model': 'model', 'functions': [create]}},
+            }
+            next_call = {'id': 'create-call', 'type': 'function',
+                         'function': {'name': create['name'], 'arguments': json.dumps(args)}}
+            stub(m, 'invoke_chat_model', return_value=m.ModelResponse({'tool_calls': [next_call]}, {}, None))
+            stub(m, 'check_message_deduct_failed', return_value={'result': 'ok'})
+            stub(m, 'check_message_limit', return_value={'result': 'ok'})
+            stub(m, 'get_preset_auth_info', return_value={})
+            stub(m.lanying_vendor, 'get_chat_model_config', return_value={'token_limit': 1000})
+            stub(m.lanying_vendor, 'prepare_chat', return_value={})
+            stub(m.lanying_chatbot, 'get_chatbot', return_value={})
+            stub(m.lanying_ai_plugin, 'fill_function_info', side_effect=lambda app, fn, *_: fn)
+            stub(m, 'append_message')
+            stub(m, 'add_message_statistic')
+            stub(m, 'add_debug_message')
+            stub(m, 'replyMessageAsync')
+            stub(tools, 'record_resume_status')
+            stub(tools, 'find_capability', return_value=dict(client, actor_subject_id='user'))
+            stub(tools, '_active_skill_authorizations', return_value=[{'skill_id': 'seenical-api'}])
+            stub(tools, '_audit')
+            save = stub(tools, '_store_request')
+
+            m.resume_client_tool_request(request, {'ok': True, 'data': {'list': []}})
+
+            save.assert_called_once()
+            card = save.call_args.args[0]
+            self.assertEqual('seenical.plan.create', card['tool_id'])
+            self.assertEqual('zh-hans', card['workspace_context'].get('content_language'))
+            self.assertEqual('ja', card['arguments']['article_language'])
+
     def test_client_tool_resume_records_continuation_error_not_success(self):
         m = importlib.import_module('openai_service')
         error = {'result': 'error', 'code': 'message_too_long', 'msg': 'too long'}
