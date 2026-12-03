@@ -91,6 +91,34 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual('zh-hans', effective['default_language'])
         self.assertEqual('en', stamped['default_language'])
 
+    def test_delete_only_confirmed_locale_and_keep_default_at_root(self):
+        for deleted, kept in [('zh-hans', 'en'), ('en', 'zh-hans')]:
+            with self.subTest(deleted=deleted):
+                original = {'language': 'zh-hans', 'site_languages': {'default_language': kept, 'overrides': {'en': {}}}}
+                layout = languages.layout_for('zh-hans', original['site_languages'], kept)
+                site = {'language': kept, 'name': 'Site', 'site_languages': {'default_language': kept, 'overrides': {}}}
+                repo = Mock()
+                files = {f'{code}/{name}': b'keep' for code in (deleted, kept)
+                         for name in ('README.md', 'wiki/article.md', 'assets/logo.png')}
+                set_repository_files(repo, files)
+                repo.json.side_effect = lambda path, *args, **kwargs: (
+                    {'language': 'zh-hans', 'pluginsConfig': {'seenical': {}}} if path == 'book.json' else {})
+                repo.blob.side_effect = lambda content: content
+                args = (repo, 'master', '', 'head', layout, site, lambda setting, book, fields: book, None)
+                with self.assertRaisesRegex(ValueError, 'cannot be removed'):
+                    languages.sync(*args)
+                languages.sync(*args, delete_languages=[deleted])
+                entries = repo.commit.call_args.args[1]
+                self.assertEqual([deleted], [path for path, item in entries.items() if item['sha'] is None])
+                self.assertEqual('tree', entries[deleted]['type'])
+                self.assertNotIn(f'{kept}/wiki/article.md', entries)
+                self.assertNotIn(f'{kept}/assets/logo.png', entries)
+                updated = json.loads(entries['site-layout.json']['sha'])
+                self.assertEqual({kept: {'source_dir': kept, 'public_path': '/'}}, updated['languages'])
+                self.assertNotIn(deleted, entries['LANGS.md']['sha'].decode())
+                with self.assertRaisesRegex(ValueError, 'not enabled'):
+                    languages.release_language(updated, {'article_language': deleted}, kept)
+
     def test_patch_only_replaces_the_known_deployment_workflow(self):
         path = '.github/workflows/build.yml'
         old = b'push:\n      - master\npull_request:\n      - master\nold callback\n'
@@ -105,6 +133,59 @@ class SiteLanguagesTest(unittest.TestCase):
             self.assertEqual(new.replace(b'master', b'main'), updated)
             for content in (new, old + b'custom step', old.replace(b'master', b'main', 1), None):
                 self.assertIsNone(languages.updated_deployment_workflow(repo, content, 'main'))
+
+    def test_asset_priority_patches_official_builder_once_on_single_and_multilingual_sites(self):
+        path = 'scripts/language_layout.py'
+        script = (b'def finalize():\n    for item in source:\n' + languages.LEGACY_ASSET_COLLISION
+                  + b'    for new in files:\n        pass\n')
+        repo = Mock()
+        repo.blob.side_effect = lambda data: data
+        files = {path: script}
+        set_repository_files(repo, files)
+        repo.json.return_value = {}
+        site = {'language': 'en', 'site_template': 'seenical'}
+        manifest = {'template': 'seenical', 'repository_version': 1, 'patch_level': 2}
+        with patch.object(languages, 'COMBINED_LAYOUT_BUILDER', hashlib.sha256(script).hexdigest()):
+            for overrides in ({}, {'ja': {}}):
+                layout = languages.layout_for('en', {'default_language': 'en', 'overrides': overrides}, 'en')
+                def apply():
+                    return languages.repository_patches(repo, 'head', 'main', site, layout, 'seenical.json', manifest,
+                                                        book={'plugins': ['seenical']}, root_tree={'tree': []})
+                files[path] = script
+                updates = apply()
+                self.assertEqual({path}, set(updates))
+                files[path] = updates[path]['sha']
+                self.assertIn(languages.LOCAL_ASSET_PRECEDENCE, files[path])
+                self.assertEqual({}, apply())
+                previous = languages.with_asset_precedence(script)
+                files[path] = previous
+                self.assertEqual({}, apply())
+                files[path] = previous + b'# custom build\n'
+                self.assertEqual({}, apply())
+                files[path] = script + b'# custom build\n'
+                self.assertEqual({}, apply())
+
+    @patch.object(languages, 'Repository')
+    def test_native_build_upgrade_installs_the_make_target_and_helper_together(self, template):
+        makefile = b'build:\n\t$(GITBOOK) build\n\t$(MAKE) refine\n'
+        files = {'Makefile': makefile}
+        repo = Mock()
+        set_repository_files(repo, files)
+        with patch.object(languages, 'TEMPLATE_MAKEFILE_SHA256', hashlib.sha256(makefile).hexdigest()):
+            changes = {}
+            template.return_value.request.return_value = None
+            languages.patch_native_build(repo, 'head', changes)
+            self.assertEqual({}, changes)
+            template.return_value.request.return_value = {'content': base64.b64encode(b'official helper')}
+            languages.patch_native_build(repo, 'head', changes)
+            self.assertEqual(b'official helper', changes[languages.NATIVE_BUILD_SCRIPT])
+            self.assertIn(b'python3 scripts/build_languages.py $(GITBOOK)', changes['Makefile'])
+            for current in (changes, {'Makefile': makefile + b'# custom'},
+                            {'Makefile': makefile, languages.NATIVE_BUILD_SCRIPT: b'custom helper'}):
+                with patch.dict(files, current):
+                    retry = {}
+                    languages.patch_native_build(repo, 'head', retry)
+                    self.assertEqual({}, retry)
 
     def test_current_patch_level_updates_only_official_workflow_once(self):
         path = '.github/workflows/build.yml'
@@ -233,7 +314,8 @@ class SiteLanguagesTest(unittest.TestCase):
     @patch.object(languages, 'TEMPLATE_MAKEFILE_SHA256', hashlib.sha256(b'make').hexdigest())
     def test_layout_and_workflow_repairs_are_independent_of_the_footer(self):
         repo = Mock()
-        files = {'.bookignore': b'/seenical.json\n', 'scripts/language_layout.py': b'combined reader', 'Makefile': b'make'}
+        files = {'.bookignore': b'/seenical.json\n', 'scripts/language_layout.py': b'combined reader',
+                 'Makefile': b'make', languages.NATIVE_BUILD_SCRIPT: b'custom helper'}
         set_repository_files(repo, files)
         layout = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}})
         repo.blob.side_effect = lambda content: content
@@ -267,7 +349,7 @@ class SiteLanguagesTest(unittest.TestCase):
             repo.json.reset_mock()
             repo.json.return_value = {'plugins': ['seenical@file:custom']}
             self.assertEqual({}, languages.repository_patches(repo, 'next', 'main', site, layout, 'seenical.json', stamped))
-            self.assertTrue(all(call.args[0] == '.github/workflows/build.yml' for call in repo.read.call_args_list))
+            self.assertTrue(all(call.args[0] in ('.github/workflows/build.yml', 'scripts/language_layout.py', 'Makefile', languages.NATIVE_BUILD_SCRIPT) for call in repo.read.call_args_list))
             repo.json.assert_called_once_with('book.json', 'next')
         for path in ('scripts/language_layout.py', 'Makefile', '.github/workflows/build.yml'):
             with self.subTest(path=path), patch.dict(files, {path: b'custom build using site-layout.json'}):
@@ -299,7 +381,7 @@ class SiteLanguagesTest(unittest.TestCase):
                 books['book.json'] = json.loads(changes['book.json']['sha'])
                 self.assertEqual(['other', languages.SEENICAL_PLUGIN], books['book.json']['plugins'])
                 self.assertEqual({}, patches(stamped))
-                self.assertTrue(all(call.args[0] == '.github/workflows/build.yml' for call in repo.read.call_args_list))
+                self.assertTrue(all(call.args[0] in ('.github/workflows/build.yml', 'scripts/language_layout.py', 'Makefile', languages.NATIVE_BUILD_SCRIPT) for call in repo.read.call_args_list))
 
     def test_migrated_site_repairs_selector_once_without_overwriting_custom_configuration(self):
         site = {'site_template': 'seenical', 'language': 'zh-hans'}
@@ -317,13 +399,15 @@ class SiteLanguagesTest(unittest.TestCase):
         def patch_site():
             return languages.repository_patches(repo, 'head', 'master', site, layout, 'seenical.json',
                                                 json.loads(files['seenical.json']))
-        with patch.object(languages, 'FLOATING_NAVIGATION', hashlib.sha256(navigation).hexdigest()):
+        with patch.object(languages, 'LEGACY_LAYOUT_BUILDERS', {hashlib.sha256(script).hexdigest()}):
             for overrides in ({'plugins': ['-versions-select']},
                               {'pluginsConfig': {'versions': {'type': 'branches'}}},
                               {'pluginsConfig': {'versions': {'options': [{'value': '/custom', 'text': 'Custom'}]}}}):
                 with self.subTest(overrides=overrides), patch.dict(files, {'en/book.json': json.dumps(overrides).encode()}):
                     self.assertEqual({}, patch_site())
             with patch.dict(files, {'scripts/language_layout.py': script.replace(b'return page', b'return my_custom_navigation(page)')}):
+                self.assertEqual({}, patch_site())
+            with patch.dict(files, {'scripts/language_layout.py': script + b'\ncustom_build()\n'}):
                 self.assertEqual({}, patch_site())
             for custom in (b'if new: ' + languages.FLOATING_CALL,
                            languages.FLOATING_CALL + b'  # custom handling',
@@ -347,16 +431,18 @@ class SiteLanguagesTest(unittest.TestCase):
             compile(patched, 'language_layout.py', 'exec')
             self.assertIn(b'\n        ' + languages.SELECTOR_CALL + b'\n    else:', patched)
             self.assertEqual(script, languages.original_selector_renderer(patched))
+            with patch.dict(files, {'scripts/language_layout.py': patched.replace(languages.SELECTOR_CALL, languages.FLOATING_CALL)}):
+                self.assertNotIn('scripts/language_layout.py', patch_site())
             self.assertEqual('My EN', json.loads(files['en/book.json'])['title'])
             self.assertEqual(['/', '/en/'], [x['value'] for x in json.loads(files['en/book.json'])['pluginsConfig']['versions']['options']])
             repo.blob.reset_mock()
             repo.read.reset_mock()
             self.assertEqual({}, patch_site())
             repo.blob.assert_not_called()
-            self.assertTrue(all(call.args[0] == '.github/workflows/build.yml' for call in repo.read.call_args_list))
+            self.assertTrue(all(call.args[0] in ('.github/workflows/build.yml', 'scripts/language_layout.py', 'Makefile', languages.NATIVE_BUILD_SCRIPT) for call in repo.read.call_args_list))
             files['en/book.json'] = json.dumps({**json.loads(files['en/book.json']), 'title': 'New copy'}).encode()
             self.assertEqual({}, patch_site())
-            self.assertTrue(all(call.args[0] == '.github/workflows/build.yml' for call in repo.read.call_args_list))
+            self.assertTrue(all(call.args[0] in ('.github/workflows/build.yml', 'scripts/language_layout.py', 'Makefile', languages.NATIVE_BUILD_SCRIPT) for call in repo.read.call_args_list))
             # Restoring the old script alone or removing only the plugin triggers a recheck.
             with patch.dict(files, {'scripts/language_layout.py': script}):
                 self.assertIn('scripts/language_layout.py', patch_site())
@@ -364,7 +450,7 @@ class SiteLanguagesTest(unittest.TestCase):
             book['plugins'].remove(languages.SELECTOR_PLUGIN)
             with patch.dict(files, {'book.json': json.dumps(book).encode()}):
                 self.assertIn('book.json', patch_site())
-            self.assertEqual({'.github/workflows/build.yml', 'scripts/language_layout.py'},
+            self.assertEqual({'.github/workflows/build.yml', 'scripts/language_layout.py', 'Makefile'},
                              {call.args[0] for call in repo.read.call_args_list})
 
     @patch.object(languages, 'COMBINED_LAYOUT_BUILDER', hashlib.sha256(b'combined reader').hexdigest())
@@ -574,10 +660,37 @@ class SiteLanguagesTest(unittest.TestCase):
                     options = json.loads(changes[f'{code}/book.json']['sha'])['pluginsConfig']['versions']['options']
                     self.assertEqual(['/', f'/{other}/'], [option['value'] for option in options])
                 if default == 'en':
-                    self.assertEqual(b'shared logo', changes['en/assets/logo.png']['sha'])
+                    self.assertNotIn('en/assets/logo.png', changes)
                     self.assertNotIn('en/assets/favicon.ico', changes)
 
-    def test_old_site_receives_local_assets_when_primary_language_is_promoted_first(self):
+    def test_switching_back_keeps_deleted_overrides_absent_after_the_shared_file_changes(self):
+        settings = {'default_language': 'en', 'overrides': {'en': {}}}
+        current = languages.layout_for('zh-hans', settings, 'en')
+        repo = Mock()
+        config = {'pluginsConfig': {'seenical': {}}}
+        repo.json.side_effect = lambda path, *_args, **_kwargs: config if path == 'book.json' else None
+        repo.blob.side_effect = lambda data: data
+        assets = ('assets/logo.png', 'assets/styles/website.css', 'assets/fonts/body.woff2')
+        files = {'en/README.md': b'English', 'zh-hans/README.md': b'Chinese'}
+        for name in assets:
+            files[name] = b'shared'
+            files['zh-hans/' + name] = b'Chinese override'
+        for default in ('zh-hans', 'en'):
+            if default == 'en':
+                files.update({name: b'updated shared' for name in assets})
+            set_repository_files(repo, files)
+            site = {'language': 'zh-hans', 'name': 'Docs', 'site_languages': {**settings, 'default_language': default}}
+            languages.sync(repo, 'master', '', 'head', current, site, lambda _, book, fields: book, None)
+            changes = repo.commit.call_args.args[1]
+            files.update({path: item['sha'] for path, item in changes.items()})
+            current = json.loads(files['site-layout.json'])
+            self.assertEqual(default, current['legacy_root_language'])
+            for name in assets:
+                self.assertNotIn('en/' + name, files)
+                self.assertEqual(b'Chinese override', files['zh-hans/' + name])
+                self.assertEqual(b'updated shared' if default == 'en' else b'shared', files[name])
+
+    def test_first_default_switch_keeps_shared_assets_out_of_existing_language_sources(self):
         before = {'default_language': 'en', 'overrides': {'en': {}}}
         current = languages.layout_for('zh-hans', before)
         site = {'language': 'zh-hans', 'name': 'Docs',
@@ -600,18 +713,29 @@ class SiteLanguagesTest(unittest.TestCase):
         languages.sync(repo, 'master', '', 'head', current, site, lambda _site, book, _fields: book, None)
         changes = repo.commit.call_args.args[1]
         for asset in ('assets/logo.png', 'assets/favicon.ico', stylesheet):
-            self.assertIsNone(changes[asset]['sha'])
+            self.assertNotIn(asset, changes)
             self.assertNotIn(f'zh-hans/{asset}', changes)
-        self.assertEqual(b'logo', changes['en/assets/logo.png']['sha'])
+        self.assertNotIn('en/assets/logo.png', changes)
         self.assertNotIn('en/assets/favicon.ico', changes)
-        self.assertIsNone(changes['assets/apple-touch-icon.png']['sha'])
-        self.assertEqual(b'shared custom icon', changes['en/assets/apple-touch-icon.png']['sha'])
-        self.assertEqual(b'shared custom icon', changes['zh-hans/assets/apple-touch-icon.png']['sha'])
-        self.assertEqual(b'body {}', changes[f'en/{stylesheet}']['sha'])
-        self.assertIsNone(changes['assets/fonts/custom.woff2']['sha'])
-        self.assertEqual(b'custom font', changes['en/assets/fonts/custom.woff2']['sha'])
+        self.assertNotIn('assets/apple-touch-icon.png', changes)
+        self.assertNotIn('en/assets/apple-touch-icon.png', changes)
+        self.assertNotIn('zh-hans/assets/apple-touch-icon.png', changes)
+        self.assertNotIn(f'en/{stylesheet}', changes)
+        self.assertNotIn('assets/fonts/custom.woff2', changes)
+        self.assertNotIn('en/assets/fonts/custom.woff2', changes)
 
-    def test_materializes_existing_primary_css_import_without_replacing_custom_assets(self):
+        files.update({path: item['sha'] for path, item in changes.items()})
+        current = json.loads(files['site-layout.json'])
+        files['assets/logo.png'] = b'updated shared logo'
+        set_repository_files(repo, files)
+        languages.sync(repo, 'master', '', 'head', current, {**site, 'site_languages': before},
+                       lambda _site, book, _fields: book, None)
+        changes = repo.commit.call_args.args[1]
+        self.assertEqual('en', json.loads(changes['site-layout.json']['sha'])['legacy_root_language'])
+        self.assertNotIn('assets/logo.png', changes)
+        self.assertNotIn('en/assets/logo.png', changes)
+
+    def test_switch_preserves_existing_primary_css_import_and_local_assets(self):
         before = {'default_language': 'zh-hans', 'overrides': {'en': {}}}
         layout = languages.layout_for('zh-hans', before, 'zh-hans')
         site = {'language': 'zh-hans', 'name': 'Docs', 'site_languages': {**before, 'default_language': 'en'}}
@@ -627,11 +751,108 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.blob.side_effect = lambda data: data
         languages.sync(repo, 'master', '', 'head', layout, site, lambda _site, book, _fields: book, None)
         changes = repo.commit.call_args.args[1]
-        self.assertEqual(b'p {color:red}', changes[f'en/{stylesheet}']['sha'])
-        self.assertEqual(b'source font', changes['en/assets/fonts/body.woff2']['sha'])
+        self.assertNotIn(f'en/{stylesheet}', changes)
+        self.assertNotIn('en/assets/fonts/body.woff2', changes)
         self.assertNotIn('en/assets/logo.png', changes)
 
-    def test_materialized_stylesheet_keeps_relative_media_outside_assets(self):
+    def test_removing_original_language_materializes_other_locales_styles_and_media(self):
+        current = languages.layout_for('zh-hans', {'default_language': 'en', 'overrides': {'en': {}, 'ja': {}}}, 'en')
+        site = {'name': 'Docs', 'language': 'en', 'site_languages': {'default_language': 'en', 'overrides': {'ja': {}}}}
+        repo = Mock()
+        stylesheet = 'assets/styles/website.css'
+        css = b'body {background:url(../hero.svg)} @font-face {src:url(../../fonts/body.woff2?v=1)}'
+        files = {f'{code}/README.md': b'# Site' for code in current['languages']}
+        files.update({
+            f'zh-hans/{stylesheet}': css, 'zh-hans/assets/hero.svg': b'hero', 'zh-hans/fonts/body.woff2': b'font',
+            f'en/{stylesheet}': b'@import url("../../../zh-hans/assets/styles/website.css");\nh1 { color:red }',
+            f'ja/{stylesheet}': b'@import url("../../../zh-hans/assets/styles/website.css");\n',
+            'ja/assets/hero.svg': b'hero', 'en/fonts/body.woff2': b'font',
+            'zh-hans/wiki/article.md': b'old article', 'zh-hans/assets/unused.png': b'unused',
+        })
+        set_repository_files(repo, files)
+        repo.json.side_effect = lambda path, *args, **kwargs: (
+            {'language': 'zh-hans', 'pluginsConfig': {'seenical': {}}} if path == 'book.json' else {})
+        repo.blob.side_effect = lambda data: data
+
+        languages.sync(repo, 'master', '', 'head', current, site, lambda _site, book, _fields: book,
+                       None, delete_languages=['zh-hans'])
+        changes = repo.commit.call_args.args[1]
+        self.assertIsNone(changes['zh-hans']['sha'])
+        for code in ('en', 'ja'):
+            self.assertIn(b'@import url("website.zh-hans.css");', changes[f'{code}/{stylesheet}']['sha'])
+            self.assertEqual(css, changes[f'{code}/assets/styles/website.zh-hans.css']['sha'])
+            self.assertNotIn(f'{code}/assets/unused.png', changes)
+            self.assertNotIn(f'{code}/wiki/article.md', changes)
+        self.assertIn(b'h1 { color:red }', changes['en/' + stylesheet]['sha'])
+        self.assertEqual(b'hero', changes['en/assets/hero.svg']['sha'])
+        self.assertEqual(b'font', changes['ja/fonts/body.woff2']['sha'])
+        self.assertNotIn('en/fonts/body.woff2', changes)
+        self.assertNotIn('ja/assets/hero.svg', changes)
+
+        del files['zh-hans/assets/hero.svg']
+        set_repository_files(repo, files)
+        repo.commit.reset_mock()
+        with self.assertRaises(languages.LanguageStylesheetError) as error:
+            languages.sync(repo, 'master', '', 'head', current, site, lambda _site, book, _fields: book,
+                           None, delete_languages=['zh-hans'])
+        self.assertEqual('zh-hans/' + stylesheet, error.exception.path)
+        repo.commit.assert_not_called()
+
+    def test_language_deletion_resolves_links_from_previous_public_layout(self):
+        sheet = 'en/assets/styles/custom.css'
+        image = 'assets/photo 1.svg'
+        for old_root in ('en', 'zh-hans'):
+            with self.subTest(old_root=old_root):
+                settings = {'default_language': old_root, 'overrides': {'en': {}}}
+                layout = languages.layout_for('zh-hans', settings, old_root)
+                site = {'name': 'Docs', 'language': 'en', 'site_url': 'https://host.test/',
+                        'custom_site_url': 'https://custom.test/',
+                        'site_languages': {'default_language': 'en', 'overrides': {}}}
+                route = '/zh-hans/' if old_root == 'en' else '/'
+                links = [origin + route + 'assets/photo%201.svg?v=1#icon'
+                         for origin in ('', 'https://host.test', '//custom.test', 'https://alias.test', 'https://canonical.test/docs')]
+                external = 'https://external.test' + route + 'assets/photo%201.svg'
+                outside = 'https://canonical.test/other' + route + 'assets/photo%201.svg'
+                css = ' '.join(f'p{{background:url("{url}")}}' for url in [*links, external, outside])
+                files = {sheet: css.encode(), 'zh-hans/' + image: b'old image',
+                         'en/README.md': b'# English', 'zh-hans/README.md': b'# Chinese'}
+                repo = Mock()
+                set_repository_files(repo, files)
+                repo.json.side_effect = lambda path, *args, **kwargs: (
+                    {'language': 'zh-hans', 'pluginsConfig': {'seenical': {},
+                     'canonical-link': {'baseURL': 'https://canonical.test/docs/'}}} if path == 'book.json' else {})
+                repo.blob.side_effect = lambda data: data
+
+                def sync():
+                    languages.sync(repo, 'master', '', 'head', layout, site, lambda _, book, fields: book,
+                                   None, delete_languages=['zh-hans'], bound_site_urls=['https://alias.test/'])
+
+                sync()
+                changes = repo.commit.call_args.args[1]
+                self.assertEqual(b'old image', changes['en/' + image]['sha'])
+                result = changes[sheet]['sha'].decode()
+                self.assertEqual(5, result.count('url("../photo%201.svg?v=1#icon")'))
+                self.assertIn(external, result)
+                self.assertIn(outside, result)
+
+                files['en/' + image] = b'different custom image'
+                set_repository_files(repo, files)
+                repo.commit.reset_mock()
+                sync()
+                changes = repo.commit.call_args.args[1]
+                self.assertNotIn('en/' + image, changes)
+                self.assertEqual(result, changes[sheet]['sha'].decode())
+                # Without an English override, the migrated links use the existing root file.
+                del files['en/' + image]
+                files[image] = b'shared image'
+                set_repository_files(repo, files)
+                sync()
+                changes = repo.commit.call_args.args[1]
+                self.assertNotIn(image, changes)
+                self.assertNotIn('en/' + image, changes)
+                self.assertEqual(result, changes[sheet]['sha'].decode())
+
+    def test_switch_preserves_stylesheet_and_relative_media_outside_assets(self):
         settings = {'default_language': 'zh-hans', 'overrides': {'en': {}}}
         current = languages.layout_for('zh-hans', settings)
         stylesheet = 'assets/styles/website.css'
@@ -659,13 +880,13 @@ class SiteLanguagesTest(unittest.TestCase):
         site = {'language': 'zh-hans', 'name': 'Docs', 'site_languages': {**settings, 'default_language': 'en'}}
         languages.sync(repo, 'master', '', 'head', current, site, lambda _, config, changed: config, None)
         changes = repo.commit.call_args.args[1]
-        self.assertEqual(original_css, changes[f'en/{stylesheet}']['sha'])
+        self.assertNotIn(f'en/{stylesheet}', changes)
         self.assertNotIn(f'zh-hans/{stylesheet}', changes)
-        self.assertEqual(b'hero', changes['en/shared-hero.svg']['sha'])
-        self.assertEqual(b'hero', changes['zh-hans/shared-hero.svg']['sha'])
-        self.assertIsNone(changes['shared-hero.svg']['sha'])
-        self.assertEqual(b'font', changes['zh-hans/fonts/body.woff2']['sha'])
-        self.assertIsNone(changes['fonts/body.woff2']['sha'])
+        self.assertNotIn('en/shared-hero.svg', changes)
+        self.assertNotIn('zh-hans/shared-hero.svg', changes)
+        self.assertNotIn('shared-hero.svg', changes)
+        self.assertNotIn('zh-hans/fonts/body.woff2', changes)
+        self.assertNotIn('fonts/body.woff2', changes)
         self.assertNotIn('en/fonts/body.woff2', changes)
         self.assertNotIn('static/banner.png', changes)
         self.assertNotIn('unused.svg', changes)
@@ -677,25 +898,38 @@ class SiteLanguagesTest(unittest.TestCase):
         set_repository_files(repo, files)
         languages.sync(repo, 'master', '', 'head', current, site, lambda _, config, changed: config, None)
         later_changes = repo.commit.call_args.args[1]
-        self.assertIsNone(later_changes['shared-hero.svg']['sha'])
-        self.assertIsNone(later_changes['fonts/body.woff2']['sha'])
+        self.assertNotIn('shared-hero.svg', later_changes)
+        self.assertNotIn('fonts/body.woff2', later_changes)
         self.assertNotIn('en/shared-hero.svg', later_changes)
         self.assertNotIn(f'en/{stylesheet}', later_changes)
 
-    def test_switch_default_language_rejects_distinct_root_asset_without_writing(self):
-        settings = {'default_language': 'zh-hans', 'overrides': {'en': {}}}
-        current = languages.layout_for('zh-hans', settings)
-        site = {'language': 'zh-hans', 'name': 'Docs',
-                'site_languages': {**settings, 'default_language': 'en'}}
-        repo = Mock()
-        files = {'assets/logo.png': b'custom root', 'zh-hans/assets/logo.png': b'Chinese logo',
-                 'en/assets/logo.png': b'English logo'}
-        set_repository_files(repo, files)
+    def test_deletion_preserves_shared_and_language_specific_assets(self):
+        current = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {'en': {}, 'ja': {}}}, 'zh-hans')
+        site = {'name': 'Docs', 'language': 'en', 'site_languages': {'default_language': 'en', 'overrides': {'ja': {}}}}
+        for asset in ('assets/hero.svg', 'images/hero.svg', 'downloads/guides/product.pdf'):
+            with self.subTest(asset=asset):
+                repo = Mock()
+                files = {asset: b'shared', 'ja/' + asset: b'shared', 'en/' + asset: b'English',
+                         'en/README.md': b'# English', 'ja/README.md': b'# Japanese', 'zh-hans/README.md': b'# Chinese',
+                         'en/assets/styles/custom.css': b'p{background:url(/images/hero.svg)}',
+                         'images/only-at-root.svg': b'root only', 'ja/images/only-at-root.svg': b'root only',
+                         'scripts/build.js': b'root tooling', 'en/scripts/build.js': b'local script'}
+                set_repository_files(repo, files)
+                repo.json.side_effect = lambda path, *_args, **_kwargs: (
+                    {'language': 'zh-hans', 'pluginsConfig': {'seenical': {}}} if path == 'book.json' else {})
+                repo.blob.side_effect = lambda data: data
 
-        with self.assertRaisesRegex(ValueError, 'root asset assets/logo.png conflicts with en/assets/logo.png'):
-            languages.sync(repo, 'master', '', 'head', current, site, Mock(), None)
-        repo.blob.assert_not_called()
-        repo.commit.assert_not_called()
+                def sync():
+                    languages.sync(repo, 'master', '', 'head', current, site, lambda _, book, fields: book,
+                                   None, delete_languages=['zh-hans'])
+
+                for english in (b'English', b'shared'):
+                    files['en/' + asset] = english
+                    set_repository_files(repo, files)
+                    sync()
+                    changes = repo.commit.call_args.args[1]
+                    for untouched in (asset, 'en/' + asset, 'ja/' + asset, 'images/only-at-root.svg', 'scripts/build.js'):
+                        self.assertNotIn(untouched, changes)
 
     def test_switch_default_language_rejects_occupied_path_before_writing(self):
         settings = {'default_language': 'zh-hans', 'overrides': {'en': {}}}
@@ -774,17 +1008,52 @@ class SiteLanguagesTest(unittest.TestCase):
                          f'{primary}/assets/styles/website.css': b'body {}',
                          f'{primary}/assets/logo.png': b'logo', f'{primary}/assets/favicon.ico': b'icon',
                          f'{primary}/assets/apple-touch-icon.png': b'touch icon',
-                         f'{primary}/assets/fonts/body.woff2': b'font'}
+                         f'{primary}/assets/fonts/body.woff2': b'font',
+                         'assets/draft.svg': b'draft', '.bookignore': b'/assets/draft.svg\n'}
                 repo = Mock()
                 set_repository_files(repo, files)
                 repo.json.side_effect = lambda p, *_args, **_opts: {'pluginsConfig': {'lanying-grow-ai': {}}} if p == 'book.json' else None
                 repo.blob.side_effect = lambda data: data
                 languages.sync(repo, 'master', '', 'parent', current, site, lambda _, config, changed: config, None)
                 changes = repo.commit.call_args.args[1]
+                self.assertNotIn(f'{added}/assets/draft.svg', changes)
                 for source, content in files.items():
                     if '/assets/' in source:
                         self.assertEqual(content, changes[added + source.removeprefix(primary)]['sha'])
                 self.assertFalse(any(path.startswith('assets/') for path in changes))
+
+    def test_new_language_inherits_only_publishable_source_paths(self):
+        for prefix in ('', 'docs/'):
+            with self.subTest(prefix=prefix):
+                repo = Mock()
+                files = {
+                    '.ignore': b'/zh-hans/assets/banners/*.svg',
+                    '.gitignore': b'/zh-hans/assets/internal/',
+                    '.bookignore': b'!/zh-hans/assets/banners/public.svg\n/zh-hans/assets/DRAFT.svg',
+                    'zh-hans/assets/banners/draft.svg': b'draft banner',
+                    'zh-hans/assets/banners/public.svg': b'public banner',
+                    'zh-hans/assets/internal/private.svg': b'private',
+                    'zh-hans/assets/draft.svg': b'draft',
+                    'zh-hans/assets/logo.png': b'logo',
+                }
+                set_repository_files(repo, {prefix + name: content for name, content in files.items()})
+                entries = {}
+                languages.localize_assets(repo, 'parent', prefix, entries, ('zh-hans', 'en'),
+                                          ('zh-hans',), 'zh-hans', 'zh-hans', upgrade=False)
+                self.assertEqual({prefix + 'en/assets/banners/public.svg': b'public banner',
+                                  prefix + 'en/assets/logo.png': b'logo'},
+                                 {name: item['sha'] for name, item in entries.items()})
+
+    def test_seed_assets_match_gitbook_literal_brackets(self):
+        repo = Mock()
+        repo.read.side_effect = lambda path, *args, **kwargs: (
+            b'/zh-hans/assets/banner[1].svg\n/zh-hans/assets/hidden*.svg\n'
+            b'!/zh-hans/assets/hidden[2].svg\n/zh-hans/assets/q?.svg\n'
+            if path == '.bookignore' else None)
+        names = ['banner[1]', 'banner1', 'hidden[2]', 'hidden2', 'q?', 'q1']
+        assets = {f'assets/{name}.svg': name for name in names}
+        allowed = languages.publishable_seed_assets(repo, 'parent', '', 'zh-hans/', assets)
+        self.assertEqual({'banner1', 'hidden[2]', 'q1'}, set(allowed.values()))
 
     def test_new_localized_site_replaces_only_template_seed(self):
         for primary, root in ((code, root) for code in ('en', 'zh-hant', 'ja') for root in ('', 'zh-hans')):

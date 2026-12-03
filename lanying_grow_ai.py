@@ -2284,6 +2284,21 @@ def missing_navigation_readmes(repository, commit_sha, pages):
     return entries
 
 
+def checked_publication_site(app_id, site, run):
+    """Check saved language settings even while the repository still has the deleted directory."""
+    latest = get_site(app_id, site['site_id'])
+    if not latest or latest.get('github_url') != site['github_url'] or not is_standard_hosted_site(latest):
+        raise ValueError('The publication site changed. Reload the site before publishing.')
+    code = run.get('article_language') or latest.get('legacy_article_language') or latest['language']
+    if code in latest.get('site_languages_pending_deletions', []):
+        raise ValueError(f'The site language {code} is being deleted. Add it again before publishing in it.')
+    settings = latest.get('site_languages')
+    if (settings and latest.get('site_languages_enabled') == 'on' and code != latest['language']
+            and code not in settings['overrides']):
+        raise ValueError(f'The article language {code} is not enabled on the site. Add it in site settings.')
+    return latest
+
+
 def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_branch=None, *,
                                 adopt_seenical=False, auto_upgrade_site_id=None):
     logging.info(f"deploy task_run start | app_id:{app_id}, task_run_id:{task_run_id}, has_retry_times:{has_retry_times}")
@@ -2335,6 +2350,12 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
     with redis.lock(lock_key, timeout=1200, lock_class=SiteRepositoryLock):
         elapsed = time.perf_counter() - lock_start_time
         logging.info(f"get lock {lock_key} after {elapsed:.3f} seconds")
+        managed_site = is_standard_hosted_site(site)
+        if managed_site:
+            try:
+                site = checked_publication_site(app_id, site, task_run)
+            except ValueError as error:
+                return {'result': 'error', 'message': str(error), 'retry': False}
         commit_type = site.get('commit_type', 'branch')
         github_api_url = f"https://api.github.com/repos/{github_owner}/{github_repo}"
         base_branch = site.get('github_base_branch', 'master')
@@ -2365,8 +2386,9 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         reserved_directories = ()
         repository = site_languages.Repository(github_api_url, headers)
         layout, layout_path, manifest = None, '', None
-        if is_standard_hosted_site(site):
+        if managed_site:
             try:
+                legacy_language = site.get('legacy_article_language') or site['language']
                 if adopt_seenical:
                     site = {**site, 'site_template': 'seenical'}
                 layout, layout_path, manifest = site_languages.read_site_layout(repository, commit_sha, site)
@@ -2376,29 +2398,26 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                         raise ValueError('Merge or close the pending language upgrade before publishing.')
                     primary = site['language']
                     target_layout = layout or site_languages.layout_for(primary, {'default_language': primary, 'overrides': {}}, primary)
-                    target_language = site_languages.release_language(target_layout, task_run, primary)
+                    target_language = site_languages.release_language(target_layout, task_run, legacy_language)
                     reserved = target_layout['languages'] if target_language == target_layout.get('legacy_root_language') else ()
                     for folder in (task['target_dir'], task['target_summary_dir'] or task['target_dir']):
                         site_languages.scoped_directory('/', folder, reserved=reserved)
                     commit_sha = site_languages.adopt_growai_repository(
                         repository, commit_sha, base_branch, site, layout, layout_path, manifest, book=book)
                     layout, layout_path, manifest = site_languages.read_site_layout(repository, commit_sha, site)
-                language = site_languages.release_language(layout, task_run, site['language'])
+                language = site_languages.release_language(layout, task_run, legacy_language)
                 if language and language == layout.get('legacy_root_language'):
                     reserved_directories = layout['languages']
-                if not layout and (task_run.get('article_language') or site['language']) != site['language']:
-                    # The upgrade may have started while this publisher was waiting for the repository lock.
-                    current_site = get_site(app_id, site['site_id'])
-                    if not current_site:
-                        raise ValueError('Site not found.')
-                    requested = (current_site.get('site_languages') or {}).get('overrides', {})
-                    if (task_run.get('article_language') in requested
-                            and current_site.get('site_languages_sync_status') in ('queued', 'failed')):
+                article_language = task_run.get('article_language') or legacy_language
+                if not layout and article_language != site['language']:
+                    requested = (site.get('site_languages') or {}).get('overrides', {})
+                    if (article_language in requested
+                            and site.get('site_languages_sync_status') in ('queued', 'failed')):
                         raise ValueError('Finish synchronizing the site language before publishing in it.')
-                    if repository.has_open_upgrade(current_site, base_branch):
+                    if repository.has_open_upgrade(site, base_branch):
                         raise ValueError('Merge the site language upgrade before publishing articles in this language.')
-                    if task_run.get('article_language') in ('zh-hant', 'ja'):
-                        raise ValueError('The article language is not enabled on the site. Add it in site settings.')
+                    if article_language in ('zh-hant', 'ja'):
+                        raise ValueError(f'The article language {article_language} is not enabled on the site. Add it in site settings.')
             except (ValueError, requests.RequestException) as error:
                 return {'result': 'error', 'message': str(error), 'retry': False}
         abs_base_dir, base_dir = parse_dir(site.get('github_base_dir', '/'), '/')
@@ -2590,6 +2609,11 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             "sha": new_commit_sha
         }
         conversation_deletion.check_run(app_id, task_run_id)
+        if managed_site:
+            try:
+                checked_publication_site(app_id, site, task_run)
+            except ValueError as error:
+                return {'result': 'error', 'message': str(error), 'retry': False}
         if preview_branch or commit_type == 'pull_request':
             # 创建新分支
             branch_data = {
@@ -3128,6 +3152,14 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
         if branch_response.json()['object']['sha'] != preview.get('preview_commit_sha'):
             return {'result': 'error', 'message': 'preview branch changed'}
         conversation_deletion.check_run(app_id, preview['task_run_id'])
+        if is_standard_hosted_site(site):
+            run = get_task_run(app_id, preview['task_run_id'])
+            if not run:
+                return {'result': 'error', 'message': 'task_run not exist'}
+            try:
+                checked_publication_site(app_id, site, run)
+            except ValueError as error:
+                return {'result': 'error', 'message': str(error)}
         if site.get('commit_type', 'branch') == 'pull_request':
             payload = {
                 'title': f"Grow AI preview: {preview['task_run_id']}",
@@ -4943,9 +4975,14 @@ def check_deploy(deploy_code, release_size):
         return {'result': 'error', 'message': 'service_is_expired'}
     website_storage_limit = service_status['website_storage_limit']
     product_id = service_status['product_id']
+    approved = {'success': True}
+    name = site.get('site_name', '')
+    if (name and code_info.get('site_name') == name and re.fullmatch(r'[a-z]{6}', name)
+            and is_standard_hosted_site(site)):
+        approved['mirror_path'] = '/' + name
     if product_id == 9805:
         update_site_storage(app_id, site_id, release_size)
-        return {'result': 'ok', 'data': {'success': True}}
+        return {'result': 'ok', 'data': approved}
     old_website_storage = site['website_storage']
     total_website_storage = get_app_total_website_storage(app_id)
     new_website_storage = total_website_storage - old_website_storage + release_size
@@ -4960,7 +4997,7 @@ def check_deploy(deploy_code, release_size):
         return {'result': 'error', 'message': f'website storage limit reached : {new_website_storage_mb}/{website_storage_limit}'}
     else:
         update_site_storage(app_id, site_id, release_size)
-        return {'result': 'ok', 'data': {'success': True}}
+        return {'result': 'ok', 'data': approved}
 
 def update_site_storage(app_id, site_id, website_storage):
     update_site_field(app_id, site_id, 'website_storage', website_storage)
@@ -5375,6 +5412,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     if fields['github_hosting'] == 'on':
         for field in ['github_url', 'github_token', 'github_base_branch']:
             del fields[field]
+    submitted_language = fields.get('language', site_info.get('language'))
     binding_token = site_setting.github_token
     try:
         if fields['github_hosting'] == 'on' and site_info.get('github_hosting') == 'off':
@@ -5390,6 +5428,9 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
                 fields['github_url'] = site_info['github_url']
     except ValueError as error:
         return {'result': 'error', 'message': str(error)}
+    if (language_settings is None and site_info.get('site_languages_enabled') == 'on'
+            and submitted_language != site_info['language'] and is_standard_hosted_site(site_info)):
+        return {'result': 'error', 'message': 'The site language changed. Reload the site settings.'}
     if (language_settings is not None or site_info.get('site_languages_enabled') or site_info.get('site_languages')
             or site_info.get('site_language_seed_pending') == 'on'):
         fields['language'] = site_info['language']
@@ -5411,6 +5452,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     site_key = get_site_key(app_id, site_id)
     saved_settings = False
     removed_languages = set()
+    confirmed_deletions = set()
 
     def persist_settings(upgrade_head=''):
         nonlocal saved_settings
@@ -5426,7 +5468,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
                 receipt = json.loads(pipe.hget(site_key, 'site_languages_withdrawable') or '[]')
                 fields['site_languages_withdrawable'] = json.dumps(sorted(
                     (requested - enabled_overrides.keys()) | (requested & set(receipt))))
-                if removed_languages:
+                if removed_languages and not confirmed_deletions:
                     status = lanying_redis.redis_hget(pipe, site_key, 'site_languages_sync_status')
                     if status != 'failed' or not removed_languages.issubset(receipt):
                         raise ValueError('Only an unpublished language from a failed sync can be withdrawn.')
@@ -5452,6 +5494,8 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     sync_result = None
     adopting = adopt_seenical and is_standard_hosted_site(site_info) and is_standard_hosted_site({**site_info, **fields})
     candidate = {**site_info, **fields}
+    if site_info.get('site_languages_pending_deletions') and not is_standard_hosted_site(candidate):
+        fields['site_languages_pending_deletions'] = '[]'
     enabled_overrides = (site_info.get('site_languages') or {}).get('overrides', {})
     queue_sync = (site_info.get('site_languages_enabled') == 'on' and bool(enabled_overrides)
                   and not site_info.get('language_upgrade_url')
@@ -5493,9 +5537,34 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
         else:
             if not is_standard_hosted_site(site_info) or site_setting.github_hosting != 'on':
                 raise ValueError('Site languages require a platform-hosted site.')
-            settings = site_languages.normalize(language_settings, site_info['language'])
-            removed_languages = enabled_overrides.keys() - settings['overrides'].keys()
-            if removed_languages:
+            primary = site_info['language']
+            if isinstance(language_settings, dict) and 'delete_languages' in language_settings:
+                language_settings = dict(language_settings)
+                deleted = language_settings.pop('delete_languages')
+                revision = language_settings.pop('revision', None)
+                if (not adopting or site_info.get('site_languages_enabled') != 'on' or not isinstance(deleted, list) or not deleted
+                        or not all(isinstance(code, str) and code in site_languages.LANGUAGES for code in deleted)
+                        or revision != current_revision):
+                    raise ValueError('Reload the site settings before deleting a language.')
+                confirmed_deletions = set(deleted)
+                if primary in confirmed_deletions:
+                    primary = submitted_language
+                    if primary not in site_languages.LANGUAGES or primary in confirmed_deletions:
+                        raise ValueError('Choose a remaining default language before deleting the original language.')
+                    if not site_info.get('legacy_article_language'):
+                        fields['legacy_article_language'] = site_info['language']
+                    fields['language'] = candidate['language'] = primary
+            settings = site_languages.normalize(language_settings, primary)
+            requested = {primary, *settings['overrides']}
+            removed_languages = {site_info['language'], *enabled_overrides} - requested
+            if submitted_language != primary:
+                raise ValueError('The site language changed. Reload the site settings.')
+            if confirmed_deletions and confirmed_deletions != removed_languages:
+                raise ValueError('The selected languages changed. Reload the site settings before deleting.')
+            pending = set(site_info.get('site_languages_pending_deletions', []))
+            if confirmed_deletions or pending:
+                fields['site_languages_pending_deletions'] = json.dumps(sorted((pending | confirmed_deletions) - requested))
+            if removed_languages and not confirmed_deletions:
                 if not adopting or not removed_languages.issubset(site_info.get('site_languages_withdrawable', [])):
                     raise ValueError('Existing site languages cannot be removed.')
                 if not settings['overrides']:
@@ -5583,7 +5652,7 @@ def transition_site_language_sync(site, expected, status, updates=None):
         pipe.multi()
         if status == 'synced':
             pipe.hdel(key, 'site_languages_adopt_revision', 'site_languages_sync_invite',
-                      'site_languages_sync_analytics', 'site_languages_withdrawable')
+                      'site_languages_sync_analytics', 'site_languages_withdrawable', 'site_languages_pending_deletions')
         pipe.hmset(key, {'site_languages_sync_error': '', **(updates or {}), 'site_languages_sync_status': status,
                          'site_languages_sync_pending': 'off' if status == 'synced' else 'on',
                          'site_languages_sync_queued_at': now if status == 'queued' else 0})
@@ -5691,6 +5760,10 @@ def failed_language_additions(site):
 
 def site_language_sync_failure(error):
     # Only expose recognized failures. HTTP client exceptions can contain credential-bearing URLs.
+    if isinstance(error, site_languages.LanguageAssetConflict):
+        return 'asset_conflict:' + json.dumps([error.source, error.target, error.sheet], ensure_ascii=False)
+    if isinstance(error, site_languages.LanguageStylesheetError):
+        return 'language_stylesheet:' + error.path
     if isinstance(error, site_languages.SiteLayoutError):
         return f'invalid_layout:{error.filename}:{error.reason}'
     message = str(error)
@@ -5839,6 +5912,8 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         if adopt:
             layout_site = {**layout_site, 'site_template': 'seenical'}
         layout, layout_path, manifest = site_languages.read_site_layout(repository, parent, layout_site)
+        if site.get('site_languages_pending_deletions') and not layout:
+            raise ValueError('Could not find the managed language directories for this deletion.')
         site_key = get_site_key(site['app_id'], site['site_id'])
         upgrade_head = ''
         upgrade_url = ''
@@ -5905,11 +5980,19 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                     repository, parent, branch, site, layout, layout_path, manifest, book=adopt_book)
                 if parent != original_parent:
                     layout, layout_path, manifest = site_languages.read_site_layout(repository, parent, layout_site)
+            deletions = site.get('site_languages_pending_deletions', []) if queued else ()
+            bound_site_urls = []
+            if deletions:
+                for domain_id in site_domain_ids(site):
+                    domain = get_custom_domain_info(site['app_id'], site['site_id'], domain_id)
+                    if domain and domain.get('state') == 'ready' and domain.get('cdn_status', 'online') == 'online':
+                        bound_site_urls.append(f"https://{domain['domain_name']}/")
             upgrade_url = site_languages.sync(
                 repository, branch, '', parent, layout, site,
                 lambda setting, book, changed=None: transform_site_to_book_json(setting, book, owner, name, branch, changed),
                 read_site_language_image, upgrade_head=upgrade_head, previous=previous, manifest=manifest,
                 layout_path=layout_path, publish_parent=parent != original_parent,
+                delete_languages=deletions, bound_site_urls=bound_site_urls,
                 before_publish=(lambda: before_publish(upgrade_head)) if before_publish else None)
         updates = {'site_languages_sync_pending': 'off', 'site_language_seed_pending': 'off',
                    'language_upgrade_url': upgrade_url, 'language_upgrade_head': '', 'language_upgrade_digest': ''}
@@ -6262,7 +6345,7 @@ def get_site(app_id, site_id):
             elif key == 'site_languages_withdrawable':
                 if info.get('site_languages_sync_status') == 'failed':
                     dto[key] = json.loads(value)
-            elif key == 'site_languages':
+            elif key in ('site_languages', 'site_languages_pending_deletions'):
                 dto[key] = json.loads(value)
             else:
                 dto[key] = value
@@ -6320,6 +6403,7 @@ def get_site(app_id, site_id):
         dto['collaborator_invite_failed'] = bool(failed_invite and dto['github_hosting'] == 'on'
                                                  and failed_invite == invite_target(dto))
         dto['site_languages_supported'] = is_standard_hosted_site(dto)
+        dto['site_language_deletion_supported'] = dto['site_languages_supported'] and dto.get('site_languages_enabled') == 'on'
         dto['site_supported_languages'] = list(site_languages.LANGUAGES)
         sync_status = dto.get('site_languages_sync_status')
         if sync_status in ('queued', 'failed'):

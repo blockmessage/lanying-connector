@@ -948,6 +948,7 @@ class GrowAIPatchTest(unittest.TestCase):
                     mock.patch.object(grow, 'get_task', return_value={**task(), field: f'/{folder}/articles'}), \
                     mock.patch.object(grow, 'get_task_run', return_value=run), \
                     mock.patch.object(grow, 'get_task_site_list', return_value=[site]), \
+                    mock.patch.object(grow, 'get_site', return_value=site), \
                     mock.patch.object(grow, 'get_github_org', return_value='org'), \
                     mock.patch.object(grow, 'get_github_token', return_value='fixture-token'), \
                     mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
@@ -961,6 +962,34 @@ class GrowAIPatchTest(unittest.TestCase):
         github.post.assert_not_called()
         github.patch.assert_not_called()
         repo.commit.assert_not_called()
+
+    def test_ready_preview_cannot_publish_to_a_language_pending_deletion(self):
+        grow = self.module
+        url = 'https://github.com/org/site'
+        site = {'site_id': '58', 'language': 'en', 'legacy_article_language': 'zh-hans',
+                'github_hosting': 'on', 'github_url': url, 'github_hosting_url': url}
+        preview = {'status': 'ready', 'task_run_id': 'old', 'branch_name': 'preview',
+                   'base_commit_sha': 'base', 'preview_commit_sha': 'head'}
+        github = mock.Mock()
+        redis = mock.Mock()
+        redis.lock.side_effect = lambda *_args, **_kwargs: nullcontext()
+        context = {'result': 'ok', 'site': site, 'repository': 'org/site', 'api_url': url, 'headers': {}}
+        with mock.patch.object(grow, 'get_preview', return_value=preview), \
+                mock.patch.object(grow, 'get_preview_github_context', return_value=context), \
+                mock.patch.object(grow, 'get_github_org', return_value='org'), \
+                mock.patch.object(grow, 'get_site', return_value=dict(site, site_languages_pending_deletions=['zh-hans'])), \
+                mock.patch.object(grow, 'get_task_run', return_value={'task_id': 'task'}), \
+                mock.patch.object(grow, 'update_preview_field'), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'requests', github):
+            for mode in ('branch', 'pull_request'):
+                site['commit_type'] = mode
+                github.get.side_effect = [mock.Mock(**{'json.return_value': {'object': {'sha': sha}}, 'status_code': 200})
+                                          for sha in ('base', 'head')]
+                result = grow.preview_publish('app', 'preview')
+                self.assertIn('zh-hans is being deleted', result['message'])
+                github.patch.assert_not_called()
+                github.post.assert_not_called()
 
     def test_article_publication_keeps_template_patch_on_the_selected_branch(self):
         grow = self.module
@@ -992,6 +1021,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'get_task', return_value=dict(task(), auto_deploy='on')) as read_task, \
                 mock.patch.object(grow, 'get_task_run', return_value=run), \
                 mock.patch.object(grow, 'get_task_site_list', return_value=[site]), \
+                mock.patch.object(grow, 'get_site', return_value=site) as saved_site, \
                 mock.patch.object(grow, 'get_github_org', return_value='org'), \
                 mock.patch.object(grow, 'get_github_token', return_value='fixture'), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
@@ -1036,6 +1066,35 @@ class GrowAIPatchTest(unittest.TestCase):
                 else:
                     self.assertEqual('master', branch)
                 self.assertEqual(mode == 'pull_request', '/pulls' in posted)
+            # Language-less batches keep their original language even after the primary changes.
+            site.update(language='zh-hans', legacy_article_language='en')
+            del run['article_language']
+            result = grow.do_deploy_task_run_internal('app', 'run', False)
+            self.assertEqual('ok', result['result'])
+            entries = next(c.kwargs['json']['tree'] for c in reversed(github.post.call_args_list)
+                           if c.args[0].endswith('/git/trees'))
+            self.assertIn('en/articles/article.md', [item['path'] for item in entries])
+            pending = dict(site, site_languages_pending_deletions=['en'])
+            removed = dict(site, site_languages_enabled='on',
+                           site_languages={'default_language': 'zh-hans', 'overrides': {}})
+            for latest, message in [(pending, 'being deleted'), (removed, 'not enabled')]:
+                saved_site.return_value = latest
+                for queued in (None, '58'):
+                    github.reset_mock()
+                    result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id=queued)
+                    self.assertIn(message, result['message'])
+                    self.assertFalse(result['retry'])
+                    github.post.assert_not_called()
+                    github.patch.assert_not_called()
+            # A deletion saved during article preparation must also block the branch update.
+            saved_site.side_effect = [site, pending]
+            result = grow.do_deploy_task_run_internal('app', 'run', False)
+            self.assertIn('being deleted', result['message'])
+            github.patch.assert_not_called()
+            saved_site.side_effect = None
+            saved_site.return_value = site
+            run['article_language'] = 'en'
+            del site['legacy_article_language']
             site['seenical_template_requested'] = 'on'  # Obsolete site-wide flag must be ignored.
             # Publishing an adoption preview must remember the real production head for promotion.
             repo.has_open_upgrade.return_value = False
@@ -1416,6 +1475,53 @@ class GrowAIPatchTest(unittest.TestCase):
                     else:
                         self.assertEqual('en', json.loads(fields['site_languages'])['default_language'])
 
+    def test_storage_preflight_authorizes_mirroring_only_for_the_bound_site(self):
+        grow = self.module
+        site = {'site_name': 'abcdef', 'github_hosting': 'on', 'github_url': 'https://github.com/org/docs',
+                'github_hosting_url': 'https://github.com/org/docs'}
+        receipt = {'app_id': 'app', 'site_id': '7', 'site_name': 'abcdef'}
+        with mock.patch.object(grow, 'get_deploy_code', return_value=receipt), \
+                mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'get_github_org', return_value='org'), \
+                mock.patch.object(grow, 'update_site_storage'), \
+                mock.patch.object(grow, 'get_service_status', return_value={'product_id': 9805, 'website_storage_limit': 10}):
+            self.assertEqual({'success': True, 'mirror_path': '/abcdef'}, grow.check_deploy('code', 10)['data'])
+            for name, hosting in [('abcdeg', 'on'), ('abcdef', 'off'), ('', 'on')]:
+                with self.subTest(name=name, hosting=hosting):
+                    receipt['site_name'] = name
+                    site['github_hosting'] = hosting
+                    self.assertEqual({'success': True}, grow.check_deploy('code', 10)['data'])
+
+    def test_confirmed_language_deletion_promotes_localized_fields_and_queues_once(self):
+        grow = self.module
+        old = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'agent_tools_revision': '4',
+               'github_hosting': 'on', 'github_url': 'https://github.com/org/site',
+               'github_hosting_url': 'https://github.com/org/site', 'site_languages_enabled': 'on',
+               'site_languages': {'default_language': 'en', 'overrides': {'en': {'title': 'English'}}}}
+        setting = mock.Mock(app_id='app', baidu_token=None, github_hosting='on')
+        setting.to_hmset_fields.side_effect = dict(old, language='en', title='English', github_token='',
+                                                    github_base_branch='master', baidu_token=None).copy
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.hget.side_effect = lambda key, field: b'4' if field == 'agent_tools_revision' else None
+        request = {'default_language': 'en', 'overrides': {}, 'delete_languages': ['zh-hans'], 'revision': 4}
+        with mock.patch.object(grow, 'get_site', return_value=old), mock.patch.object(grow, 'get_github_org', return_value='org'), \
+                mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.requests, 'RequestException', RuntimeError, create=True), \
+                mock.patch.object(grow, 'enqueue_site_language_sync') as enqueue:
+            for invalid in (dict(request, revision=3), dict(request, delete_languages=['en']),
+                            dict(request, default_language='zh-hans')):
+                self.assertEqual('error', grow.configure_site('7', setting, invalid, adopt_seenical=True)['result'])
+            enqueue.assert_not_called()
+            self.assertEqual('ok', grow.configure_site('7', setting, request, adopt_seenical=True)['result'])
+            fields = pipe.hmset.call_args.args[1]
+            self.assertEqual(('en', 'English'), (fields['language'], fields['title']))
+            self.assertEqual('zh-hans', fields['legacy_article_language'])
+            self.assertEqual(['zh-hans'], json.loads(fields['site_languages_pending_deletions']))
+            self.assertEqual({'default_language': 'en', 'overrides': {}}, json.loads(fields['site_languages']))
+            enqueue.assert_called_once()
+
     def test_new_language_is_saved_before_worker_checks_repository_paths(self):
         grow = self.module
         old = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'agent_tools_revision': '4',
@@ -1769,6 +1875,30 @@ class GrowAIPatchTest(unittest.TestCase):
             grow.sync_queued_site_languages('app', '7')
         transition.assert_called_once_with(site, 'queued', 'failed', {'site_languages_sync_error': 'repository_sync'})
 
+    def test_language_deletion_uses_only_active_domains_bound_to_this_site(self):
+        grow = self.module
+        site = {'app_id': 'app', 'site_id': '7', 'language': 'en', 'domain_id': '1', 'domain_ids': '["1", "2", "3", "4"]',
+                'agent_tools_revision': '4', 'site_languages_sync_status': 'queued',
+                'site_languages': {'default_language': 'en', 'overrides': {}},
+                'site_languages_pending_deletions': ['zh-hans']}
+        domains = {'1': {'state': 'ready', 'domain_name': 'primary.test'},
+                   '2': {'state': 'ready', 'domain_name': 'alias.test'},
+                   '3': {'state': 'ready', 'cdn_status': 'offline', 'domain_name': 'offline.test'},
+                   '4': {'state': 'pending', 'domain_name': 'pending.test'}}
+        repo = mock.Mock()
+        repo.request.return_value = {'object': {'sha': 'head'}}
+        repo.json.return_value = grow.site_languages.layout_for('zh-hans', {'default_language': 'en', 'overrides': {'en': {}}})
+        with mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'repo')), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.MagicMock()), \
+                mock.patch.object(grow, 'site_book_baseline', return_value={}), \
+                mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow, 'get_custom_domain_info', side_effect=lambda app, site_id, key: domains[key]) as lookup, \
+                mock.patch.object(grow.site_languages, 'sync', return_value='') as sync, \
+                mock.patch.object(grow, 'transition_site_language_sync', return_value=True):
+            grow.sync_hosted_languages(site, site, queued=True)
+            self.assertEqual(['https://primary.test/', 'https://alias.test/'], sync.call_args.kwargs['bound_site_urls'])
+            self.assertEqual([mock.call('app', '7', key) for key in domains], lookup.call_args_list)
+
     def test_queued_sync_keeps_new_revision_pending_after_github_commit(self):
         grow = self.module
         site = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'agent_tools_revision': '4',
@@ -1838,6 +1968,11 @@ class GrowAIPatchTest(unittest.TestCase):
             self.assertEqual([], grow.failed_language_additions(site))
 
     def test_language_failures_explain_manual_repairs(self):
+        for sheet in ('', 'en/assets/styles/custom.css'):
+            error = self.module.site_languages.LanguageAssetConflict('assets/logo.png', 'en/assets/logo.png', sheet)
+            reason = self.module.site_language_sync_failure(error)
+            self.assertTrue(reason.startswith('asset_conflict:'))
+            self.assertEqual([error.source, error.target, sheet], json.loads(reason.partition(':')[2]))
         for message, expected in [
                 ('The site needs a root README.md and SUMMARY.md before adding a language.', 'missing_root_pages'),
                 ('The site is too large for an automatic language upgrade.', 'repository_too_large'),

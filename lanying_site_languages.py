@@ -1,5 +1,4 @@
 """Site language configuration and GitBook repository updates."""
-import ast
 import base64
 import copy
 import hashlib
@@ -7,8 +6,10 @@ import json
 import logging
 import posixpath
 import re
+import subprocess
+import tempfile
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
@@ -60,9 +61,29 @@ LEGACY_LAYOUT_BUILDERS = {
     'ecfc1e6dc62f2ad6f54ec7fe2f4ea21ca6edd8ba8d347a9cd8aeb02487e3ffac',
 }
 COMBINED_LAYOUT_BUILDER = '496b254c1f6296760bde64ac56d8c61cc7b19be975d634ac27f614ca80c46760'
+# Official pre-manifest renderers can also have the newer manifest-reading main().
+MIGRATED_LAYOUT_BUILDERS = {
+    '976667d714b3b31d38ed5bb42b83d7d571b06c5e6571fdffadc166bf8f0e0ef4',
+    'a6495dbae3e62b65f7237eae1e180b31e43fe4024353b98e21d31ece3d623b7a',
+}
+LEGACY_ASSET_COLLISION = b"""        if new in files:
+            raise ValueError('output collision: ' + new)
+"""
+LOCAL_ASSET_PRECEDENCE = b"""        if new in files:
+            if item.suffix.lower() in ('.html', '.htm', '.xhtml', '.md', '.markdown', '.adoc', '.asciidoc'):
+                raise ValueError('page collision: ' + files[new] + ' and ' + old)
+            # The language-local file wins even if the shared file is visited last.
+            if old == new:
+                continue
+"""
+LEGACY_NAMESPACE_SCAN = b'    for sibling in source.iterdir():\n'
+LANGUAGE_NAMESPACE_SCAN = LEGACY_NAMESPACE_SCAN + b"""        if layout and 'languages' in layout and sibling.name not in layout['languages']:
+            continue
+"""
 TEMPLATE_MAKEFILE_SHA256 = '9c29425a7cea3dfe52ffc1791748d8f20e94976ced0a92c7713c82bb41d97a4a'
-# Both official floating renderers share this function, including after the manifest migration.
-FLOATING_NAVIGATION = 'acc5cc272385775a00454a047e496aefcd95b85b8dc8f32f544d0b3e41b54260'
+STAGED_MAKEFILE_SHA256 = '7fd28d48b47c55ff44f80b0e9d1fd0cd1bfb2e4a4eaf39b12c21bfc7041524d2'
+NATIVE_BUILD_SCRIPT = 'scripts/build_languages.py'
+NATIVE_BUILD_BLOB = 'a370634b3376d9bafd3a8f25a11abd5f32fd843f'
 SELECTOR_RENDERER = '38fd0851464ce992813e8bf1fcd5b1bb6706b78f61974c168c18c26ba82e4ae0'
 SELECTOR_PLUGIN = 'versions-select@^0.1.1'
 FLOATING_CALL = b'page = add_language_navigation(page, new, canonical_path, languages, site_url)'
@@ -226,10 +247,11 @@ def layout_patch_v1(repository, parent, manifest, layout, workflow, script, *, u
         logging.info('Skipping repository patch 1: the template .bookignore is missing.')
         return {}
     script_path = 'scripts/language_layout.py'
-    digest = hashlib.sha256(original_selector_renderer(script)).hexdigest()
+    original = original_asset_policy(original_selector_renderer(script))
+    digest = hashlib.sha256(original).hexdigest()
     makefile = repository.read('Makefile', parent, optional=True) or b''
     if ((digest != COMBINED_LAYOUT_BUILDER and not (upgrade_builder and digest in LEGACY_LAYOUT_BUILDERS))
-            or hashlib.sha256(makefile).hexdigest() != TEMPLATE_MAKEFILE_SHA256
+            or hashlib.sha256(makefile).hexdigest() not in (TEMPLATE_MAKEFILE_SHA256, STAGED_MAKEFILE_SHA256)
             or b'site-layout.json' in workflow):
         logging.info('Skipping repository patch 1: nonstandard layout build.')
         return {}
@@ -272,39 +294,70 @@ def managed_versions(book):
     return True
 
 
+def with_language_selector(script):
+    return script.replace(FLOATING_CALL, SELECTOR_CALL, 1).replace(COPY_CALL, SELECTOR_COPY, 1).replace(
+        b'\ndef add_language_navigation(', SELECTOR_ASSET_HELPER + b'\ndef add_language_navigation(', 1)
+
+
 def original_selector_renderer(script):
     if SELECTOR_ASSET_HELPER not in script:
         return script
-    return script.replace(SELECTOR_ASSET_HELPER, b'', 1).replace(SELECTOR_COPY, COPY_CALL).replace(SELECTOR_CALL, FLOATING_CALL)
+    original = script.replace(SELECTOR_ASSET_HELPER, b'', 1).replace(SELECTOR_COPY, COPY_CALL, 1).replace(SELECTOR_CALL, FLOATING_CALL, 1)
+    return original if with_language_selector(original) == script else script
+
+
+def with_asset_precedence(script):
+    return script.replace(LEGACY_ASSET_COLLISION, LOCAL_ASSET_PRECEDENCE, 1).replace(
+        LEGACY_NAMESPACE_SCAN, LANGUAGE_NAMESPACE_SCAN, 1)
+
+
+def original_asset_policy(script):
+    if LOCAL_ASSET_PRECEDENCE not in script:
+        return script
+    original = script.replace(LOCAL_ASSET_PRECEDENCE, LEGACY_ASSET_COLLISION, 1).replace(
+        LANGUAGE_NAMESPACE_SCAN, LEGACY_NAMESPACE_SCAN, 1)
+    return original if with_asset_precedence(original) == script else script
+
+
+def known_layout_builder(script):
+    original = original_asset_policy(original_selector_renderer(script))
+    digest = hashlib.sha256(original).hexdigest()
+    return digest in LEGACY_LAYOUT_BUILDERS or digest in MIGRATED_LAYOUT_BUILDERS or digest == COMBINED_LAYOUT_BUILDER
+
+
+def patch_asset_precedence(script):
+    if LEGACY_ASSET_COLLISION in script and known_layout_builder(script):
+        return with_asset_precedence(script)
+    return script
+
+
+def patch_native_build(repository, parent, changes):
+    makefile = repository.read('Makefile', parent, optional=True) or b''
+    if hashlib.sha256(makefile).hexdigest() != TEMPLATE_MAKEFILE_SHA256:
+        return
+    if repository.read(NATIVE_BUILD_SCRIPT, parent, optional=True) is not None:
+        return
+    template = Repository(TEMPLATE_API, repository.headers)
+    blob = template.request('GET', f'git/blobs/{NATIVE_BUILD_BLOB}', missing_ok=True)
+    if blob is None:
+        return
+    changes[NATIVE_BUILD_SCRIPT] = base64.b64decode(blob['content'])
+    changes['Makefile'] = makefile.replace(
+        b'build:\n\t$(GITBOOK) build\n\t$(MAKE) refine',
+        b'build: build-native\n\t$(MAKE) refine\n\n.PHONY: build-native\nbuild-native:\n\tpython3 scripts/build_languages.py $(GITBOOK)')
 
 
 def upgraded_selector_renderer(script):
-    original = original_selector_renderer(script)
-    renderer = original.partition(b'\ndef main():')[0]
-    if hashlib.sha256(renderer).hexdigest() == SELECTOR_RENDERER:
+    if not known_layout_builder(script):
+        return None
+    if SELECTOR_ASSET_HELPER in script:
         return script
-    start = renderer.find(b'\ndef add_language_navigation(')
-    end = renderer.find(b'\ndef ', start + 1)
-    if start < 0 or end < 0 or hashlib.sha256(renderer[start:end]).hexdigest() != FLOATING_NAVIGATION:
-        return None
-    try:
-        module = ast.parse(original)
-    except (SyntaxError, ValueError):
-        return None
-    functions = [node for node in module.body if isinstance(node, ast.FunctionDef) and node.name == 'finalize']
-    if len(functions) != 1 or b'copy_language_selector_asset' in original:
-        return None
-    # Match executable, standalone statements; comments, strings and inline suites are not patch sites.
-    lines = original.splitlines(keepends=True)
-    statements = [node for node in ast.walk(functions[0]) if isinstance(node, (ast.Assign, ast.Expr))
-                  and node.lineno == node.end_lineno]
-    for old, new in ((FLOATING_CALL, SELECTOR_CALL), (COPY_CALL, SELECTOR_COPY)):
-        matches = [node for node in statements if lines[node.lineno - 1].strip() == old]
-        if len(matches) != 1 or original.count(old) != 1:
-            return None
-        index = matches[0].lineno - 1
-        lines[index] = lines[index].replace(old, new)
-    return b''.join(lines).replace(b'\ndef add_language_navigation(', SELECTOR_ASSET_HELPER + b'\ndef add_language_navigation(', 1)
+    if FLOATING_CALL in script:
+        return with_language_selector(script)
+    renderer = script.partition(b'\ndef main():')[0]
+    if hashlib.sha256(original_asset_policy(renderer)).hexdigest() == SELECTOR_RENDERER:
+        return script
+    return None
 
 
 def patch_language_selector(book, local_books, layout, primary, script, changes):
@@ -371,18 +424,16 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
     entries = {}
     if replacement is not None:
         entries[workflow_path] = entry(workflow_path, repository.blob(replacement))
-    if level >= 1 and not multilingual and not upgrade_footer:
-        return entries
-
     script_path = 'scripts/language_layout.py'
     script = None
     changes = {}
     updated_manifest = manifest.copy()
     updated = copy.deepcopy(book)
-    if seenical and local_books is None:
+    check_plugins = seenical and (multilingual or upgrade_footer)
+    if check_plugins and local_books is None:
         local_books = {code: repository.json(f'{code}/book.json', parent, optional=True) or {}
                        for code in layout['languages']}
-    managed_plugins = seenical and not any('plugins' in local for local in local_books.values())
+    managed_plugins = check_plugins and not any('plugins' in local for local in local_books.values())
 
     if level < 1:
         workflow = workflow or b''
@@ -396,6 +447,16 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
             if not legacy or 'seenical.json' in changes:
                 updated_manifest['patch_level'] = 1
 
+    if seenical:
+        if script is None:
+            script = repository.read(script_path, parent, optional=True) or b''
+        effective = changes.get(script_path, script)
+        if known_layout_builder(effective):
+            patch_native_build(repository, parent, changes)
+        patched = patch_asset_precedence(effective)
+        if patched != effective:
+            changes[script_path] = patched
+
     # Removing a language override can reactivate an old root plugin at any patch level we support.
     if managed_plugins and upgrade_footer:
         plugins = updated['plugins']
@@ -407,18 +468,19 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
         scripts_tree = next((item['sha'] for item in root_tree['tree']
                              if item['path'] == 'scripts' and item['type'] == 'tree'), None)
         signature = selector_signature(scripts_tree, layout, site['language'], updated, local_books)
-        if (not scripts_tree or script_path in changes or
+        if (not scripts_tree or script_path in changes or NATIVE_BUILD_SCRIPT in changes or
                 signature != manifest.get('language_selector_signature')):
-            if script is None:
-                script = repository.read(script_path, parent, optional=True) or b''
             patch_language_selector(updated, local_books, layout, site['language'], changes.get(script_path, script), changes)
             if scripts_tree and updated_manifest.get('patch_level', 0) >= 1:
-                if script_path in changes:
-                    # This subtree SHA must describe the patched commit, not the input commit.
-                    script_sha = repository.blob(changes.pop(script_path))
-                    entries[script_path] = entry(script_path, script_sha)
+                script_entries = []
+                for path in (script_path, NATIVE_BUILD_SCRIPT):
+                    if path in changes:
+                        sha = repository.blob(changes.pop(path))
+                        entries[path] = entry(path, sha)
+                        script_entries.append(entry(posixpath.basename(path), sha))
+                if script_entries:
                     scripts_tree = repository.request('POST', 'git/trees', json={
-                        'base_tree': scripts_tree, 'tree': [entry('language_layout.py', script_sha)]})['sha']
+                        'base_tree': scripts_tree, 'tree': script_entries})['sha']
                 final_books = dict(local_books)
                 for code in final_books:
                     if f'{code}/book.json' in changes:
@@ -623,7 +685,7 @@ def release_language(layout, run, primary):
         return ''
     code = run.get('article_language') or primary
     if code not in LANGUAGES or code not in layout['languages']:
-        raise ValueError('The article language is not enabled on the site. Add it in site settings.')
+        raise ValueError(f'The article language {code} is not enabled on the site. Add it in site settings.')
     return code
 
 
@@ -777,6 +839,11 @@ def legacy_upgrade_entries(repository, parent, primary, branch, template_ref, *,
                  'scripts/subdirectory_summary.py', 'scripts/subdirectory_summary.html',
                  'scripts/subdirectory_summary_link.html', '.github/workflows/build.yml'):
         data = template.read(path, template_ref)
+        if path == 'Makefile' and b'python3 scripts/build_languages.py' in data:
+            helper = template.read(NATIVE_BUILD_SCRIPT, template_ref)
+            if NATIVE_BUILD_SCRIPT in paths and repository.read(NATIVE_BUILD_SCRIPT, parent) != helper:
+                raise ValueError(f'The site uses a customized {NATIVE_BUILD_SCRIPT}. Review it before upgrading.')
+            entries[NATIVE_BUILD_SCRIPT] = entry(NATIVE_BUILD_SCRIPT, repository.blob(helper))
         if path == '.github/workflows/build.yml':
             data = data.replace(b'- master\n', f'- {branch}\n'.encode(), 2)
         if adopt and path in paths and path != '.github/workflows/build.yml':
@@ -808,9 +875,195 @@ def replace_chinese_seed(repository, parent, primary):
     return entries
 
 
-def localize_assets(repository, parent, base_dir, entries, locales, existing, primary, root_language, *, upgrade):
-    """Give each locale its own assets and remove only verified root duplicates."""
-    scopes = {code: {} for code in ('', *locales)}
+# Match ordinary CSS links while leaving comments and unrelated string literals untouched.
+CSS_LINK = re.compile(r""" /\* .*? \*/ |
+    (?: \burl\(\s* | @import(?:\s|/\*.*?\*/)*(?=["']) )
+    (?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^)'"]+))
+    | "(?:\\.|[^"\\])*" | '(?:\\.|[^'\\])*'
+""", re.I | re.S | re.X)
+
+
+class LanguageStylesheetError(ValueError):
+    def __init__(self, path):
+        self.path = path
+        super().__init__(f'Check stylesheet dependencies in {path} before deleting the language.')
+
+
+class LanguageAssetConflict(ValueError):
+    def __init__(self, source, target, sheet=''):
+        self.source, self.target, self.sheet = source, target, sheet
+        super().__init__(f'The {"stylesheet" if sheet else "root"} asset {source} conflicts with {target}.')
+
+
+def public_asset_source(url, prefix, files, languages, site_urls):
+    """Resolve an absolute CSS reference against the layout visitors saw before deletion."""
+    if url.scheme not in ('', 'http', 'https'):
+        return None
+    path = posixpath.normpath('/' + unquote(url.path).lstrip('/'))
+    # For naked paths the browser supplies the origin. Match a configured mount first.
+    bases = [base.path.rstrip('/') for base in site_urls
+             if not url.netloc or base.netloc.lower() == url.netloc.lower()]
+    if not url.netloc and not bases:
+        bases = ['']
+    mount = next((base for base in sorted(bases, key=len, reverse=True)
+                  if path == base or path.startswith(base + '/')), None)
+    if mount is None:
+        return None
+    public = path[len(mount):].lstrip('/')
+    for language in languages.values():
+        directory = language['public_path'].strip('/')
+        if directory and public.startswith(directory + '/'):
+            return prefix + language['source_dir'] + '/' + public[len(directory) + 1:]
+    for language in languages.values():
+        if language['public_path'] == '/':
+            source = prefix + language['source_dir'] + '/' + public
+            if source in files:
+                return source
+    return prefix + public
+
+
+def preserve_language_styles(repository, parent, prefix, files, locales, removed, fallback, old_languages, site_urls, root_language):
+    """Move dependencies out of deleted locales, keeping each surviving sheet's own rules."""
+    changes = {}
+    origins = {}
+    pending = [(path, path) for path, item in files.items() if path.startswith(prefix)
+               and item['type'] == 'blob' and path.lower().endswith('.css')
+               and path[len(prefix):].partition('/')[0] not in removed]
+    root_removed = any(old_languages[code]['public_path'] == '/' for code in removed)
+    stylesheet = 'assets/styles/website.css'
+    for code in locales:
+        target = f'{prefix}{code}/{stylesheet}'
+        source = f'{prefix}{fallback}/{stylesheet}'
+        if target not in files and prefix + stylesheet not in files and fallback in removed and source in files:
+            pending.append((source, target))
+
+    def local_copy(source, target, sheet):
+        item = files.get(source, {})
+        if item.get('mode') not in ('100644', '100755') or item.get('type') != 'blob':
+            raise LanguageStylesheetError(sheet)
+        if target in origins:
+            previous = origins[target]
+            if previous != source and (files[previous]['sha'] != item['sha'] or source.lower().endswith('.css')):
+                raise LanguageAssetConflict(previous, source, sheet)
+            return
+        for directory in PurePosixPath(target).parents:
+            if files.get(str(directory), {}).get('type', 'tree') != 'tree':
+                raise LanguageAssetConflict(source, str(directory), sheet)
+        css = source.lower().endswith('.css')
+        existing = files.get(target)
+        root_prefix = f'{prefix}{root_language}/'
+        if existing is None and root_language and target.startswith(root_prefix):
+            existing = files.get(prefix + target[len(root_prefix):])
+        if existing:
+            if existing.get('mode') not in ('100644', '100755'):
+                raise LanguageAssetConflict(source, existing['path'], sheet)
+            # Keep the surviving language's file and point its stylesheet at it.
+            return
+        origins[target] = source
+        if css:
+            pending.append((source, target))
+        else:
+            changes[target] = entry(target, item['sha'], item['mode'])
+
+    while pending:
+        src, dst = pending.pop()
+        locale = dst[len(prefix):].split('/', 1)[0]
+        try:
+            data = repository.read(src, parent)
+            if files[src]['mode'] not in ('100644', '100755') or len(data) != files[src].get('size', len(data)):
+                raise LanguageStylesheetError(src)
+            css = data.decode('utf-8')
+        except UnicodeDecodeError:
+            raise LanguageStylesheetError(src) from None
+        # Only inspect sheets which move or could refer to a deleted locale.
+        if src == dst and not (root_removed and '/' in unquote(css)) and not any(code + '/' in unquote(css) for code in removed) and '\\' not in css:
+            continue
+        if re.search(r'(?:url\(|@import\s+)[^;)\n]*\\|(?:-webkit-)?image-set\s*\(', css, re.I):
+            raise LanguageStylesheetError(src)
+
+        def rewrite(match):
+            group = match.lastgroup
+            url = match[group] if group else None
+            if not url:
+                # A path in an unfamiliar CSS function cannot be safely relocated.
+                literal = match[0]
+                if literal.startswith(('"', "'")):
+                    path = unquote(literal[1:-1]).split('?', 1)[0].split('#', 1)[0]
+                    if (any(code + '/' in path for code in removed)
+                            or src != dst and PurePosixPath(path).suffix.lower() in CSS_MEDIA_SUFFIXES | {'.css'}):
+                        raise LanguageStylesheetError(src)
+                return literal
+            try:
+                parsed = urlsplit(url.strip())
+            except ValueError:
+                raise LanguageStylesheetError(src) from None
+            if not parsed.path:
+                return match[0]
+            path = unquote(parsed.path)
+            absolute = path.startswith('/') or parsed.scheme or parsed.netloc
+            if absolute:
+                source = public_asset_source(parsed, prefix, files, old_languages, site_urls)
+                if source is None:
+                    return match[0]
+            else:
+                source = posixpath.normpath(posixpath.join(posixpath.dirname(src), path))
+            owner, _, relative = source.removeprefix(prefix).partition('/')
+            if owner not in removed:
+                return match[0]
+            if locale not in locales:
+                raise LanguageStylesheetError(src)
+            suffix = PurePosixPath(relative).suffix.lower()
+            if suffix == '.css':
+                # A separate stylesheet preserves @import order, media conditions and custom rules.
+                relative = str(PurePosixPath(relative).with_suffix(f'.{owner}.css'))
+            elif suffix not in CSS_MEDIA_SUFFIXES:
+                raise LanguageStylesheetError(src)
+            target = f'{prefix}{locale}/{relative}'
+            local_copy(source, target, src)
+            if not absolute and posixpath.normpath(posixpath.join(posixpath.dirname(dst), path)) == target:
+                return match[0]
+            new_path = posixpath.relpath(target, posixpath.dirname(dst))
+            start = match.start(group) - match.start()
+            link = parsed._replace(scheme='', netloc='', path=quote(new_path, safe='/.-_')).geturl()
+            return match[0][:start] + link + match[0][start + len(url):]
+
+        updated = CSS_LINK.sub(rewrite, css)
+        if updated != css or src != dst:
+            sha = repository.blob(updated.encode()) if updated != css else files[src]['sha']
+            changes[dst] = entry(dst, sha, files[src]['mode'])
+    return changes
+
+
+def publishable_seed_assets(repository, parent, prefix, source_dir, assets):
+    if not assets:
+        return {}
+    # GitBook applies these site-root rules in order, including negated patterns.
+    rules = [b'.git/\n.DS_Store\nnode_modules\n_book\n_layouts']
+    for filename in ('.ignore', '.gitignore', '.bookignore'):
+        content = repository.read(prefix + filename, parent, optional=True)
+        if content:
+            # GitBook 3 treats [ and ? literally. Escape them for Git while
+            # leaving existing escape pairs and wildcard/negation rules intact.
+            content = re.sub(rb'\\.|[\[?]', lambda m: b'\\' + m[0] if len(m[0]) == 1 else m[0], content)
+            rules.append(content)
+    paths = {name: (source_dir + name).encode('utf-8') for name in assets}
+    # Match all original paths in one call. No source files need to be downloaded.
+    with tempfile.TemporaryDirectory() as directory:
+        subprocess.run(['git', 'init', '--quiet', '--template=', directory], check=True)
+        (Path(directory) / '.gitignore').write_bytes(b'\n'.join(rules) + b'\n')
+        result = subprocess.run(
+            ['git', '-c', 'core.ignoreCase=true', '-c', 'core.excludesFile=/dev/null',
+             'check-ignore', '--no-index', '--stdin', '-z'],
+            cwd=directory, input=b'\0'.join(paths.values()) + b'\0', stdout=subprocess.PIPE)
+        if result.returncode != 1:  # 1 means no paths matched.
+            result.check_returncode()
+    excluded = set(result.stdout.split(b'\0'))
+    return {name: asset for name, asset in assets.items() if paths[name] not in excluded}
+
+
+def localize_assets(repository, parent, base_dir, entries, locales, existing, primary, root_language, *, upgrade, removed=(), site_urls=()):
+    """Seed newly added locales and preserve dependencies when a locale is removed."""
+    scopes = {code: {} for code in ('', primary, *locales, *removed)}
     files = {}
     prefix = base_dir.rstrip('/') + '/' if base_dir else ''
 
@@ -842,31 +1095,18 @@ def localize_assets(repository, parent, base_dir, entries, locales, existing, pr
     for item in entries.values():
         add_asset(item)
 
+    if removed:
+        preserved = preserve_language_styles(repository, parent, prefix, files, locales, removed, primary, existing, site_urls, root_language)
+        entries.update(preserved)
+        for item in preserved.values():
+            add_asset(item)
+
     shared = scopes['']
     stylesheet = 'assets/styles/website.css'
-    standard = (stylesheet, 'assets/logo.png', 'assets/favicon.ico', 'assets/apple-touch-icon.png')
-    style_sources = {}
-    for code in locales:
-        if stylesheet not in scopes[code]:
-            inherited = '' if stylesheet in shared else primary
-            if stylesheet in scopes[inherited]:
-                style_sources[code] = inherited
-        elif code != primary:
-            target = f'{code}/{stylesheet}'
-            content = repository.read(prefix + target, parent, optional=True)
-            for source in ('', primary):
-                relative = posixpath.relpath(posixpath.join(source, stylesheet), posixpath.dirname(target))
-                if content == f'@import url("{relative}");\n'.encode():
-                    inherited = source if stylesheet in scopes[source] else primary
-                    if stylesheet not in scopes[inherited]:
-                        raise ValueError(f'Could not find the stylesheet used by {target}.')
-                    style_sources[code] = inherited
-                    break
-
-    # A copied stylesheet keeps its bytes and its direct, relative image and font references.
-    media_sources = set(style_sources.values())
-    if root_language and stylesheet in shared:
-        media_sources.add('')
+    new_locales = [code for code in locales if code not in existing]
+    if not new_locales:
+        return
+    media_sources = {'', primary}
     for source in media_sources:
         source_dir = prefix + (source + '/' if source else '')
         css = repository.read(prefix + stylesheet if upgrade else source_dir + stylesheet, parent, optional=True) or b''
@@ -886,50 +1126,35 @@ def localize_assets(repository, parent, base_dir, entries, locales, existing, pr
                 if asset and asset['type'] == 'blob' and asset['mode'] in ('100644', '100755'):
                     assets[name] = asset
 
-    for code in locales:
+    inherited = publishable_seed_assets(repository, parent, prefix, '' if upgrade else primary + '/',
+                                       scopes[primary] if primary not in removed else {})
+    for code in new_locales:
         assets = scopes[code]
-        fallback = scopes[primary]
-        copies = fallback if code not in existing else {name: fallback[name] for name in standard if name in fallback}
-        copies = {**copies, **shared}
-        kept = {**copies, **assets}
-        if code in style_sources:
-            inherited = scopes[style_sources[code]]
-            kept = {**copies, **inherited, **assets, stylesheet: inherited[stylesheet]}
+        # Shared files inherit their original publish exclusions at build time.
+        kept = {**inherited, **assets}
 
         for name, asset in kept.items():
             for directory in PurePosixPath(name).parents:
                 if directory.as_posix() in kept:
-                    raise ValueError(f'The language asset {code}/{name} conflicts with a file.')
+                    raise LanguageAssetConflict(asset['path'], kept[directory.as_posix()]['path'])
+            if name in shared and name not in assets and code == root_language:
+                # The build already supplies this shared asset.
+                continue
             if assets.get(name) != asset:
                 target = f'{prefix}{code}/{name}'
                 if target in files and name not in assets:
-                    raise ValueError(f'The language asset {target} is already occupied.')
+                    raise LanguageAssetConflict(asset['path'], target)
                 for directory in PurePosixPath(target).parents:
                     existing_item = files.get(directory.as_posix())
                     if existing_item and existing_item['type'] != 'tree':
-                        raise ValueError(f'The language asset {target} conflicts with {directory}.')
+                        raise LanguageAssetConflict(asset['path'], str(directory))
                 entries[target] = entry(target, asset['sha'], asset['mode'])
         scopes[code] = kept
-
-    # Older sites that still publish all locales under prefixes can reference root assets.
-    if not root_language:
-        return
-    for name, asset in shared.items():
-        copies = [scopes[code].get(name) for code in locales]
-        if any(copy and (copy['sha'], copy['mode']) == (asset['sha'], asset['mode']) for copy in copies):
-            target = prefix + name
-            entries[target] = entry(target, None, asset['mode'])
-        elif name in scopes[root_language]:
-            raise ValueError(f'The root asset {name} conflicts with {root_language}/{name}.')
-    public_assets = scopes[root_language].keys() | {name for name in shared if prefix + name not in entries}
-    for name in public_assets:
-        if any(directory.as_posix() in public_assets for directory in PurePosixPath(name).parents):
-            raise ValueError(f'The public asset {name} conflicts with a file.')
 
 
 def sync(repository, branch, base_dir, parent, current, site, transform, image_bytes,
          template_ref='master', before_publish=None, upgrade_head='', previous=None, manifest=None,
-         layout_path='site-layout.json', publish_parent=False):
+         layout_path='site-layout.json', publish_parent=False, delete_languages=(), bound_site_urls=()):
     def path(relative):
         return posixpath.join(base_dir, relative)
 
@@ -950,7 +1175,15 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     enabled_languages = {primary, *settings['overrides']}
     root_language = current_root
     entries = legacy_upgrade_entries(repository, parent, primary, branch, template_ref) if upgrade else {}
-    if current_languages.keys() - enabled_languages:
+    removed = current_languages.keys() - enabled_languages
+    if removed and removed.issubset(delete_languages):
+        for code in removed:
+            # Validated layouts give each locale exactly one top-level source directory.
+            name = path(code)
+            entries[name] = {'path': name, 'mode': '040000', 'type': 'tree', 'sha': None}
+        if current_root in removed or current['default_language'] != settings['default_language']:
+            root_language = settings['default_language']
+    elif removed:
         if (site.get('site_language_seed_pending') != 'on' or primary not in LANGUAGES or primary == 'zh-hans'
                 or current_root not in ('', 'zh-hans') or current_languages.keys() != {'zh-hans'}):
             raise ValueError('Existing site languages cannot be removed.')
@@ -974,9 +1207,25 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             and current['default_language'] == settings['default_language']):
         layout = current
 
-    if upgrade or root_language != current_root or current_languages.keys() != layout['languages'].keys():
+    original = repository.json(path('book.json'), parent)
+    if upgrade or current_languages.keys() != layout['languages'].keys():
+        deleted = removed.intersection(delete_languages)
+        asset_source = primary
+        if deleted:
+            if original.get('language') in deleted:
+                asset_source = original['language']
+            elif primary not in current_languages:
+                asset_source = current['default_language']
+        site_urls = []
+        if deleted:
+            canonical = original.get('pluginsConfig', {}).get('canonical-link', {}).get('baseURL')
+            for value in (site.get('site_url'), site.get('custom_site_url'), canonical or site.get('canonical_link'), *bound_site_urls):
+                if value:
+                    base = urlsplit(value)
+                    if base.scheme in ('http', 'https') and base.netloc:
+                        site_urls.append(base)
         localize_assets(repository, parent, base_dir, entries, layout['languages'],
-                        current_languages, primary, root_language, upgrade=upgrade)
+                        current_languages, asset_source, root_language, upgrade=upgrade, removed=deleted, site_urls=site_urls)
 
     def put(relative, content):
         name = path(relative)
@@ -986,7 +1235,6 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     def put_json(relative, value):
         put(relative, json_bytes(value))
 
-    original = repository.json(path('book.json'), parent)
     state = book_sync_state(site)
     previous = previous or {}
     if current and manifest and manifest.get('patch_level') == PATCH_LEVEL:
@@ -995,6 +1243,8 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             baseline = book_sync_state({**site, 'site_languages': {'overrides': existing}})
             previous = {**{code: baseline[code] for code in existing}, **previous}
     primary_changes = changed_fields(state, previous, primary)
+    if removed and removed.issubset(delete_languages) and original.get('language') != primary:
+        primary_changes.update((*COPY_FIELDS, 'language'))
     common = transform(dict(site), original, primary_changes)
     plugin_key = site_plugin_key(original)
     if not plugin_key and (manifest is None or site.get('site_template') != 'seenical' or upgrade):
