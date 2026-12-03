@@ -680,10 +680,17 @@ def language_options(layout, language):
     return [{'value': '/' if code == root else f'/{code}/', 'text': LANGUAGES[code]} for code in order]
 
 
+def publication_language(record, fallback):
+    language = record.get('publish_language')
+    if language and language != 'auto':
+        return language
+    return record.get('article_language') or fallback
+
+
 def release_language(layout, run, primary):
     if not layout or layout.get('version') != 2:
         return ''
-    code = run.get('article_language') or primary
+    code = publication_language(run, primary)
     if code not in LANGUAGES or code not in layout['languages']:
         raise ValueError(f'The article language {code} is not enabled on the site. Add it in site settings.')
     return code

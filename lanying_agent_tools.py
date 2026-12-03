@@ -79,6 +79,7 @@ PLAN_CHANGE_PROPERTIES = {
     'chatbot_id': {'type': 'string'},
     'prompt': {'type': 'string'}, 'article_prompt': {'type': 'string'},
     'article_language': {'type': 'string', 'enum': ['auto', *LANGUAGES]},
+    'publish_language': {'type': 'string', 'enum': ['auto', *LANGUAGES], 'description': 'Target site language edition for publishing; preserves the article text.'},
     'keywords': {'type': 'string'},
     'word_count_min': {'type': 'integer'}, 'word_count_max': {'type': 'integer'},
     'image_count': {'type': 'integer'}, 'article_count': {'type': 'integer'},
@@ -893,6 +894,8 @@ def _plan_create(app_id, arguments, request_info):
         return {'result': 'error', 'message': 'article_prompt is too long'}
     if str(arguments.get('article_language', 'auto')) not in lanying_grow_ai.ARTICLE_LANGUAGE_VALUES:
         return {'result': 'error', 'message': 'article_language has an invalid value'}
+    if str(arguments.get('publish_language', 'auto')) not in lanying_grow_ai.ARTICLE_LANGUAGE_VALUES:
+        return {'result': 'error', 'message': 'publish_language has an invalid value'}
     if str(arguments.get('cycle_type', 'none')) not in ['none', 'cycle']:
         return {'result': 'error', 'message': 'cycle_type has an invalid value'}
     if len(site_ids) > 5 or any(
@@ -908,6 +911,7 @@ def _plan_create(app_id, arguments, request_info):
         article_prompt=str(arguments.get('article_prompt', '')),
         article_language=str(arguments.get('article_language', 'auto')),
         conversation_language=(request_info.get('workspace_context') or {}).get('content_language'),
+        publish_language=arguments.get('publish_language'),
         keywords=str(arguments.get('keywords', '')),
         word_count_min=int(arguments.get('word_count_min', 800)),
         word_count_max=int(arguments.get('word_count_max', 1200)),

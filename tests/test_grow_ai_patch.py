@@ -168,6 +168,19 @@ class GrowAIPatchTest(unittest.TestCase):
                 self.assertEqual('auto', setting.article_language)
             read_site.assert_not_called()
 
+    def test_publication_language_is_independent_of_generation_and_controls_readiness(self):
+        grow = self.module
+        setting = grow._task_setting_from_info('app', dict(task(), site_id_list=['1'], auto_deploy='on',
+                                                           article_language='zh-hans', publish_language='ja'))
+        stored = setting.to_hmset_fields()
+        self.assertEqual('zh-hans', grow.resolve_article_language(stored, []))
+        self.assertEqual('ja', stored['publish_language'])
+        with mock.patch.object(grow, 'get_site', return_value={'language': 'en', 'site_ready_languages': ['ja']}):
+            self.assertIsNone(grow.prepare_seenical_loop_language(setting))
+        with mock.patch.object(grow, 'get_site', return_value={'language': 'zh-hans', 'site_ready_languages': ['zh-hans']}):
+            self.assertEqual('error', grow.prepare_seenical_loop_language(setting)['result'])
+        self.assertEqual('error', grow._normalize_task_patch({'publish_language': 'bad'})['result'])
+
     def test_self_managed_loop_auto_publish_uses_configured_site_languages(self):
         grow = self.module
         site = {'create_time': '1', 'type': 'gitbook', 'github_url': 'https://github.com/owner/docs',
@@ -1057,7 +1070,9 @@ class GrowAIPatchTest(unittest.TestCase):
         url = 'https://github.com/org/site'
         site = {'site_id': 58, 'language': 'zh-hans', 'max_latest_num': 5, 'site_template': 'seenical',
                 'github_hosting': 'on', 'github_url': url, 'github_hosting_url': url}
-        run = {'status': 'success', 'task_id': 'task', 'zip_file': 'result.zip', 'article_language': 'en'}
+        site['site_ready_languages'] = ['zh-hans', 'en']
+        run = {'status': 'success', 'task_id': 'task', 'zip_file': 'result.zip',
+               'article_language': 'zh-hans', 'publish_language': 'en'}
         redis = mock.MagicMock()
         redis.lock.side_effect = lambda *args, **kwargs: nullcontext()
         repo = mock.Mock()
@@ -1129,7 +1144,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 self.assertEqual(mode == 'pull_request', '/pulls' in posted)
             # Language-less batches keep their original language even after the primary changes.
             site.update(language='zh-hans', legacy_article_language='en')
-            del run['article_language']
+            del run['article_language'], run['publish_language']
             result = grow.do_deploy_task_run_internal('app', 'run', False)
             self.assertEqual('ok', result['result'])
             entries = next(c.kwargs['json']['tree'] for c in reversed(github.post.call_args_list)
@@ -2199,7 +2214,7 @@ class GrowAIPatchTest(unittest.TestCase):
         materials.enqueue.assert_called_once_with('app')
 
     def test_run_snapshots_input_and_acquires_materials_before_queueing(self):
-        current = dict(task(), reference_document_ids=['1-1'])
+        current = dict(task(), reference_document_ids=['1-1'], article_language='zh-hans', publish_language='ja')
         redis = mock.Mock()
         events = []
         def acquire(*args, **kwargs):
@@ -2234,6 +2249,9 @@ class GrowAIPatchTest(unittest.TestCase):
             run.update(call.args[1])
         self.assertEqual([], json.loads(run['auto_upgrade_site_ids']))
         snapshot = json.loads(run['material_input_snapshot'])
+        current['publish_language'] = 'en'
+        self.assertEqual('zh-hans', run['article_language'])
+        self.assertEqual('ja', self.module.site_languages.publication_language(run, 'en'))
         current['article_prompt'] = 'Changed after enqueue'
         current['reference_document_ids'].clear()
         current['title_reuse'] = 'off'

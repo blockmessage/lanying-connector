@@ -126,6 +126,9 @@ def create_task():
     note = str(data.get('note', prompt))
     article_prompt = str(data.get('article_prompt', ''))
     article_language = str(data.get('article_language', 'auto'))
+    publish_language = data.get('publish_language')
+    if 'publish_language' in data and (not isinstance(publish_language, str) or publish_language not in lanying_grow_ai.ARTICLE_LANGUAGE_VALUES):
+        return make_response({'code': 400, 'message': 'invalid publish_language'})
     conversation_language = data.get('conversation_language')
     if 'conversation_language' in data and (not isinstance(conversation_language, str) or conversation_language not in lanying_grow_ai.ARTICLE_LANGUAGE_VALUES):
         return make_response({'code': 400, 'message': 'invalid conversation_language'})
@@ -164,6 +167,7 @@ def create_task():
         name = name,
         reference_document_ids = data.get('reference_document_ids'),
         conversation_language = conversation_language,
+        publish_language = publish_language,
         note = note,
         chatbot_id = chatbot_id,
         prompt = prompt,
@@ -224,7 +228,7 @@ def configure_task():
         'commit_type', 'embedding_condition'
     }
     if (not legacy_required.issubset(data) or 'reference_document_ids' in data
-            or 'expected_article_prompt' in data or 'conversation_language' in data):
+            or 'expected_article_prompt' in data or 'conversation_language' in data or 'publish_language' in data):
         changes = {
             key: value for key, value in data.items()
             if key not in ['app_id', 'task_id', 'expected_article_prompt']
@@ -285,6 +289,7 @@ def configure_task():
         prompt = prompt,
         article_prompt = article_prompt,
         article_language = article_language,
+        publish_language = (task or {}).get('publish_language'),
         keywords = keywords,
         word_count_min = word_count_min,
         word_count_max = word_count_max,

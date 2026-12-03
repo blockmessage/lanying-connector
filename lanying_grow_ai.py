@@ -49,10 +49,11 @@ SITE_LANGUAGE_SYNC_REQUEUE_SECONDS = 300
 
 
 class TaskSetting:
-    def __init__(self, app_id, name, note, chatbot_id, prompt, keywords, word_count_min, word_count_max, image_count, article_count, cycle_type, cycle_interval, file_list, deploy, title_reuse, site_id_list, target_dir, commit_type, target_summary_dir, embedding_condition, auto_deploy, article_prompt='', article_language='auto', reference_document_ids=None, conversation_language=None):
+    def __init__(self, app_id, name, note, chatbot_id, prompt, keywords, word_count_min, word_count_max, image_count, article_count, cycle_type, cycle_interval, file_list, deploy, title_reuse, site_id_list, target_dir, commit_type, target_summary_dir, embedding_condition, auto_deploy, article_prompt='', article_language='auto', reference_document_ids=None, conversation_language=None, publish_language=None):
         self.app_id = app_id
         self.reference_document_ids = reference_document_ids
         self.conversation_language = conversation_language
+        self.publish_language = publish_language
         self.name = name
         self.note = note
         self.chatbot_id = chatbot_id
@@ -85,6 +86,7 @@ class TaskSetting:
             'prompt': self.prompt,
             'article_prompt': self.article_prompt,
             'article_language': self.article_language,
+            **({'publish_language': self.publish_language} if self.publish_language is not None else {}),
             **({'conversation_language': self.conversation_language} if self.conversation_language is not None else {}),
             'article_language_scoped': 'on',
             'keywords': self.keywords,
@@ -388,7 +390,8 @@ def prepare_seenical_loop_language(setting, previous=None):
     check_publish = setting.auto_deploy == 'on' and (
         previous is None or previous.get('auto_deploy') != 'on'
         or previous.get('site_id_list', []) != setting.site_id_list
-        or (previous.get('article_language') or 'auto') != setting.article_language)
+        or site_languages.publication_language(previous, 'auto')
+        != site_languages.publication_language({'publish_language': setting.publish_language}, setting.article_language))
     if not freeze and not check_publish:
         return
     sites = [get_site(setting.app_id, site_id) for site_id in setting.site_id_list]
@@ -398,7 +401,8 @@ def prepare_seenical_loop_language(setting, previous=None):
         setting.article_language = next((lang for lang in (setting.conversation_language, default)
                                          if lang in site_languages.LANGUAGES), 'zh-hans')
     if check_publish:
-        language = resolve_article_language({'article_language': setting.article_language}, [primary])
+        article_language = resolve_article_language({'article_language': setting.article_language}, [primary])
+        language = site_languages.publication_language({'publish_language': setting.publish_language}, article_language)
         if any(not site for site in sites):
             return {'result': 'error', 'message': 'site_id_list contains an invalid site'}
         if not sites or any(language not in site['site_ready_languages'] for site in sites):
@@ -418,6 +422,8 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
         error = prepare_seenical_loop_language(task_setting)
         if error:
             return error
+        if task_setting.site_id_list and task_setting.publish_language is None:
+            task_setting.publish_language = task_setting.article_language
     set_admin_token(app_id)
     task_id = generate_task_id()
     result = handle_task_file_list(app_id, task_id, task_setting.file_list)
@@ -580,6 +586,7 @@ TASK_PATCH_JSON_FIELDS = {
 TASK_PATCH_ENUM_FIELDS = {
     'article_language': ARTICLE_LANGUAGE_VALUES,
     'conversation_language': ARTICLE_LANGUAGE_VALUES,
+    'publish_language': ARTICLE_LANGUAGE_VALUES,
     'cycle_type': {'none', 'cycle'},
     'title_reuse': {'on', 'off'},
     'auto_deploy': {'on', 'off'},
@@ -613,6 +620,7 @@ def _task_setting_from_info(app_id, task_info):
         article_prompt=str(task_info.get('article_prompt', '')),
         article_language=str(task_info.get('article_language', 'auto')),
         conversation_language=task_info.get('conversation_language'),
+        publish_language=task_info.get('publish_language'),
         keywords=str(task_info.get('keywords', '')),
         word_count_min=int(task_info.get('word_count_min', 0)),
         word_count_max=int(task_info.get('word_count_max', 0)),
@@ -896,6 +904,7 @@ def rollback_task_revision(app_id, task_id, revision, expected_revision=None, re
     if snapshot is None:
         return {'result': 'error', 'message': 'task revision snapshot not found'}
     changes = {field: snapshot[field] for field in TASK_PATCH_FIELDS if field in snapshot}
+    changes.setdefault('publish_language', 'auto')
     schedule = snapshot.get('schedule', 'off')
     if schedule not in ['on', 'off']:
         schedule = 'off'
@@ -1571,6 +1580,8 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False):
             'article_count': article_count,
             'cycle_type': cycle_type,
             'article_language': article_language,
+            **({'publish_language': task_info['publish_language']}
+               if task_info.get('publish_language') in site_languages.LANGUAGES else {}),
             'article_language_scoped': task_info.get('article_language_scoped', 'off'),
             'article_title_legacy_language': task_info.get('article_title_legacy_language', ''),
             'notification_attempt': 1,
@@ -2334,9 +2345,11 @@ def checked_publication_site(app_id, site, run):
     latest = get_site(app_id, site['site_id'])
     if not latest or latest.get('github_url') != site['github_url'] or not is_standard_hosted_site(latest):
         raise ValueError('The publication site changed. Reload the site before publishing.')
-    code = run.get('article_language') or latest.get('legacy_article_language') or latest['language']
+    code = site_languages.publication_language(run, latest.get('legacy_article_language') or latest['language'])
     if code in latest.get('site_languages_pending_deletions', []):
         raise ValueError(f'The site language {code} is being deleted. Add it again before publishing in it.')
+    if run.get('publish_language') and code not in latest['site_ready_languages']:
+        raise ValueError(f'The site language {code} is not ready for publishing. Check the site language settings.')
     settings = latest.get('site_languages')
     if (settings and latest.get('site_languages_enabled') == 'on' and code != latest['language']
             and code not in settings['overrides']):
@@ -2396,6 +2409,9 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         elapsed = time.perf_counter() - lock_start_time
         logging.info(f"get lock {lock_key} after {elapsed:.3f} seconds")
         managed_site = is_standard_hosted_site(site)
+        explicit_destination = task_run.get('publish_language')
+        if not managed_site and explicit_destination and explicit_destination not in site.get('site_ready_languages', []):
+            return {'result': 'error', 'message': f'The site language {explicit_destination} is not enabled on the site. Add it in site settings.', 'retry': False}
         if managed_site:
             try:
                 site = checked_publication_site(app_id, site, task_run)
@@ -2453,18 +2469,20 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                 language = site_languages.release_language(layout, task_run, legacy_language)
                 if language and language == layout.get('legacy_root_language'):
                     reserved_directories = layout['languages']
-                article_language = task_run.get('article_language') or legacy_language
-                if not layout and article_language != site['language']:
+                publish_language = site_languages.publication_language(task_run, legacy_language)
+                if not language and publish_language != site['language']:
                     requested = (site.get('site_languages') or {}).get('overrides', {})
-                    if (article_language in requested
+                    if (publish_language in requested
                             and site.get('site_languages_sync_status') in ('queued', 'failed')):
                         raise ValueError('Finish synchronizing the site language before publishing in it.')
                     if repository.has_open_upgrade(site, base_branch):
                         raise ValueError('Merge the site language upgrade before publishing articles in this language.')
-                    if article_language in ('zh-hant', 'ja'):
-                        raise ValueError(f'The article language {article_language} is not enabled on the site. Add it in site settings.')
+                    if task_run.get('publish_language') or publish_language in ('zh-hant', 'ja'):
+                        raise ValueError(f'The site language {publish_language} is not enabled on the site. Add it in site settings.')
             except (ValueError, requests.RequestException) as error:
                 return {'result': 'error', 'message': str(error), 'retry': False}
+        if not managed_site and explicit_destination and explicit_destination != (site.get('language') or 'zh-hans'):
+            language = explicit_destination
         abs_base_dir, base_dir = parse_dir(site.get('github_base_dir', '/'), '/')
         def publication_directory(directory):
             if not language:

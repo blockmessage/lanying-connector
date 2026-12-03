@@ -627,6 +627,7 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual('/en/', layout['languages']['en']['public_path'])
         self.assertEqual('zh-hans', languages.release_language(layout, {'article_language': 'zh-hans'}, 'zh-hans'))
         self.assertEqual('zh-hans', languages.release_language(layout, {}, 'zh-hans'))
+        self.assertEqual('en', languages.release_language(layout, {'article_language': 'zh-hans', 'publish_language': 'en'}, 'zh-hans'))
 
     def test_switch_default_language_reassigns_both_paths_and_preserves_source(self):
         settings = {'default_language': 'zh-hans', 'overrides': {'en': {}}}
