@@ -4,6 +4,7 @@ import os
 import sys
 import types
 import unittest
+from contextlib import ExitStack
 from unittest import mock
 
 
@@ -189,6 +190,49 @@ class VendorProtocolContractTests(unittest.TestCase):
         _install_fake_anthropic_if_needed()
         _install_fake_zhipuai_if_needed()
         _install_fake_etcd3_if_needed()
+
+    def test_chat_adapters_preserve_missing_usage_and_reported_counts(self):
+        vendors = ('openai', 'azure', 'aliyun', 'wanjie', 'siliconflow', 'moonshot',
+                   'ppinfra', 'volcengine', 'deepseek', 'minimax', 'baidu')
+        missing = object()
+        zero = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+        actual = {'prompt_tokens': 4000, 'completion_tokens': 96, 'total_tokens': 4096}
+        for vendor in vendors:
+            m = importlib.import_module('lanying_vendor_' + vendor)
+            for usage in (missing, None, {}, zero, actual):
+                with self.subTest(vendor=vendor, usage=usage), ExitStack() as stack:
+                    payload = {'choices': [{'message': {'content': '收到'}, 'finish_reason': 'stop'}],
+                               'result': '收到', 'reply': '收到'}
+                    if usage is not missing:
+                        payload['usage'] = usage
+                    stack.enter_context(mock.patch.object(m.requests, 'request',
+                        return_value=_FakeResponse(200, payload)))
+                    if vendor == 'baidu':
+                        stack.enter_context(mock.patch.object(m, 'get_access_token', return_value='offline-token'))
+                    result = m.chat({'api_key': 'offline-key', 'secret_key': 'offline-secret',
+                                     'api_group_id': 'group', 'bot_name': 'bot', 'user_name': 'user'},
+                                    {'model': 'gpt-5-mini', 'messages': [], 'stream': False},
+                                    {'url': 'https://example.com/model', 'api_type': 'openai', 'function_call': True})
+                    self.assertEqual('ok', result['result'])
+                    self.assertEqual(usage if usage is zero or usage is actual else None, result['usage'])
+
+    def test_embedding_adapters_preserve_missing_usage(self):
+        actual = {'prompt_tokens': 40, 'completion_tokens': 0, 'total_tokens': 40}
+        for vendor in ('openai', 'azure', 'minimax', 'baidu'):
+            m = importlib.import_module('lanying_vendor_' + vendor)
+            for usage in (None, {}, actual):
+                with self.subTest(vendor=vendor, usage=usage), ExitStack() as stack:
+                    payload = {'data': [{'embedding': [0.1]}], 'vectors': [[0.1]], 'usage': usage}
+                    response = _FakeResponse(200, payload)
+                    stack.enter_context(mock.patch.object(m.requests, 'request', return_value=response))
+                    stack.enter_context(mock.patch.object(m.requests, 'post', return_value=response))
+                    if vendor == 'baidu':
+                        stack.enter_context(mock.patch.object(m, 'get_access_token', return_value='offline-token'))
+                    result = m.embedding({'api_key': 'offline-key', 'secret_key': 'offline-secret',
+                                          'api_group_id': 'group'}, 'embedding-model', '正文',
+                                         {'api_type': 'openai'})
+                    self.assertEqual('ok', result['result'])
+                    self.assertEqual(actual if usage is actual else None, result['usage'])
 
     def test_baidu_chat_returns_tool_calls_contract(self):
         m = importlib.import_module('lanying_vendor_baidu')

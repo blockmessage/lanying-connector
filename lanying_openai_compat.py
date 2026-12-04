@@ -94,28 +94,32 @@ def _ensure_content(value):
     return str(value)
 
 
-def normalize_usage(usage):
+def reported_usage(usage):
     if not isinstance(usage, dict):
-        return usage
-    prompt_tokens = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
-    total_tokens = usage.get("total_tokens")
-    if prompt_tokens is None and "input_tokens" in usage:
-        prompt_tokens = usage.get("input_tokens", 0)
-    if completion_tokens is None and "output_tokens" in usage:
-        completion_tokens = usage.get("output_tokens", 0)
-    if total_tokens is None:
-        try:
-            total_tokens = int(prompt_tokens or 0) + int(completion_tokens or 0)
-        except Exception:
-            total_tokens = usage.get("total_tokens", 0)
-    if prompt_tokens is None and completion_tokens is None and total_tokens is None:
-        return usage
-    return {
-        "prompt_tokens": int(prompt_tokens or 0),
-        "completion_tokens": int(completion_tokens or 0),
-        "total_tokens": int(total_tokens or 0)
-    }
+        return None
+    counts = {}
+    for key, alias in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens"),
+                       ("total_tokens", "total_tokens")):
+        value = usage.get(key)
+        if value is None:
+            value = usage.get(alias)
+        if value is not None:
+            counts[key] = int(value)
+    return counts or None
+
+
+def normalize_usage(usage):
+    counts = reported_usage(usage)
+    if not counts:
+        return counts
+    # Derive missing counts only when the provider supplied enough information.
+    if "total_tokens" in counts:
+        for key, other in (("prompt_tokens", "completion_tokens"), ("completion_tokens", "prompt_tokens")):
+            if key not in counts and other in counts:
+                counts[key] = max(0, counts["total_tokens"] - counts[other])
+    elif "prompt_tokens" in counts and "completion_tokens" in counts:
+        counts["total_tokens"] = counts["prompt_tokens"] + counts["completion_tokens"]
+    return counts or None
 
 
 def normalize_tool_calls(tool_calls):

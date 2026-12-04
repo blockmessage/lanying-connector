@@ -343,11 +343,7 @@ def chat(prepare_info, preset, model_config):
                 'reply': res['result'],
                 'tool_calls': tool_calls,
                 'finish_reason': res.get('finish_reason', ''),
-                'usage': {
-                    'completion_tokens' : usage.get('completion_tokens',0),
-                    'prompt_tokens' : usage.get('prompt_tokens', 0),
-                    'total_tokens' : usage.get('total_tokens', 0)
-                }
+                'usage': lanying_openai_compat.normalize_usage(usage)
             }
     except Exception as e:
         logging.exception(e)
@@ -401,11 +397,7 @@ def embedding(prepare_info, model, text, model_config):
             'result': 'ok',
             'model': model,
             'embedding': embedding,
-            'usage': {
-                'completion_tokens' : usage.get('completion_tokens',0),
-                'prompt_tokens' : usage.get('prompt_tokens', 0),
-                'total_tokens' : usage.get('total_tokens', 0)
-            }
+            'usage': lanying_openai_compat.normalize_usage(usage)
         }
     except Exception as e:
         logging.exception(e)

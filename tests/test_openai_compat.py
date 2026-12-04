@@ -135,6 +135,13 @@ class OpenAICompatTests(unittest.TestCase):
         self.assertEqual(out["usage"]["completion_tokens"], 3)
         self.assertEqual(out["usage"]["total_tokens"], 13)
 
+    def test_missing_usage_is_distinct_from_reported_zero(self):
+        for usage in (None, {}, {'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None}):
+            with self.subTest(usage=usage):
+                self.assertIsNone(compat.normalize_usage(usage))
+        zero = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+        self.assertEqual(zero, compat.normalize_usage(zero))
+
     def test_extract_text_from_content(self):
         content = [
             {"type": "text", "text": "hello "},

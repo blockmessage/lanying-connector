@@ -83,7 +83,6 @@ imMessageExpireSeconds = expireSeconds
 presetNameExpireSeconds = 86400 * 3
 using_embedding_expire_seconds = 86400 * 3
 maxUserHistoryLen = 100
-MaxTotalTokens = 4000
 openclaw_group_active_expire_seconds = 7 * 24 * 3600
 openclaw_cold_start_history_max_messages = 12
 openclaw_cold_start_history_max_chars = 4096
@@ -3537,23 +3536,21 @@ def calc_functions_tokens_for_model(app_id, functions, model, vendor, model_conf
     return lanying_embedding.calc_functions_tokens(functions, model, vendor, app_id)
 
 
-def calcMessagesTokens(app_id, messages, model, vendor):
+def message_encoding(app_id, vendor, model):
     try:
-        encoding = lanying_vendor.encoding_for_model(app_id, vendor, model)
-        return 2 + sum(lanying_token_budget.count_message(
-            message, encoding, lanying_image.calculate_tokens) for message in messages)
-    except Exception as e:
-        logging.exception(e)
-        return MaxTotalTokens
+        return lanying_vendor.encoding_for_model(app_id, vendor, model)
+    except (LookupError, ValueError):
+        logging.info("using baseline tokenizer | vendor:%s, model:%s", vendor, model)
+        return tiktoken.get_encoding('cl100k_base')
+
+def calcMessagesTokens(app_id, messages, model, vendor):
+    encoding = message_encoding(app_id, vendor, model)
+    return 2 + sum(lanying_token_budget.count_message(
+        message, encoding, lanying_image.calculate_tokens) for message in messages)
 
 def calcMessageTokens(app_id, message, model, vendor):
-    try:
-        encoding = lanying_vendor.encoding_for_model(app_id, vendor, model)
-        return lanying_token_budget.count_message(
-            message, encoding, lanying_image.calculate_tokens)
-    except Exception as e:
-        logging.exception(e)
-        return MaxTotalTokens
+    return lanying_token_budget.count_message(
+        message, message_encoding(app_id, vendor, model), lanying_image.calculate_tokens)
 
 def get_preset_auth_info(config, vendor, model_config):
     if isinstance(vendor, str) and vendor.startswith('custom_vendor_'):
@@ -3677,51 +3674,60 @@ def add_message_quota_usage_log_internal(entry):
     except Exception as e:
         logging.exception(e)
 
-def build_fallback_usage_for_stat(app_id, preset, response, model_config):
-    model_type = model_config.get('type', '')
-    if model_type == 'chat':
-        vendor = model_config.get('vendor', '')
-        model = preset.get('model', '')
-        functions = lanying_openai_compat.get_tools_as_functions(preset)
-        prompt_tokens = calcMessagesTokens(app_id, preset.get('messages', []), model, vendor) + calc_functions_tokens_for_model(app_id, functions, model, vendor, model_config)
-        reply = ''
-        if isinstance(response, dict):
-            if 'reply' in response and isinstance(response.get('reply'), str):
-                reply = response.get('reply')
+def embedding_input_tokens(app_id, vendor, model, inputs):
+    if isinstance(inputs, list):
+        if not inputs or isinstance(inputs[0], int):
+            return len(inputs)
+        if isinstance(inputs[0], list):
+            return sum(len(ids) for ids in inputs)
+    else:
+        inputs = [inputs]
+    encoding = message_encoding(app_id, vendor, model)
+    return sum(len(encoding.encode(text, disallowed_special=())) for text in inputs)
+
+
+def estimate_output_usage(app_id, messages, model, vendor, usage, minimum=0):
+    count = max(minimum, sum(calcMessageTokens(app_id, message, model, vendor) for message in messages))
+    usage['completion_tokens'] = min(count, usage['total_tokens']) if 'total_tokens' in usage else count
+
+
+def build_fallback_usage_for_stat(app_id, preset, response, model_config, estimated_prompt_tokens=None):
+    usage = lanying_openai_compat.normalize_usage(response.get('usage')) or {}
+    model_type = model_config.get('type')
+    vendor = model_config.get('vendor', '')
+    model = preset.get('model', '')
+    total = usage.get('total_tokens')
+    if 'completion_tokens' not in usage:
+        if model_type == 'embedding' or total == 0:
+            usage['completion_tokens'] = 0
+        elif model_type == 'chat':
+            if response.get('choices'):
+                messages = [dict(choice['message'], role='assistant') for choice in response['choices']]
             else:
-                try:
-                    reply = str(response.get('choices', [{}])[0].get('message', {}).get('content', ''))
-                except Exception:
-                    reply = ''
-        completion_message = {'role': 'assistant', 'content': reply}
-        if isinstance(response, dict):
-            tool_message = response
-            if isinstance(response.get('choices'), list) and response['choices']:
-                tool_message = response['choices'][0].get('message', {})
-            if tool_message.get('tool_calls'):
-                completion_message['tool_calls'] = tool_message['tool_calls']
-            elif tool_message.get('function_call'):
-                completion_message['function_call'] = tool_message['function_call']
-        completion_tokens = calcMessageTokens(app_id, completion_message, model, vendor)
-        total_tokens = prompt_tokens + completion_tokens
-        return {
-            'completion_tokens': completion_tokens,
-            'prompt_tokens': prompt_tokens,
-            'total_tokens': total_tokens
-        }
-    if model_type == 'embedding':
-        model = preset.get('model', '')
-        vendor = model_config.get('vendor', '')
-        try:
-            prompt_tokens = len(lanying_vendor.encoding_for_model(app_id, vendor, model).encode(str(preset.get('input', '')), disallowed_special=()))
-        except Exception:
-            prompt_tokens = 0
-        return {
-            'completion_tokens': 0,
-            'prompt_tokens': prompt_tokens,
-            'total_tokens': prompt_tokens
-        }
-    return None
+                message = {'role': 'assistant', 'content': response.get('content') or response.get('reply') or ''}
+                for key in ('tool_calls', 'function_call'):
+                    if response.get(key):
+                        message[key] = response[key]
+                        break
+                messages = [message]
+            estimate_output_usage(app_id, messages, model, vendor, usage)
+        else:
+            return None
+    if 'prompt_tokens' not in usage:
+        if total is not None:
+            usage['prompt_tokens'] = max(0, total - usage['completion_tokens'])
+        elif estimated_prompt_tokens is not None:
+            usage['prompt_tokens'] = estimated_prompt_tokens
+        elif model_type == 'chat':
+            functions = lanying_openai_compat.get_tools_as_functions(preset)
+            usage['prompt_tokens'] = (calcMessagesTokens(app_id, preset.get('messages', []), model, vendor)
+                                      + calc_functions_tokens_for_model(app_id, functions, model, vendor, model_config))
+        elif model_type == 'embedding':
+            usage['prompt_tokens'] = embedding_input_tokens(app_id, vendor, model, preset.get('input', ''))
+        else:
+            return None
+    usage.setdefault('total_tokens', usage['prompt_tokens'] + usage['completion_tokens'])
+    return usage
 
 def add_message_statistic(app_id, config, preset, response, model_config):
     try:
@@ -3804,8 +3810,8 @@ def add_message_statistic(app_id, config, preset, response, model_config):
                 return
             usage = None
             if isinstance(response, dict) and isinstance(response.get('usage'), dict):
-                usage = response.get('usage')
-            if usage is None:
+                usage = lanying_openai_compat.normalize_usage(response['usage'])
+            if not usage or len(usage) < 3:
                 usage = build_fallback_usage_for_stat(app_id, preset, response, model_config)
                 if usage is not None:
                     logging.info(f"add_message_statistic fallback usage is used | app_id={app_id}, usage={usage}")
@@ -4305,7 +4311,9 @@ def calc_used_text_size(preset, response, model_config):
                     reply = ''
             text_size += text_byte_size(reply)
         elif model_config['type'] == "embedding":
-            text_size += text_byte_size(preset['input'])
+            inputs = preset['input']
+            texts = inputs if isinstance(inputs, list) else [inputs]
+            text_size += sum(text_byte_size(text) for text in texts if isinstance(text, str))
     except Exception as e:
         logging.exception("calc_used_text_size error:")
         logging.info(f"preset: {preset}, reponse: {response}, model_config: {model_config}")
@@ -5112,33 +5120,18 @@ def list_models_openai_api(request):
         }
     }
 
-def stream_lines_to_response(app_id, preset, reply, vendor, usage, stream_tool_calls=None):
-    usage_source = 'openai'
-    if 'total_tokens' in usage:
-        total_tokens = usage['total_tokens']
-        prompt_tokens = usage.get('prompt_tokens', 0)
-        completion_tokens = usage.get('completion_tokens', total_tokens - prompt_tokens)
-    else:
-        usage_source = 'local_estimate'
-        functions = lanying_openai_compat.get_tools_as_functions(preset)
-        prompt_tokens = calcMessagesTokens(app_id, preset.get('messages',[]), preset['model'], vendor) + calc_functions_tokens_for_model(app_id, functions, preset['model'], vendor)
-        completion_message = {'role': 'assistant', 'content': reply}
-        if stream_tool_calls:
-            completion_message['tool_calls'] = stream_tool_calls
-        completion_tokens = calcMessageTokens(app_id, completion_message, preset['model'], vendor)
-        total_tokens = prompt_tokens + completion_tokens
-        logging.info(f"stream_lines_to_response calc tokens self | vendor:{vendor}, model:{preset['model']}")
-    response = {
-        'reply': reply,
-        'usage':{
-            'completion_tokens' : completion_tokens,
-            'prompt_tokens' : prompt_tokens,
-            'total_tokens' : total_tokens
-        }
-    }
-    if isinstance(stream_tool_calls, list) and len(stream_tool_calls) > 0:
-        response["tool_calls"] = stream_tool_calls
-    logging.info(f"stream_lines_to_response | usage_source:{usage_source}, response:{response}")
+def stream_lines_to_response(app_id, preset, reply, vendor, usage, stream_tool_calls=None,
+                             estimated_prompt_tokens=None):
+    response = {'reply': reply, 'usage': lanying_openai_compat.normalize_usage(usage)}
+    if stream_tool_calls:
+        response['tool_calls'] = stream_tool_calls
+    if not response['usage'] or len(response['usage']) < 3:
+        model_config = {}
+        if estimated_prompt_tokens is None and lanying_openai_compat.get_tools_as_functions(preset):
+            model_config = lanying_vendor.get_chat_model_config(app_id, vendor, preset['model']) or {}
+        response['usage'] = build_fallback_usage_for_stat(
+            app_id, preset, response, dict(model_config, type='chat', vendor=vendor), estimated_prompt_tokens)
+        logging.info("stream usage estimated | app_id:%s, vendor:%s, model:%s", app_id, vendor, preset['model'])
     return response
 
 def maybe_save_image_msg(config, msg):
@@ -7203,7 +7196,21 @@ def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset):
                         app_id, vendor, model, input_tokens, input_limit)
         return {'result': 'error', 'code': 'message_too_long',
                 'msg': lanying_config.get_message_too_long(app_id)}
-    return lanying_openai_compat.normalize_vendor_response(lanying_vendor.chat(app_id, vendor, prepare_info, preset))
+    response = lanying_openai_compat.normalize_vendor_response(
+        lanying_vendor.chat(app_id, vendor, prepare_info, preset))
+    if 'reply_generator' in response:
+        # Reuse this request's input estimate if the stream omits usage. Tool
+        # continuations have a different prompt from the initial model call.
+        response['_estimated_prompt_tokens'] = input_tokens
+    if (response.get('result') != 'error' and 'no_cost' not in response
+            and 'reply_generator' not in response and len(response.get('usage') or {}) < 3):
+        # This preset is the actual request, including expanded card images
+        # and tool continuations. The history preset still contains references.
+        response['usage'] = build_fallback_usage_for_stat(
+            app_id, preset, response, model_config, input_tokens)
+        logging.info("chat usage estimated | app_id:%s, vendor:%s, model:%s",
+                     app_id, vendor, model)
+    return response
 
 def add_quota_used_statistic(app_id, quota):
     try:

@@ -490,7 +490,35 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
     def test_disabled_card_with_ordinary_image_history_sends_no_images_to_gpt5_mini(self):
         self._assert_supplied_card_http_request('off', include_image_history=True)
 
-    def _assert_supplied_card_http_request(self, vision, include_image_history=False):
+    def test_supplied_card_missing_usage_counts_both_images_in_quota(self):
+        for stream in (False,):
+            with self.subTest(stream=stream):
+                self._assert_missing_usage_card_quota(stream)
+
+    def _assert_missing_usage_card_quota(self, stream):
+        result, preset = self._assert_supplied_card_http_request('on', image_tokens=1700, stream=stream)
+        m = importlib.import_module('openai_service')
+        usage = result.response['usage']
+        self.assertGreaterEqual(usage['prompt_tokens'], 3400)
+        self.assertGreater(usage['completion_tokens'], 0)
+        self.assertEqual(usage['prompt_tokens'] + usage['completion_tokens'], usage['total_tokens'])
+        # Accounting receives the history preset, but must use usage estimated
+        # at the model boundary, where both images have already been expanded.
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=mock.Mock(), create=True))
+            ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+            stack.enter_context(mock.patch.object(m, 'build_fallback_usage_for_stat',
+                side_effect=AssertionError('must not estimate from image placeholders')))
+            for name in ('add_quota_used_statistic', 'add_message_quota_usage_log',
+                         'maybe_trace_message_quota_usage', 'maybe_statistic_ai_capsule'):
+                stack.enter_context(mock.patch.object(m, name))
+            m.add_message_statistic('app', {'product_id': 1}, preset, result.response,
+                {'type': 'chat', 'vendor': 'openai', 'api_key_type': 'share', 'quota': 0.94})
+            ledger.assert_called_once()
+            self.assertEqual(1.88, ledger.call_args.args[3])
+            self.assertEqual(usage['total_tokens'], ledger.call_args.args[5]['total_tokens'])
+
+    def _assert_supplied_card_http_request(self, vision, include_image_history=False, image_tokens=85, stream=False):
         from test_card_image_security import CardImageSecurityTests, load_real_module
         from test_lanying_im_api import _load_lanying_im_api
         import socket
@@ -527,6 +555,10 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         encoding = types.SimpleNamespace(encode=lambda text, **_kwargs: list(text))
         response = mock.Mock(status_code=200, text='offline model response')
         response.json.return_value = {'choices': [{'message': {'content': '收到'}, 'finish_reason': 'stop'}]}
+        response.iter_content.return_value = [
+            ('data: ' + json.dumps({'choices': [{'delta': {'content': '收到'}, 'finish_reason': 'stop'}]}) + '\n\n').encode(),
+            b'data: [DONE]\n\n',
+        ]
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')))
             stack.enter_context(mock.patch.dict(vendor.os.environ, {'LANYING_CONNECTOR_OPENAI_PROXY_API_BASE': ''}))
@@ -544,14 +576,14 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             attachments = stack.enter_context(mock.patch.object(api.requests, 'get', side_effect=resolve_attachment))
             stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=model_config, create=True))
             stack.enter_context(mock.patch.object(m.lanying_vendor, 'encoding_for_model', return_value=encoding, create=True))
-            probe = stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=85))
+            probe = stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=image_tokens))
             # Select the real OpenAI adapter without loading unrelated vendors.
             dispatch = stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
                 side_effect=lambda _app, _vendor, prepared, preset: vendor.chat(prepared, preset, model_config)))
             request = stack.enter_context(mock.patch.object(vendor.requests, 'request', return_value=response))
             normalized = m.normalize_card_message(msg)
             m.maybe_save_image_msg(config, normalized)
-            preset = {'model': 'gpt-5-mini', 'max_tokens': 1024, 'stream': False,
+            preset = {'model': 'gpt-5-mini', 'max_tokens': 1024, 'stream': stream,
                       'messages': [{'role': 'user', 'content': normalized['content']}]}
             if include_image_history:
                 old_image = dict(msg, msgId='old-image', ctype='IMAGE', ext='', content='',
@@ -562,6 +594,12 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             prepared = vendor.prepare_chat({'api_key': 'offline-model-key'}, preset)
             result = m.invoke_chat_model(app_id, config, 'openai', prepared, model_config,
                                         m.Prompt(preset, False, {}))
+            if stream:
+                chunks = list(result.response['reply_generator'])
+                streamed_usage = next((chunk['usage'] for chunk in chunks if 'usage' in chunk), None)
+                result.response.update(m.stream_lines_to_response(app_id, result.preset,
+                    ''.join(chunk.get('content', '') for chunk in chunks), 'openai', streamed_usage,
+                    estimated_prompt_tokens=result.response.get('_estimated_prompt_tokens')))
 
         self.assertIsNone(result.error)
         dispatch.assert_called_once()
@@ -591,6 +629,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         self.assertEqual(1024, body['max_completion_tokens'])
         self.assertEqual(msg['ext'], normalized['ext'])
         self.assertEqual('[无法展示的消息，请升级到最新版本]', msg['content'])
+        return result, preset
 
     def test_card_fallback_preserves_text_without_fetching_images(self):
         m = importlib.import_module('openai_service')
@@ -2087,6 +2126,70 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual('error', send.call_args.args[2]['ai']['result'])
             self.assertEqual('request-1', send.call_args.args[2]['seenical_tool_request']['request_id'])
 
+    def test_unknown_azure_deployment_bills_short_reply_using_baseline_encoding(self):
+        m = importlib.import_module('openai_service')
+        model = 'team-vision-deployment'
+        cfg = {'model': model, 'vendor': 'azure', 'type': 'chat', 'token_limit': 40000,
+               'api_key_type': 'share', 'quota': 1}
+        preset = {'model': model, 'messages': [{'role': 'user', 'content': '你好'}]}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'encoding_for_model',
+                side_effect=KeyError(model), create=True))
+            baseline = types.SimpleNamespace(encode=lambda text, **kw: list(text))
+            fallback = stack.enter_context(mock.patch.object(m.tiktoken, 'get_encoding', return_value=baseline))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=cfg, create=True))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
+                return_value={'result': 'ok', 'reply': '收到'}))
+            result = m.chat_or_force_function_call('app', {}, 'azure', {}, preset)
+            self.assertEqual({'prompt_tokens': 12, 'completion_tokens': 15, 'total_tokens': 27}, result['usage'])
+            fallback.assert_called_with('cl100k_base')
+            stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=mock.Mock(), create=True))
+            ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=False))
+            m.add_message_statistic('app', {'product_id': 1}, preset, result, cfg)
+            self.assertEqual(1, ledger.call_args.args[3])
+            self.assertEqual(27, ledger.call_args.args[5]['total_tokens'])
+
+    def test_embedding_fallback_bills_token_ids_and_text_batches(self):
+        m = importlib.import_module('openai_service')
+        cfg = {'type': 'embedding', 'vendor': 'openai', 'quota': 1, 'api_key_type': 'share'}
+        for inputs, tokens, text_bytes in (([42] * 2048, 2048, 0), ([[1, 2], [3]], 3, 0),
+                                          ('你好', 2, 6), (['今', '天下雨了'], 5, 15)):
+            with self.subTest(tokens=tokens), ExitStack() as stack:
+                tokenizer = stack.enter_context(mock.patch.object(m, 'message_encoding'))
+                tokenizer.return_value.encode.side_effect = lambda text, **kw: list(text)
+                stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=mock.Mock(), create=True))
+                ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=False))
+                m.add_message_statistic('app', {'product_id': 1}, {'model': 'embed', 'input': inputs}, {}, cfg)
+                self.assertEqual(tokens, ledger.call_args.args[5]['total_tokens'])
+                self.assertEqual(text_bytes, ledger.call_args.args[5]['text_size'])
+                self.assertEqual(1, ledger.call_args.args[3])
+                if not text_bytes:
+                    tokenizer.assert_not_called()
+
+    def test_partial_usage_only_estimates_missing_side(self):
+        m = importlib.import_module('openai_service')
+        cfg = {'model': 'gpt-5-mini', 'vendor': 'openai', 'type': 'chat'}
+        preset = {'model': cfg['model'], 'messages': [{'role': 'user', 'content': [
+            {'type': 'image_url', 'image_url': {'url': 'https://example.com/offline'}}]}]}
+        for reported, expected, input_calls, output_calls in (
+                ({'completion_tokens': 0}, (5000, 0, 5000), 1, 0),
+                ({'output_tokens': 20}, (5000, 20, 5020), 1, 0),
+                ({'input_tokens': 900}, (900, 30, 930), 0, 1),
+                ({'prompt_tokens': 0}, (0, 30, 30), 0, 1),
+                ({'total_tokens': 930, 'prompt_tokens': 900}, (900, 30, 930), 0, 0),
+                ({'total_tokens': 930, 'completion_tokens': 30}, (900, 30, 930), 0, 0),
+                ({'total_tokens': 0}, (0, 0, 0), 0, 0)):
+            for stream in (False, True):
+                with self.subTest(reported=reported, stream=stream), ExitStack() as stack:
+                    inputs = stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=5000))
+                    outputs = stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=30))
+                    if stream:
+                        usage = m.stream_lines_to_response('app', preset, '收到', 'openai', reported)['usage']
+                    else:
+                        usage = m.build_fallback_usage_for_stat('app', preset, {'usage': reported, 'reply': '收到'}, cfg)
+                    self.assertEqual(expected, (usage['prompt_tokens'], usage['completion_tokens'], usage['total_tokens']))
+                    self.assertEqual((input_calls, output_calls), (inputs.call_count, outputs.call_count))
+
     def test_group_history_card_reaches_text_model_with_unread_image_markers(self):
         m = importlib.import_module('openai_service')
         msg = m.normalize_card_message(self.card_message('GROUPCHAT'))
@@ -2163,6 +2266,43 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             streamed = m.stream_lines_to_response('app', preset, '', 'openai', actual, calls)
             self.assertEqual(actual, streamed['usage'])
             count.assert_not_called()
+
+    def test_missing_stream_usage_counts_images_but_reported_usage_wins(self):
+        m = importlib.import_module('openai_service')
+        preset = {'model': 'gpt-5-mini', 'messages': [{'role': 'user', 'content': [
+            {'type': 'image_url', 'image_url': {'url': 'https://example.com/image.jpg'}},
+            {'type': 'text', 'text': '今天下雨了'}]}]}
+        actual = {'prompt_tokens': 4000, 'completion_tokens': 96, 'total_tokens': 4096}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'encoding_for_model',
+                return_value=types.SimpleNamespace(encode=lambda text, **kw: list(text)), create=True))
+            probe = stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=1700))
+            for usage in (None, {}, {'total_tokens': None}):
+                with self.subTest(usage=usage):
+                    result = m.stream_lines_to_response('app', preset, '收到', 'openai', usage)
+                    self.assertGreater(result['usage']['prompt_tokens'], 1700)
+            probe.reset_mock()
+            result = m.stream_lines_to_response('app', preset, '收到', 'openai', actual)
+            self.assertEqual(actual, result['usage'])
+            probe.assert_not_called()
+
+    def test_chat_usage_estimation_preserves_reported_zero_errors_and_no_cost(self):
+        m = importlib.import_module('openai_service')
+        zero = {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+        actual = {'prompt_tokens': 1800, 'completion_tokens': 200, 'total_tokens': 2000}
+        for response in ({'result': 'ok', 'reply': '收到', 'usage': zero},
+                         {'result': 'ok', 'reply': '收到', 'usage': actual},
+                         {'result': 'ok', 'reply': '', 'no_cost': True},
+                         {'result': 'error', 'reason': 'unavailable'}):
+            with self.subTest(response=response), ExitStack() as stack:
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config',
+                    return_value={'type': 'chat', 'token_limit': 400000}, create=True))
+                stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=100))
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', return_value=response, create=True))
+                fallback = stack.enter_context(mock.patch.object(m, 'build_fallback_usage_for_stat'))
+                result = m.chat_or_force_function_call('app', {}, 'openai', {}, {'model': 'gpt-5-mini'})
+                self.assertEqual(response.get('usage'), result.get('usage'))
+                fallback.assert_not_called()
 
     def test_unsupported_tools_are_not_budgeted_or_estimated_as_usage(self):
         m = importlib.import_module('openai_service')
