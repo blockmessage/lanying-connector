@@ -2501,6 +2501,33 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 ledger.assert_called_once()
                 self.assertEqual(1600, ledger.call_args.args[6]['usage']['prompt_tokens'])
 
+    def test_im_multi_choice_stream_counts_all_text_and_sends_only_primary(self):
+        m = importlib.import_module('openai_service')
+        primary, other = '今天出门记得带上一把伞', 'second candidate'
+        preset = {'model': 'model', 'messages': [{'role': 'user', 'content': '问'}], 'n': 2}
+        with ExitStack() as stack:
+            clock = stack.enter_context(mock.patch.object(m.time, 'time', return_value=1000))
+            send = stack.enter_context(mock.patch.object(m, 'replyMessageSync', return_value=42))
+            update = stack.enter_context(mock.patch.object(m, 'replyMessageOperAsync'))
+
+            def chunks():
+                clock.return_value += 5
+                yield {'choices': [{'index': 1, 'delta': {'content': other}, 'finish_reason': 'stop'},
+                                   {'index': 0, 'delta': {'content': primary}, 'finish_reason': 'stop'}],
+                       'usage': {'prompt_tokens': 3200, 'completion_tokens': 4000}}
+
+            result, ledger, dispatch = self._run_im_stream(stack, 'azure', preset,
+                {'result': 'ok', 'reply': '', 'reply_generator': chunks()})
+            send.assert_called_once()
+            self.assertEqual(primary, send.call_args.args[1])
+            update.assert_not_called()
+            self.assertEqual(primary, result['reply'])
+            dispatch.assert_not_called()
+            ledger.assert_called_once()
+            self.assertEqual({'message_count': 1, 'total_tokens': 7200,
+                              'text_size': len(('问' + primary + other).encode('utf-8'))},
+                             ledger.call_args.args[5])
+
     def test_im_multi_choice_dispatches_only_primary_tool_and_uses_frame_usage(self):
         calls = [{'id': 'c' + str(i), 'function': {'name': 'lookup', 'arguments': '{}'}} for i in range(2)]
         choices = [{'index': i, 'delta': {'tool_calls': [calls[i]]}, 'finish_reason': 'tool_calls'}

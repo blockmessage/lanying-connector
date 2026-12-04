@@ -1694,7 +1694,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                 break
             stream_response = accounting.response(app_id, model_response.preset, vendor,
                                                   response.get('_estimated_prompt_tokens'), completed=not stream_failed)
-            response['reply'] = reply
+            # Settle all candidates before selecting the reply for IM delivery.
+            response['reply'] = stream_response['reply']
             response['finish_reason'] = stream_finish_reason
             response['usage'] = stream_response['usage']
             if 'tool_calls' in stream_response:
@@ -1704,6 +1705,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                     response['tool_calls'] = stream_response['tool_calls']
         add_message_statistic(
             app_id, config, prompt.preset, response, model_config)
+        if is_stream:
+            response['reply'] = reply
         if stream_failed:
             break
         tool_calls = response.get('tool_calls', [])
