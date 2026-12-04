@@ -454,6 +454,88 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                                  resolve.call_args_list[0].args)
                 self.assertEqual(content, preset['messages'][0]['content'])
 
+    def test_supplied_two_image_card_reaches_gpt5_mini_http_request_in_order(self):
+        from test_card_image_security import CardImageSecurityTests, load_real_module
+        from test_lanying_im_api import _load_lanying_im_api
+        import socket
+
+        m = importlib.import_module('openai_service')
+        vendor = load_real_module('card_regression_openai_vendor', 'lanying_vendor_openai.py')
+        api = _load_lanying_im_api()
+        api.lanying_utils = load_real_module('card_regression_utils', 'lanying_utils.py')
+        api.requests.RequestException = vendor.requests.RequestException
+        # Decoded from the supplied Erlang message. Only file signatures are
+        # replaced; appId is synthetic because the dump does not include it.
+        msg = json.loads((Path(__file__).parent / 'fixtures/card_two_images_rain.json').read_text())
+        app_id = msg['appId']
+        config = {'send_from': msg['to']['uid'], 'send_to': msg['from']['uid'],
+                  'reply_msg_type': 'CHAT', 'chatbot': {'image_vision': 'on'},
+                  'lanying_admin_token': 'offline-admin-token'}
+        model_config = next(item for item in vendor.model_configs() if item['model'] == 'gpt-5-mini')
+        self.assertTrue(model_config['support_vision'])
+        image_urls = ['https://storage.example.test/first.jpg', 'https://storage.example.test/second.jpg']
+        fixed_api_urls = [
+            'https://api.example.com/file/download/chat?file_sign=regression-image-1',
+            'https://api.example.com/file/download/chat?file_sign=regression-image-2',
+        ]
+        destinations = dict(zip(fixed_api_urls, image_urls))
+
+        def resolve_attachment(url, **_kwargs):
+            response = mock.MagicMock(status_code=302, headers={'Location': destinations[url]})
+            response.__enter__.return_value = response
+            return response
+
+        cache = {}
+        redis = mock.Mock()
+        redis.setex.side_effect = lambda key, _ttl, value: cache.__setitem__(key, value)
+        encoding = types.SimpleNamespace(encode=lambda text, **_kwargs: list(text))
+        response = mock.Mock(status_code=200, text='offline model response')
+        response.json.return_value = {'choices': [{'message': {'content': '收到'}, 'finish_reason': 'stop'}]}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')))
+            stack.enter_context(mock.patch.dict(vendor.os.environ, {'LANYING_CONNECTOR_OPENAI_PROXY_API_BASE': ''}))
+            stack.enter_context(mock.patch.object(m, 'lanying_im_api', api))
+            for redis_module in (m.lanying_redis, api.lanying_redis):
+                stack.enter_context(mock.patch.object(redis_module, 'get_redis_connection', return_value=redis, create=True))
+                stack.enter_context(mock.patch.object(redis_module, 'redis_get', side_effect=lambda _r, key: cache.get(key), create=True))
+            stack.enter_context(mock.patch.object(api.lanying_webpage.socket, 'getaddrinfo',
+                return_value=CardImageSecurityTests.dns('93.184.215.14')))
+            attachments = stack.enter_context(mock.patch.object(api.requests, 'get', side_effect=resolve_attachment))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=model_config, create=True))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'encoding_for_model', return_value=encoding, create=True))
+            stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=85))
+            # Select the real OpenAI adapter without loading unrelated vendors.
+            dispatch = stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
+                side_effect=lambda _app, _vendor, prepared, preset: vendor.chat(prepared, preset, model_config)))
+            request = stack.enter_context(mock.patch.object(vendor.requests, 'request', return_value=response))
+            normalized = m.normalize_card_message(msg)
+            m.maybe_save_image_msg(config, normalized)
+            preset = {'model': 'gpt-5-mini', 'max_tokens': 1024, 'stream': False,
+                      'messages': [{'role': 'user', 'content': normalized['content']}]}
+            prepared = vendor.prepare_chat({'api_key': 'offline-model-key'}, preset)
+            result = m.invoke_chat_model(app_id, config, 'openai', prepared, model_config,
+                                        m.Prompt(preset, False, {}))
+
+        self.assertIsNone(result.error)
+        dispatch.assert_called_once()
+        self.assertEqual((app_id, 'openai'), dispatch.call_args.args[:2])
+        self.assertEqual([mock.call(url, headers={'app_id': app_id, 'access-token': 'offline-admin-token',
+                                                'user_id': config['send_from']},
+                                    params={'image_type': '1'}, allow_redirects=False, timeout=(3, 5))
+                          for url in fixed_api_urls], attachments.call_args_list)
+        request.assert_called_once()
+        self.assertEqual(('POST', 'https://api.openai.com/v1/chat/completions'), request.call_args.args)
+        body = request.call_args.kwargs['json']
+        self.assertEqual('gpt-5-mini', body['model'])
+        self.assertEqual([{'role': 'user', 'content': [
+            {'type': 'image_url', 'image_url': {'url': image_urls[0]}},
+            {'type': 'image_url', 'image_url': {'url': image_urls[1]}},
+            {'type': 'text', 'text': '今天下雨了'},
+        ]}], body['messages'])
+        self.assertEqual(1024, body['max_completion_tokens'])
+        self.assertEqual(msg['ext'], normalized['ext'])
+        self.assertEqual('[无法展示的消息，请升级到最新版本]', msg['content'])
+
     def test_card_fallback_preserves_text_without_fetching_images(self):
         m = importlib.import_module('openai_service')
         msg = self.card_message()
