@@ -3,10 +3,11 @@ import logging
 import math
 import base64
 from io import BytesIO
-import requests
+import urllib3
 import time
 import lanying_utils
 import lanying_redis
+import lanying_webpage
 
 # Only probe headers for dimensions; never download an unbounded image body.
 IMAGE_PROBE_MAX_BYTES = 4 * 1024 * 1024
@@ -114,9 +115,25 @@ def get_image_size(url_or_base64):
             image_data = base64.b64decode(url_or_base64[start:start + encoded_limit])
             return _probe_image_size([image_data], started)
         else:
-            with requests.get(url_or_base64, stream=True, timeout=IMAGE_PROBE_TIMEOUT) as response:
-                response.raise_for_status()
-                return _probe_image_size(response.iter_content(chunk_size=8192), started)
+            # Reuse the public-web transport: validate all DNS answers and pin
+            # the connection to the checked IP, with the original TLS hostname.
+            scheme, host, port, address, authority, target, _ = lanying_webpage._target(url_or_base64)
+            pool = lanying_webpage._pool(scheme, host, port, address, started + IMAGE_PROBE_SECONDS)
+            response = None
+            try:
+                response = pool.urlopen(
+                    'GET', target, headers={'Host': authority, 'Accept-Encoding': 'identity'},
+                    redirect=False, retries=False, preload_content=False,
+                    decode_content=False, assert_same_host=False,
+                    timeout=urllib3.Timeout(connect=IMAGE_PROBE_TIMEOUT[0],
+                                            read=IMAGE_PROBE_TIMEOUT[1]))
+                if response.status != 200 or response.headers.get('Content-Encoding', 'identity') not in ('', 'identity'):
+                    raise ValueError('image probe requires an uncompressed direct response')
+                return _probe_image_size(response.stream(8192, decode_content=False), started)
+            finally:
+                if response is not None:
+                    response.close()
+                pool.close()
     except Exception as e:
         # Preserve the existing size estimate on failure. Signed URLs, image
         # bodies and request exception text must not enter logs.
