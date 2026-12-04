@@ -57,6 +57,20 @@ class CardImageSecurityTests(unittest.TestCase):
         self.assertNotIn('app-s-1-3-api', self.get.call_args.args[0])
         self.assertEqual('storage.example.test', self.resolve.call_args.args[0])
 
+    def test_public_images_and_lookalike_hosts_do_not_use_im_credentials_or_cache(self):
+        for url in (
+                'http://cdn.example.test/image.png',
+                'https://storage.example.test/image?signature=keep%2Bthis',
+                'https://app-s-1-3-api.maximtop.cn.evil.test/file/download/chat?file_sign=x',
+                'https://api.example.com.evil.test/file/download/chat?file_sign=x',
+                'https://api.example.com/file/download/avatar?file_sign=x',
+                'https://api.example.com/file/download/chat/../../user/profile?file_sign=x'):
+            with self.subTest(url=url):
+                self.assertEqual(url, self.resolve_image(url))
+        self.get.assert_not_called()
+        self.assertEqual(6, self.resolve.call_count)
+        self.assertEqual([], self.redis.mock_calls)
+
     def test_invalid_urls_and_malformed_im_attachments_are_rejected(self):
         for url in (
                 'http://127.0.0.1/image', 'http://169.254.169.254/image',
@@ -76,6 +90,30 @@ class CardImageSecurityTests(unittest.TestCase):
         self.get.assert_not_called()
         self.resolve.assert_not_called()
         self.redis.setex.assert_not_called()
+
+    def test_public_image_private_or_mixed_dns_is_rejected(self):
+        for answers in [('127.0.0.1',), ('169.254.169.254',),
+                        ('93.184.215.14', '10.0.0.1'), ('93.184.215.14', '::1')]:
+            with self.subTest(answers=answers):
+                self.resolve.return_value = self.dns(*answers)
+                self.assertIsNone(self.resolve_image('https://cdn.example.test/image'))
+        self.get.assert_not_called()
+        self.redis.setex.assert_not_called()
+
+    def test_public_image_dns_failure_preserves_failure_contract(self):
+        self.resolve.side_effect = socket.gaierror('offline DNS failure')
+        self.assertIsNone(self.resolve_image('https://cdn.example.test/image'))
+        self.get.assert_not_called()
+
+    def test_public_image_dns_change_before_probe_never_connects_to_private_ip(self):
+        images = load_real_module('public_card_security_image', 'lanying_image.py')
+        url = 'https://cdn.example.test/image'
+        self.assertEqual(url, self.resolve_image(url))
+        self.resolve.return_value = self.dns('127.0.0.1')
+        with mock.patch.object(images.lanying_webpage, '_pool') as connect:
+            self.assertEqual((768, 2048), images.get_image_size(url))
+        connect.assert_not_called()
+        self.get.assert_not_called()
 
     def test_configured_private_api_remains_a_trusted_fixed_destination(self):
         self.api.lanying_config.get_lanying_api_endpoint = lambda _app: 'http://im-api.internal:8080'

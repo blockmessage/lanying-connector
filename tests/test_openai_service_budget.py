@@ -559,7 +559,8 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         config = dict(self.card_config(), lanying_admin_token='offline-token')
         signed_url = 'https://app-s-1-3-api.maximtop.cn:443/file/download/chat?file_sign=test-sign'
         for url, expected_images in [('http://127.0.0.1/image', 0),
-                                     ('https://external.example/image', 0), (signed_url, 1)]:
+                                     ('http://external.example/image', 1),
+                                     ('https://external.example/image', 1), (signed_url, 1)]:
             with self.subTest(url=url), ExitStack() as stack:
                 msg = dict(self.card_message(), ext={'bmx_card_v1': [
                     {'type': 'image', 'url': url}, {'type': 'text', 'text': '请解释图片'}]})
@@ -585,11 +586,15 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 count = m.calcMessagesTokens('app', transformed['messages'], 'model', 'vendor')
                 self.assertGreater(count, 0)
                 self.assertEqual(expected_images, connect.call_count)
-                self.assertEqual(expected_images, get.call_count)
+                self.assertEqual(int(url == signed_url), get.call_count)
                 if expected_images:
-                    self.assertTrue(get.call_args.args[0].startswith('https://api.example.com/file/download/chat?'))
+                    if url == signed_url:
+                        self.assertTrue(get.call_args.args[0].startswith('https://api.example.com/file/download/chat?'))
+                    else:
+                        self.assertEqual(url, transformed['messages'][0]['content'][0]['image_url']['url'])
                     self.assertEqual('93.184.215.14', connect.call_args.args[3])
                     self.assertFalse(pool.urlopen.call_args.kwargs['redirect'])
+                    self.assertEqual({'Host', 'Accept-Encoding'}, set(pool.urlopen.call_args.kwargs['headers']))
                 else:
                     self.assertEqual('[图片不可用]请解释图片', transformed['messages'][0]['content'])
 

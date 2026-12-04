@@ -334,7 +334,7 @@ def get_attachment_real_download_url_with_cache(config, app_id, user_id, attachm
     return info
 
 def get_card_image_download_url(config, app_id, user_id, attachment_url):
-    """Resolve signed IM attachments through the configured API, never the input host."""
+    """Accept public images; resolve IM attachments only through the fixed API."""
     try:
         endpoint = lanying_config.get_lanying_api_endpoint(app_id).rstrip('/')
         if (not isinstance(attachment_url, str)
@@ -347,10 +347,15 @@ def get_card_image_download_url(config, app_id, user_id, attachment_url):
                        (443 if parsed.scheme == 'https' else 80)) == (
                            api.scheme, api.hostname, api.port or
                            (443 if api.scheme == 'https' else 80))
-        if (parsed.username is not None or parsed.password is not None or parsed.fragment
-                or parsed.path != api.path + '/file/download/chat'
-                or not (same_origin or lanying_utils.is_lanying_url(attachment_url))):
-            raise ValueError('not an IM attachment')
+        is_im_attachment = (parsed.path == api.path + '/file/download/chat'
+                            and (same_origin or lanying_utils.is_lanying_url(attachment_url)))
+        if not is_im_attachment:
+            # Public images need no IM credentials or attachment cache. The
+            # dimension probe revalidates DNS and pins its actual connection.
+            lanying_webpage._target(attachment_url)
+            return attachment_url
+        if parsed.username is not None or parsed.password is not None or parsed.fragment:
+            raise ValueError('invalid IM attachment')
         signatures = parse_qs(parsed.query).get('file_sign', [])
         if len(signatures) != 1 or not signatures[0]:
             raise ValueError('missing or ambiguous file signature')
