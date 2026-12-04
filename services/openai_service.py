@@ -2123,7 +2123,11 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
             embedding_content = first_preset_embedding_info.get('embedding_content', "请严格按照下面的知识回答我之后的所有问题:")
             embedding_content_type = presetExt.get('embedding_content_type', 'text')
             embedding_history_num = presetExt.get('embedding_history_num', 0)
+            prepare_started = time.perf_counter()
             embedding_query_text = calc_embedding_query_text(config, content, historyListKey, embedding_history_num, app_id, toUserId, fromUserId, model_config)
+            query_ready = time.perf_counter()
+            encoding = message_encoding(app_id, vendor, model)
+            tokenizer_ready = time.perf_counter()
             ask_message = {"role": "user", "content": ask_message_content}
             embedding_message =  {"role": embedding_role, "content": embedding_content}
             history_msg_size_max = config.get('history_msg_size_max', 1024)
@@ -2131,10 +2135,14 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
             embedding_token_limit = max(0, lanying_token_budget.input_budget(
                 model_token_limit(model_config), get_completion_budget_tokens(preset),
                 model_config.get('input_token_limit'))
-                - known_function_tokens - calcMessagesTokens(app_id, messages, model, vendor)
-                - calcMessageTokens(app_id, ask_message, model, vendor)
-                - calcMessageTokens(app_id, embedding_message, model, vendor) - history_reserved)
-            logging.info(f"embedding_token_limit | model:{model}, embedding_token_limit:{embedding_token_limit}")
+                - known_function_tokens - count_messages_with_encoding(
+                    [*messages, ask_message, embedding_message], encoding) - history_reserved)
+            budget_ready = time.perf_counter()
+            logging.info("embedding_token_limit | model:%s, embedding_token_limit:%s, msg_id:%s, pid:%s, "
+                         "query_ms:%.1f, tokenizer_ms:%.1f, count_ms:%.1f, total_ms:%.1f",
+                         model, embedding_token_limit, msg.get('msgId'), os.getpid(),
+                         (query_ready - prepare_started) * 1000, (tokenizer_ready - query_ready) * 1000,
+                         (budget_ready - tokenizer_ready) * 1000, (budget_ready - prepare_started) * 1000)
             search_result = multi_embedding_search(app_id, config, api_key_type, embedding_query_text, preset_embedding_infos, doc_id, is_fulldoc, embedding_token_limit)
             for doc in search_result:
                 if hasattr(doc, 'doc_id'):
@@ -3575,10 +3583,12 @@ def message_encoding(app_id, vendor, model):
         logging.info("using baseline tokenizer | vendor:%s, model:%s", vendor, model)
         return tiktoken.get_encoding('cl100k_base')
 
-def calcMessagesTokens(app_id, messages, model, vendor):
-    encoding = message_encoding(app_id, vendor, model)
+def count_messages_with_encoding(messages, encoding):
     return 2 + sum(lanying_token_budget.count_message(
         message, encoding, lanying_image.calculate_tokens) for message in messages)
+
+def calcMessagesTokens(app_id, messages, model, vendor):
+    return count_messages_with_encoding(messages, message_encoding(app_id, vendor, model))
 
 def calcMessageTokens(app_id, message, model, vendor):
     return lanying_token_budget.count_message(

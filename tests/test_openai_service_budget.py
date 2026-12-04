@@ -2009,8 +2009,8 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
 
         def retrieve(*args):
             events.append('retrieval')
-            # (4000 - 100 - 64) / 1.05 - two tools - three messages - history reserve
-            self.assertEqual(2881 if supports_tools else 3081, args[-1])
+            # Input budget minus 42 message tokens, enabled tools and 512 reserved for history.
+            self.assertEqual(2899 if supports_tools else 3099, args[-1])
             return [plugin]
 
         def history(*args):
@@ -2034,8 +2034,6 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 'get_embedding_info': lambda *_args: {},
                 'set_embedding_info': lambda *_args: None,
                 'calc_embedding_query_text': lambda *_args: 'query',
-                'calcMessagesTokens': lambda *_args: 20,
-                'calcMessageTokens': lambda *_args: 20,
                 'multi_embedding_search': retrieve,
                 'add_debug_message': lambda *_args, **_kwargs: None,
                 'loadHistory': history,
@@ -2058,11 +2056,27 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             for msg_type, supports_tools in (('CHAT', True), ('GROUPCHAT', True),
                                              ('CHAT', False), ('GROUPCHAT', False)):
                 events.clear()
-                result = m.handle_chat_message_with_config(
-                    {'from_user_id': '1', 'to_user_id': '2'},
-                    {'token_limit': 4000, 'function_call': supports_tools}, 'openai',
-                    {'appId': 'app', 'content': 'question', 'type': msg_type},
-                    {'model': 'model', 'max_tokens': 100}, {}, {}, 'default', {}, 0)
+                image_url = 'https://example.test/private?sig=offline-secret'
+                image_message = {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': image_url}}]}
+                encoding = mock.Mock()
+                encoding.encode.return_value = [1]
+                with (mock.patch.object(m, 'message_encoding', return_value=encoding) as tokenizer,
+                      mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=17) as image_count,
+                      mock.patch.object(m.time, 'perf_counter', side_effect=[1, 1.125, 1.625, 1.875]),
+                      self.assertLogs(level='INFO') as logs):
+                    result = m.handle_chat_message_with_config(
+                        {'from_user_id': '1', 'to_user_id': '2'},
+                        {'token_limit': 4000, 'function_call': supports_tools}, 'openai',
+                        {'appId': 'app', 'content': 'question', 'type': msg_type, 'msgId': 'timing-test'},
+                        {'model': 'model', 'max_tokens': 100, 'messages': [image_message]}, {}, {}, 'default', {}, 0)
+                tokenizer.assert_called_once_with('app', 'openai', 'model')
+                image_count.assert_called_once_with(image_url, 'auto')
+                self.assertEqual(7, encoding.encode.call_count)
+                timing = [r.getMessage() for r in logs.records if r.getMessage().startswith('embedding_token_limit |')]
+                self.assertEqual([
+                    f'embedding_token_limit | model:model, embedding_token_limit:{2899 if supports_tools else 3099}, '
+                    f'msg_id:timing-test, pid:{m.os.getpid()}, query_ms:125.0, tokenizer_ms:500.0, '
+                    'count_ms:250.0, total_ms:875.0'], timing)
                 self.assertEqual('test-stop', result['code'])
                 self.assertEqual(['skills', 'retrieval', 'history'], events)
 
