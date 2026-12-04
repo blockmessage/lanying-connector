@@ -2337,6 +2337,52 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     self.assertEqual(0 if reported and 'prompt_tokens' in reported else 1, inputs.call_count)
                     self.assertEqual(0 if reported and 'completion_tokens' in reported else 2, outputs.call_count)
 
+    def test_nonstream_image_cache_timeout_keeps_reply_and_settles_once(self):
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+        from requests import Response
+        from test_card_image_security import load_real_module
+
+        m = importlib.import_module('openai_service')
+        client = self._nonstream_chat_client(m)
+        image = load_real_module('image_size_timeout', 'lanying_image.py')
+        url = 'https://example.test/photo?custom=offline-cache-secret'
+        choices = [{'index': 0, 'message': {'role': 'assistant', 'content': '收到'}, 'finish_reason': 'stop'}]
+        upstream = Response()
+        upstream.status_code = 200
+        upstream._content = json.dumps({'choices': choices, 'usage': {'completion_tokens': 12}}).encode()
+        for operation in ('read', 'write'):
+            with self.subTest(operation=operation), ExitStack() as stack:
+                self._mock_api_chat_access(stack, m, 'openai')
+                post = stack.enter_context(mock.patch.object(m.requests, 'post', return_value=upstream))
+                stack.enter_context(mock.patch.object(m, 'lanying_image', image))
+                cache = mock.Mock()
+                stack.enter_context(mock.patch.object(image.lanying_redis, 'get_redis_connection',
+                                                      return_value=cache, create=True))
+                read = stack.enter_context(mock.patch.object(image.lanying_redis, 'redis_get',
+                                                             return_value=None, create=True))
+                failed = read if operation == 'read' else cache.setex
+                failed.side_effect = RedisTimeoutError(url)
+                probe = stack.enter_context(mock.patch.object(image, 'get_image_size', return_value=(64, 64)))
+                stack.enter_context(mock.patch.object(m, 'message_encoding', return_value=mock.Mock(encode=lambda *a, **kw: [])))
+                ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+                detail = stack.enter_context(mock.patch.object(m, 'add_message_quota_usage_log'))
+                for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage', 'maybe_statistic_ai_capsule'):
+                    stack.enter_context(mock.patch.object(m, name))
+                with self.assertLogs(level='WARNING') as logs:
+                    res = client.post('/v1/chat/completions', headers={'vendor': 'openai'}, json={'model': 'model',
+                        'messages': [{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': url}}]}]})
+                self.assertEqual(200, res.status_code)
+                self.assertEqual(choices, res.json['choices'])
+                self.assertEqual({'prompt_tokens': 91, 'completion_tokens': 12, 'total_tokens': 103}, res.json['usage'])
+                self.assertNotIn('offline-cache-secret', '\n'.join(logs.output))
+                post.assert_called_once()
+                failed.assert_called_once()
+                probe.assert_called_once_with(url)
+                ledger.assert_called_once()
+                detail.assert_called_once()
+                self.assertEqual(103, ledger.call_args.args[5]['total_tokens'])
+                self.assertEqual(103, detail.call_args.args[0]['total_tokens'])
+
     def _api_stream(self, stack, vendor, chunks, include_usage, done=True, n=1, wire_chunks=None):
         m = importlib.import_module('openai_service')
         request = mock.Mock(path='/v1/chat/completions', headers={'vendor': vendor})

@@ -8,6 +8,7 @@ import time
 import lanying_utils
 import lanying_redis
 import lanying_webpage
+from redis.exceptions import RedisError
 
 # Only probe headers for dimensions; never download an unbounded image body.
 IMAGE_PROBE_MAX_BYTES = 4 * 1024 * 1024
@@ -69,14 +70,21 @@ def resize(width, height):
 def get_image_size_with_cache(url_or_base64):
     key = get_image_size_cache_key(url_or_base64)
     redis = lanying_redis.get_redis_connection()
-    info = lanying_redis.redis_get(redis, key)
-    if info is None:
-        width,height = get_image_size(url_or_base64)
+    if redis is None:
+        return get_image_size(url_or_base64)
+    try:
+        info = lanying_redis.redis_get(redis, key)
+    except (RedisError, OSError) as error:
+        logging.warning("image size cache read failed | error_type:%s", type(error).__name__)
+        return get_image_size(url_or_base64)
+    if info is not None:
+        width, height = info.split(',')
+        return int(width), int(height)
+    width, height = get_image_size(url_or_base64)
+    try:
         redis.setex(key, 1800, f"{width},{height}")
-        return width,height
-    fields = info.split(',')
-    width = int(fields[0])
-    height = int(fields[1])
+    except (RedisError, OSError) as error:
+        logging.warning("image size cache write failed | error_type:%s", type(error).__name__)
     return width, height
 
 def get_image_size_cache_key(url_or_base64):
