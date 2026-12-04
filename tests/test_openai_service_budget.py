@@ -736,6 +736,40 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 self.assertIsNone(m.get_im_vision_content(self.card_config(), 'app', other))
             resolve.assert_not_called()
 
+    def test_vision_and_edit_only_accept_images_from_this_conversation(self):
+        m = importlib.import_module('openai_service')
+        image = dict(self.card_message(), ctype='IMAGE', ext='', attachment='{"url":"https://example.test/photo"}')
+        card = dict(self.card_message(), attachment=image['attachment'])
+        for chat, cached, allowed in (
+                ('CHAT', dict(image, appId='other'), False),
+                ('CHAT', dict(image, to={'uid': 'other'}), False),
+                ('CHAT', dict(image, **{'from': {'uid': 'other'}}), False),
+                ('CHAT', dict(image, type='GROUPCHAT'), False),
+                ('CHAT', dict(image, **{'from': image['to'], 'to': image['from']}), True),
+                ('GROUPCHAT', dict(image, type='GROUPCHAT', to={'uid': 'other'}), False),
+                ('GROUPCHAT', dict(image, type='GROUPCHAT', **{'from': {'uid': 'another-member'}}), True)):
+            with self.subTest(chat=chat, cached=cached), ExitStack() as stack:
+                config = self.card_config(chat)
+                stack.enter_context(mock.patch.object(m, 'get_im_message', return_value=cached))
+                resolve = stack.enter_context(mock.patch.object(m.lanying_im_api,
+                    'get_attachment_real_download_url_with_cache', return_value='https://example.test/photo', create=True))
+                download = stack.enter_context(mock.patch.object(m.lanying_im_api, 'download_url',
+                    return_value={'result': 'ok'}, create=True))
+                stack.enter_context(mock.patch.object(m.lanying_utils, 'get_temp_filename', return_value='offline', create=True))
+                stack.enter_context(mock.patch.object(m.lanying_image, 'make_png_image_and_mask',
+                    return_value={'png_image': 'image', 'mask_image': 'mask'}, create=True))
+                result = m.transform_image_references(config, 'app', '之前 [图片][image_id:old]')
+                self.assertEqual(allowed, isinstance(result, list))
+                edit = m.image_edit_check_image_and_mask(config, 'app', {'image_id': 'old'})
+                self.assertEqual(allowed, edit['result'] == 'ok')
+                self.assertEqual(int(allowed), resolve.call_count)
+                self.assertEqual(int(allowed), download.call_count)
+        with mock.patch.object(m, 'get_im_message', return_value=card), mock.patch.object(
+                m.lanying_im_api, 'download_url', create=True) as download:
+            edit = m.image_edit_check_image_and_mask(self.card_config(), 'app', {'image_id': 'card-1'})
+            self.assertEqual('error', edit['result'])
+            download.assert_not_called()
+
     def test_card_history_round_trip_keeps_reference_and_text(self):
         m = importlib.import_module('openai_service')
         for msg_type in ('CHAT', 'GROUPCHAT'):

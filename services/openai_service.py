@@ -2578,11 +2578,12 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                         del body['modification_area']
                     if 'image_id' in body:
                         del body['image_id']
-                    if result['result'] == 'ok':
-                        files = {
-                            'image' : ('image.png', lanying_image.image_to_byte_io(result['png_image']), 'image/png'),
-                            'mask': ('mask.png', lanying_image.image_to_byte_io(result['mask_image']), 'image/png')
-                        }
+                    if result['result'] != 'ok':
+                        return {'result': 'error', 'code': 'invalid_image_reference', 'msg': '无法读取需要编辑的图片。'}
+                    files = {
+                        'image': ('image.png', lanying_image.image_to_byte_io(result['png_image']), 'image/png'),
+                        'mask': ('mask.png', lanying_image.image_to_byte_io(result['mask_image']), 'image/png')
+                    }
                 plugin_request_connect_timeout = 20.0
                 plugin_request_read_timeout = 40.0
                 for rule in response_rules:
@@ -7129,30 +7130,33 @@ def save_im_message_client_id(client_id, server_id):
 def im_message_client_id_key(client_id):
     return f"lanying-connector:im:msg_client_id:{client_id}"
 
+def same_im_conversation(config, app_id, msg):
+    if not app_id or str(msg.get('appId')) != str(app_id) or msg.get('type') != config.get('reply_msg_type'):
+        return False
+    sender = (msg.get('from') or {}).get('uid')
+    recipient = (msg.get('to') or {}).get('uid')
+    if not all((sender, recipient, config.get('send_from'), config.get('send_to'))):
+        return False
+    if msg.get('type') == 'GROUPCHAT':
+        return str(recipient) == str(config['send_to'])
+    return (msg.get('type') == 'CHAT' and
+            {str(sender), str(recipient)} == {str(config['send_from']), str(config['send_to'])})
+
+
 def get_im_vision_content(config, app_id, im_message):
+    if not same_im_conversation(config, app_id, im_message):
+        return None
     parts = get_message_card_parts(im_message)
     is_card = bool(parts)
-    if parts:
-        # Card references must belong to this app and conversation, including
-        # history sent by other participants in the same group.
-        if str(im_message.get('appId')) != str(app_id):
-            return None
-        if im_message.get('type') != config.get('reply_msg_type'):
-            return None
-        sender = str(im_message['from']['uid'])
-        recipient = str(im_message['to']['uid'])
-        send_from, send_to = str(config['send_from']), str(config['send_to'])
-        if im_message.get('type') == 'GROUPCHAT':
-            if recipient != send_to:
-                return None
-        elif {sender, recipient} != {send_from, send_to}:
-            return None
+    if is_card:
         image_vision = config.get('chatbot', {}).get('image_vision') == 'on'
         if not image_vision:
             return [{'type': 'text', 'text': '\n'.join(
                 part['text'] if part['type'] == 'text' else IMAGE_UNREAD_TEXT
                 for part in parts)}]
     else:
+        if im_message.get('ctype') != 'IMAGE':
+            return None
         if config.get('chatbot', {}).get('image_vision') != 'on':
             return [{'type': 'text', 'text': IMAGE_UNREAD_TEXT}]
         attachment = lanying_utils.safe_json_loads(im_message.get('attachment', ''))
@@ -7193,17 +7197,13 @@ def transform_image_references(config, app_id, content, image_ids=None):
         image_content = None
         end = match.end()
         if im_message:
-            sender = str(im_message['from']['uid'])
-            recipient = str(im_message['to']['uid'])
-            participants = {str(config['send_from']), str(config['send_to'])}
-            if sender in participants or recipient in participants:
-                image_content = get_im_vision_content(config, app_id, im_message)
-                if image_content is not None and get_message_card_parts(im_message):
-                    # A merged history entry can contain earlier/later text or
-                    # multiple cards. Replace only this card's fallback text.
-                    fallback = normalize_card_message(im_message)['content']
-                    if content.startswith(fallback, match.start()):
-                        end = match.start() + len(fallback)
+            image_content = get_im_vision_content(config, app_id, im_message)
+            if image_content is not None and get_message_card_parts(im_message):
+                # A merged history entry can contain earlier/later text or
+                # multiple cards. Replace only this card's fallback text.
+                fallback = normalize_card_message(im_message)['content']
+                if content.startswith(fallback, match.start()):
+                    end = match.start() + len(fallback)
         if image_content is None:
             placeholder = '[图片]' if config.get('chatbot', {}).get('image_vision') == 'on' else IMAGE_UNREAD_TEXT
             parts.append({'type': 'text', 'text': placeholder})
@@ -7239,26 +7239,20 @@ def image_edit_check_image_and_mask(config, app_id, function_args):
     image_id = function_args.get('image_id')
     modification_area = function_args.get('modification_area', {})
     im_message = get_im_message(image_id)
-    if im_message:
-        message_send_from = im_message['from']['uid']
-        message_send_to = im_message['to']['uid']
-        send_from = config['send_from']
-        send_to = config['send_to']
-        logging.info(f"fill_image_edit_body check sender | message_send_from:{message_send_from}, message_send_to:{message_send_to}, send_from:{send_from}, send_to:{send_to}")
-        if message_send_from == send_from or message_send_from == send_to or message_send_to == send_from or message_send_to == send_to:
-            attachment = lanying_utils.safe_json_loads(im_message.get('attachment', ''))
-            if 'url' in attachment:
-                attachment_url = attachment['url']
-                filename = lanying_utils.get_temp_filename(app_id, ".png")
-                extra = {'image_type': '1'}
-                result = lanying_im_api.download_url(config, app_id, send_from, attachment_url, filename, extra)
-                if result['result'] == 'ok':
-                    result = lanying_image.make_png_image_and_mask(filename, modification_area)
-                    return {
-                        'result': 'ok',
-                        'png_image': result['png_image'],
-                        'mask_image': result['mask_image']
-                    }
+    if im_message and im_message.get('ctype') == 'IMAGE' and same_im_conversation(config, app_id, im_message):
+        attachment = lanying_utils.safe_json_loads(im_message.get('attachment', ''))
+        if isinstance(attachment, dict) and attachment.get('url'):
+            attachment_url = attachment['url']
+            filename = lanying_utils.get_temp_filename(app_id, ".png")
+            extra = {'image_type': '1'}
+            result = lanying_im_api.download_url(config, app_id, config['send_from'], attachment_url, filename, extra)
+            if result['result'] == 'ok':
+                result = lanying_image.make_png_image_and_mask(filename, modification_area)
+                return {
+                    'result': 'ok',
+                    'png_image': result['png_image'],
+                    'mask_image': result['mask_image']
+                }
     return {'result': 'error', 'message': 'fail to get image from image_id'}
 
 def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset):
