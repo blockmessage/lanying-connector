@@ -25,6 +25,22 @@ class LoggingRedactionTests(unittest.TestCase):
         self.assertNotIn('private-page-text', logs)
         self.assertIn('webpage URL and content', logs)
 
+    def test_chat_request_omits_signed_image_urls(self):
+        app = Flask(__name__)
+        lanying_logging.register_http_logging(app)
+
+        @app.post('/v1/chat/completions')
+        def chat():
+            return {'choices': []}
+
+        with self.assertLogs(level='INFO') as captured:
+            app.test_client().post('/v1/chat/completions', json={'messages': [{'role': 'user', 'content': [
+                {'type': 'image_url', 'image_url': {'url': 'https://example.test/img?custom=private-image'}}]}]})
+        self.assertNotIn('private-image', '\n'.join(captured.output))
+        for key in ('sig', 'ceph_sign'):
+            self.assertNotIn('private-image', lanying_logging.format_log_value(
+                {'url': 'https://example.test/img?' + key + '=private-image'}))
+
     def test_inherited_history_bodies_are_not_logged(self):
         app = Flask(__name__)
         lanying_logging.register_http_logging(app)

@@ -172,13 +172,7 @@ def build_chat_prompt(config, msg_type, preset, messages, system_functions,
     else:
         preset.pop('functions', None)
         preset.pop('tools', None)
-    preset_message_lines = "\n".join([
-        f"{message.get('role','')}:{message.get('content','')}"
-        for message in messages
-    ])
-    logging.info(
-        f"==========final preset messages/functions============\n"
-        f"{preset_message_lines}\n{functions}")
+    logging.info("chat prompt prepared | messages:%s functions:%s", len(messages), len(functions))
     is_force_stream = lc_ext.get('force_stream') == True
     if is_force_stream:
         logging.info("force use stream")

@@ -28,7 +28,7 @@ def send_message(config, appId, fromUserId, toUserId, content, ext = {}, msg_con
                                           'content': content, 
                                           'config': json.dumps(msg_config, ensure_ascii=False),
                                           'ext': json.dumps(ext, ensure_ascii=False) if ext else ''})
-        logging.info(f"Send message, from={fromUserId} to={toUserId} content={content}")
+        logging.info(f"Send message, from={fromUserId} to={toUserId}")
         logging.info(sendResponse)
         try:
             res = sendResponse.json()
@@ -59,7 +59,7 @@ def send_group_message_sync(config, appId, fromUserId, groupId, content, ext = {
                                           'content': content, 
                                           'config': json.dumps(msg_config, ensure_ascii=False),
                                           'ext': json.dumps(ext, ensure_ascii=False) if ext else ''})
-        logging.info(f"Send message, from={fromUserId} groupId={groupId} content={content}")
+        logging.info(f"Send message, from={fromUserId} groupId={groupId}")
         logging.info(sendResponse)
         try:
             res = sendResponse.json()
@@ -80,7 +80,7 @@ def send_message_oper_sync(config, appId, fromUserId, toUserId, relatedMid, ctyp
     apiEndpoint = lanying_config.get_lanying_api_endpoint(appId)
     message_antispam = lanying_config.get_message_antispam(appId)
     if adminToken:
-        logging.info(f"Send message oper, from={fromUserId} to={toUserId} ctype={ctype}, content={content}, ext:{ext}, msg_config:{msg_config}, online_only:{online_only}")
+        logging.info(f"Send message oper, from={fromUserId} to={toUserId} ctype={ctype}, related_mid:{relatedMid}, online_only:{online_only}")
         msg_config['antispam_prompt'] = message_antispam
         sendResponse = requests.post(apiEndpoint + '/message/send',
                                     headers={'app_id': appId, 'access-token': adminToken},
@@ -103,7 +103,7 @@ def send_group_message_oper_sync(config, appId, fromUserId, toUserId, relatedMid
     apiEndpoint = lanying_config.get_lanying_api_endpoint(appId)
     message_antispam = lanying_config.get_message_antispam(appId)
     if adminToken:
-        logging.info(f"Send group message oper, from={fromUserId} to={toUserId} ctype={ctype}, content={content}, ext:{ext}, msg_config:{msg_config}, online_only:{online_only}")
+        logging.info(f"Send group message oper, from={fromUserId} to={toUserId} ctype={ctype}, related_mid:{relatedMid}, online_only:{online_only}")
         msg_config['antispam_prompt'] = message_antispam
         sendResponse = requests.post(apiEndpoint + '/message/send',
                                     headers={'app_id': appId, 'access-token': adminToken},

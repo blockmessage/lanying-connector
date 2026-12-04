@@ -374,6 +374,45 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     json.dumps({'bmx_card_v1': [{'type': 'text', 'text': '你好'}]})):
             self.assertEqual('你好', m.normalize_card_message(dict(msg, ext=raw))['content'])
 
+    def test_messages_callback_omits_card_urls_including_reply_rejection(self):
+        from flask import request
+        from lanying_logging import register_http_logging
+        from test_embedding_submission import load_functions
+
+        m = importlib.import_module('openai_service')
+        app = Flask(__name__)
+        register_http_logging(app)
+        config = mock.Mock()
+        config.get_service_list.return_value = ['openai']
+        config.get_service_config.return_value = {'lanying_callback_signature': 'offline'}
+        worker = mock.Mock()
+        worker.submit.side_effect = lambda fn, args: fn(args)
+
+        def handle_message(args):
+            cfg, _, msg = args
+            result = m.handle_chat_message_try(cfg, m.normalize_card_message(msg), 1, '200')
+            self.assertEqual('error', result['result'])
+
+        ns = dict(app=app, request=request, json=json, logging=logging, lanying_config=config,
+                  addMsgReceivedCnt=mock.Mock(), executor=worker, handle_lanying_messages=handle_message)
+        load_functions('lanying_connector.py', {'messages'}, ns)
+        app.add_url_rule('/messages', view_func=ns['messages'], methods=['POST'])
+        for msg_type in ('CHAT', 'GROUPCHAT'):
+            msg = self.card_message(msg_type)
+            ext = json.loads(msg['ext'])
+            ext['bmx_card_v1'][0]['url'] = 'https://storage.example.test/private.jpg?custom=offline-card-signature'
+            msg['ext'] = json.dumps(ext)
+            with self.subTest(msg_type=msg_type), mock.patch.object(m, 'is_chatbot_user_id', return_value=True), \
+                    mock.patch.object(m, 'get_ai_message_round', return_value=3), self.assertLogs(level='INFO') as captured:
+                response = app.test_client().post('/messages', headers={'signature': 'offline'}, json=msg)
+            self.assertEqual(200, response.status_code)
+            logs = '\n'.join(captured.output)
+            self.assertIn('connector http request', logs)
+            self.assertIn('round limit reached', logs)
+            self.assertIn(msg['msgId'], logs)
+            self.assertNotIn('private.jpg', logs)
+            self.assertNotIn('offline-card-signature', logs)
+
     def test_card_malformed_fields_do_not_become_images(self):
         m = importlib.import_module('openai_service')
         msg = self.card_message()
@@ -770,6 +809,40 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             edit = m.image_edit_check_image_and_mask(self.card_config(), 'app', {'image_id': 'card-1'})
             self.assertEqual('error', edit['result'])
             download.assert_not_called()
+
+    def test_image_plugins_do_not_log_the_image_url_or_edit_a_text_card(self):
+        m = importlib.import_module('openai_service')
+        signed_url = 'https://storage.example.test/photo?custom=offline-plugin-secret'
+        for rule in ('image_vision', 'image_edit'):
+            with self.subTest(rule=rule), ExitStack() as stack:
+                function = {'name': 'photo', 'function_call': {'type': 'http', 'method': 'post',
+                            'url': 'https://plugin.example.test', 'response_rules': [rule]}}
+                preset = {'functions': [function], 'messages': [{'role': 'user', 'content': '[图片][image_id:card-1]'}]}
+                call = {'id': 'call', 'type': 'function', 'function': {'name': 'photo',
+                        'arguments': json.dumps({'image_ids': ['card-1'], 'image_id': 'card-1'})}}
+                stack.enter_context(mock.patch.object(m.lanying_ai_plugin, 'fill_function_info', create=True,
+                                                      side_effect=lambda app, info, *_: info))
+                stack.enter_context(mock.patch.object(m.lanying_utils, 'is_valid_public_url', return_value=True))
+                stack.enter_context(mock.patch.object(m.lanying_utils, 'url_for_log', create=True, return_value='offline'))
+                card = dict(self.card_message(), attachment=json.dumps({'url': signed_url}))
+                stack.enter_context(mock.patch.object(m, 'get_im_message', return_value=card))
+                stack.enter_context(mock.patch.object(m.lanying_im_api, 'get_card_image_download_url',
+                                                      return_value=signed_url, create=True))
+                download = stack.enter_context(mock.patch.object(m.lanying_im_api, 'download_url', create=True))
+                post = stack.enter_context(mock.patch.object(m.requests, 'request', return_value=mock.Mock(
+                    status_code=200, text='{"choices": []}')))
+                stack.enter_context(mock.patch.object(m, 'append_message'))
+                stack.enter_context(mock.patch.object(m, 'add_debug_message'))
+                with self.assertLogs(level='INFO') as logs:
+                    res = m.handle_function_call('app', self.card_config(), call, preset, '', {}, 'openai',
+                                                 {}, [], [], {}, continue_chat=False)
+                download.assert_not_called()
+                if rule == 'image_edit':
+                    post.assert_not_called()
+                    self.assertEqual('invalid_image_reference', res['code'])
+                else:
+                    self.assertIn(signed_url, json.dumps(post.call_args.kwargs['json']))
+                self.assertNotIn('offline-plugin-secret', '\n'.join(logs.output))
 
     def test_card_history_round_trip_keeps_reference_and_text(self):
         m = importlib.import_module('openai_service')

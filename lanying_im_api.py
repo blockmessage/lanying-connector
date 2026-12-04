@@ -701,7 +701,7 @@ def post_send_message(config, app_id, from_user_id, to_user_id, type, content_ty
             attachment['url'] = download_url
     if not ('skip_antispam_prompt' in extra and extra['skip_antispam_prompt'] == True):
         msg_config['antispam_prompt'] = message_antispam
-    logging.info(f"Send message start post, from={from_user_id} to={to_user_id} type={type}, content_type={content_type} content={content} extra={extra}, attachment={attachment}")
+    logging.info(f"Send message start post, from={from_user_id} to={to_user_id} type={type}, content_type={content_type}")
     return requests.post(
         apiEndpoint + '/message/send',
         headers={'app_id': app_id, 'access-token': adminToken},
@@ -709,7 +709,6 @@ def post_send_message(config, app_id, from_user_id, to_user_id, type, content_ty
     )
 
 def send_message_sync(config, app_id, from_user_id, to_user_id, type, content_type, content, extra = {}):
-    logging.info(f"Send message received, from={from_user_id} to={to_user_id} type={type}, content_type={content_type} content={content} extra={extra}")
     adminToken = config['lanying_admin_token']
     if adminToken:
         sendResponse = post_send_message(config, app_id, from_user_id, to_user_id, type, content_type, content, extra)

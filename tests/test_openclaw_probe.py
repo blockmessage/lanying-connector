@@ -388,6 +388,24 @@ class OpenClawProbeTests(unittest.TestCase):
         self.assertEqual(out["probe_summary_text"], "ok")
         self.assertNotIn("password", out)
 
+    def test_forwarded_card_keeps_image_url_out_of_router_logs(self):
+        m = lanying_openclaw
+        node = {'node_id': 'node', 'user_id': 'node-user', 'app_id': 'app', 'status': 'normal'}
+        url = 'https://storage.example.test/photo?custom=offline-card-signature'
+        ext = json.dumps({'bmx_card_v1': [{'type': 'image', 'url': url}]})
+        msg = {'msgId': 'card-1', 'from': {'uid': 'user'}, 'to': {'uid': 'bot'},
+               'type': 'CHAT', 'ctype': 'TEXT', 'content': '[图片]', 'config': '{}', 'ext': ext}
+        with mock.patch.object(m, 'get_node_chatbot_id', return_value='bot-id'), \
+                mock.patch.object(m.lanying_chatbot, 'get_chatbot', return_value={'user_id': 'bot'}), \
+                mock.patch.object(m.lanying_im_api, 'send_message_sync', return_value=1) as send, \
+                self.assertLogs(level='INFO') as logs:
+            self.assertEqual('', m.redirect_to_openclaw(node, msg))
+            event = send.call_args.args[-1]['ext']['openclaw']
+            self.assertEqual(ext, event['message']['ext'])
+            m.handle_client_event(event, 'app', 'node-user', 'COMMAND')
+        self.assertIn('card-1', '\n'.join(logs.output))
+        self.assertNotIn('offline-card-signature', '\n'.join(logs.output))
+
     def test_handle_client_event_probe_report_updates_node_state(self):
         m = lanying_openclaw
         node_info = {

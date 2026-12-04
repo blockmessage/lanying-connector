@@ -275,8 +275,8 @@ def messages():
     addMsgReceivedCnt(1)
     text = request.get_data(as_text=True)
     data = json.loads(text)
-    logging.info(data)
     appId = data['appId']
+    logging.info("IM callback received | app_id:%s msg_id:%s type:%s", appId, data.get("msgId"), data.get("type"))
     headSignature = request.headers.get('signature','')
     service_list = lanying_config.get_service_list()
     for service in service_list:

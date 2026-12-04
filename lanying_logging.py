@@ -36,7 +36,7 @@ _SENSITIVE_CONTAINERS = {
 _SENSITIVE_QUERY_PATTERN = re.compile(
     r'(?i)(authorization|access[_-]?token|refresh[_-]?token|'
     r'(?:[a-z0-9]+[_-])*token|api[_-]?key|client[_-]?secret|secret[_-]?key|'
-    r'password|credential|private[_-]?key|signature|file[_-]?sign|'
+    r'password|credential|private[_-]?key|signature|sig|(?:file|ceph)[_-]?sign|'
     r'x-oss-credential|x-oss-signature)=([^&\s]+)'
 )
 _AUTH_VALUE_PATTERN = re.compile(r'(?i)\b(Bearer|Basic)\s+[^\s,}\]]+')
@@ -121,7 +121,7 @@ def _omitted_body_for_log(path):
         return {'_omitted': 'webpage URL and content'}
     if path in _GROW_AI_TASK_PATHS:
         return {'_omitted': 'Grow AI task content'}
-    if path == '/service/openai/sync_messages' or path.startswith((
+    if path in ('/messages', '/service/openai/sync_messages', '/v1/chat/completions') or path.startswith((
             '/service/agent_tools/seenical/conversations/history',
             '/service/agent_tools/seenical/conversations/configuration',
             '/service/agent_tools/seenical/conversations/writing_preferences')):

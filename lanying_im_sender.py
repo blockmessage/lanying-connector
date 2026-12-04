@@ -27,8 +27,7 @@ def send_message(app_id, from_user_id, to_user_id, content, ext=None):
         return None
     ext = ext or {}
     logging.info(
-        "Send message, from=%s to=%s content=%s, ext:%s",
-        from_user_id, to_user_id, content, ext)
+        "Send message, from=%s to=%s", from_user_id, to_user_id)
     response = requests.post(
         api_endpoint + '/message/send',
         headers={'app_id': app_id, 'access-token': admin_token},
@@ -100,10 +99,8 @@ def send_message_oper(
     msg_config = msg_config or {}
     msg_config['antispam_prompt'] = message_antispam
     logging.info(
-        "Send message oper, from=%s to=%s ctype=%s, content=%s, ext:%s, "
-        "msg_config:%s, online_only:%s",
-        from_user_id, to_user_id, content_type, content, ext, msg_config,
-        online_only)
+        "Send message oper, from=%s to=%s ctype=%s related_mid=%s online_only=%s",
+        from_user_id, to_user_id, content_type, related_mid, online_only)
     response = requests.post(
         api_endpoint + '/message/send',
         headers={'app_id': app_id, 'access-token': admin_token},

@@ -91,7 +91,7 @@ class ReplySender:
             dependencies.reply_message_async(config, reply, reply_ext)
             if (group_history is not None
                     and dependencies.get_is_sync_mode(config)):
-                logging.info(f"ADD HISTORY CONFIG:{config}")
+                logging.info("add group reply history | app_id:%s group_id:%s", app_id, config['reply_to'])
                 redis = dependencies.redis_provider()
                 history_list_key = dependencies.group_history_key(
                     app_id, config['reply_to'])

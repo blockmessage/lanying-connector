@@ -382,7 +382,7 @@ def handle_request(request, request_type):
     path = request.path
     if request_type == 'json':
         text = request.get_data(as_text=True)
-        logging.info(f"receive api json request: path: {path}, text:{text}")
+        logging.info("receive API JSON request | path:%s", path)
         preset = json.loads(text)
     else:
         preset = {}
@@ -701,13 +701,13 @@ def forward_request(app_id, request, auth_info, force_no_stream, request_type, f
             stream_options = request_json.get('stream_options') or {}
             drop_stream_usage_line = not stream_options.get('include_usage', False)
             request_json['stream_options'] = dict(stream_options, include_usage=True)
-            logging.info(f"forward request stream start: app_id:{app_id}, url:{url}, request_json:{request_json}")
+            logging.info("forward streaming request | app_id:%s, model:%s", app_id, model)
             data = json.dumps(request_json)
             response = requests.post(url, data=data, headers=headers, stream=True)
             logging.info(f"forward request stream finish: app_id:{app_id}, status_code: {response.status_code}")
             return (stream, response, drop_stream_usage_line)
         else:
-            logging.info(f"forward request start: app_id:{app_id}, url:{url}, request_json:{request_json}")
+            logging.info("forward request | app_id:%s, model:%s", app_id, model)
             data = json.dumps(request_json)
             response = requests.post(url, data=data, headers=headers)
             logging.info(f"forward request finish: app_id:{app_id}, status_code: {response.status_code}")
@@ -869,7 +869,7 @@ def check_message_need_reply(config, msg, chatbot_user_id=None):
             try:
                 ext = json.loads(msg['ext'])
                 if ext.get('ai',{}).get('role', 'none') == 'ai':
-                    logging.info(f"hard stop message reply for ai role | msg:{msg}")
+                    logging.info("hard stop message reply for ai role | msg_id:%s", msg.get("msgId"))
                     return {'result':'error', 'msg':''} # message is from ai
             except Exception as e:
                 pass
@@ -879,10 +879,10 @@ def check_message_need_reply(config, msg, chatbot_user_id=None):
                 logging.info(f"check_message_need_reply round | app_id:{app_id}, fromUserId:{fromUserId}, toUserId:{toUserId}, round:{round}")
                 limit = 3
                 if round == limit:
-                    logging.info(f"soft stop message reply for round limit reached | round:{round}/{limit}, msg:{msg}")
+                    logging.info(f"soft stop message reply for round limit reached | round:{round}/{limit}, msg_id:{msg.get('msgId')}")
                     return {'result':'error', 'code':'rate_limit_reached', 'msg':'您发消息速度过快，请稍后再试。'}
                 elif round > limit:
-                    logging.info(f"hard stop message reply for round limit reached | round:{round}/{limit}, msg:{msg}")
+                    logging.info(f"hard stop message reply for round limit reached | round:{round}/{limit}, msg_id:{msg.get('msgId')}")
                     return {'result':'error', 'msg':''}
             except Exception as e:
                 pass
@@ -896,7 +896,7 @@ def check_message_need_reply(config, msg, chatbot_user_id=None):
             try:
                 ext = json.loads(msg['ext'])
                 if ext.get('ai',{}).get('role', 'none') == 'ai':
-                    logging.info(f"hard stop group message reply for ai role | msg:{msg}")
+                    logging.info("hard stop group message reply for ai role | msg_id:%s", msg.get("msgId"))
                     return {'result':'error', 'msg':''} # message is from ai
             except Exception as e:
                 pass
@@ -906,10 +906,10 @@ def check_message_need_reply(config, msg, chatbot_user_id=None):
                 logging.info(f"check_message_need_reply round | app_id:{app_id}, groupId:{group_id}, round:{round}")
                 limit = 3
                 if round == limit:
-                    logging.info(f"soft stop group message reply for round limit reached | round:{round}/{limit}, msg:{msg}")
+                    logging.info(f"soft stop group message reply for round limit reached | round:{round}/{limit}, msg_id:{msg.get('msgId')}")
                     return {'result':'error', 'code':'rate_limit_reached', 'msg':'您发消息速度过快，请稍后再试。'}
                 elif round > limit:
-                    logging.info(f"hard stop group message reply for round limit reached | round:{round}/{limit}, msg:{msg}")
+                    logging.info(f"hard stop group message reply for round limit reached | round:{round}/{limit}, msg_id:{msg.get('msgId')}")
                     return {'result':'error', 'msg':''}
             except Exception as e:
                 pass
@@ -1454,7 +1454,7 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
     msg_type = msg['type']
     checkres = check_message_need_reply(config, msg, chatbot_user_id)
     if checkres['result'] == 'error':
-        logging.info(f"stop reply message | msg:{msg}")
+        logging.info("stop reply message | msg_id:%s", msg.get("msgId"))
         return checkres
     config['enable_debug_message'] = True
     add_debug_message(config, "处理开始")
@@ -2234,7 +2234,6 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
                 return history_result
             userHistoryList = history_result['data']
             for userHistory in userHistoryList:
-                logging.info(f'userHistory:{userHistory}')
                 messages.append(userHistory)
         messages.append({"role": "user", "content": ask_message_content})
     else:
@@ -2246,7 +2245,6 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
                 return history_result
             userHistoryList = list(history_result['data'])
             for userHistory in userHistoryList:
-                logging.info(f'GroupHistory:{userHistory}')
                 messages.append(userHistory)
     for function_info in system_functions + user_functions:
         function_name = function_info.get('name', '')
@@ -2288,7 +2286,7 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
                 logging.info(
                     f"redirect_to_openclaw router_request target | app_id:{app_id}, group_id:{group_id}, chatbot_id:{chatbot_id}, chatbot_user_id:{chatbot_user_id}, node_id:{openclaw_node_info.get('node_id', '')}, cold_start:{is_cold_start}"
                 )
-        logging.info(f"redirect_to_openclaw | node: {openclaw_node_info}, msg: {msg}")
+        logging.info("redirect_to_openclaw | node_id:%s msg_id:%s", openclaw_node_info.get("node_id"), msg.get("msgId"))
         redirect_result = lanying_openclaw.redirect_to_openclaw(
             openclaw_node_info,
             msg,
@@ -2572,7 +2570,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                     body['messages'] = vision_messages
                     if 'image_ids' in body:
                         del body['image_ids']
-                    logging.info(f"image_vision body: {json.dumps(body, ensure_ascii=False, indent = 2)}")
+                    logging.info("image vision callback prepared | message_count:%s", len(vision_messages))
                 if 'image_edit' in response_rules:
                     result = image_edit_check_image_and_mask(config, app_id, function_args)
                     if 'modification_area' in body:
@@ -3103,7 +3101,7 @@ def loadHistory(config, app_id, redis, historyListKey, content, messages, now, p
             now_history_content = nowHistory.get('content','')
             now_history_bytes = text_byte_size(now_history_content)
             history_bytes += now_history_bytes
-            logging.info(f"history_bytes: app_id={app_id}, content={now_history_content}, bytes={now_history_bytes}")
+            logging.info(f"history_bytes: app_id={app_id}, bytes={now_history_bytes}")
         if history_count > history_msg_count_min:
             if history_count > history_msg_count_max:
                 logging.info(f"stop history for history_msg_count_max: app_id={app_id}, history_msg_count_max={history_msg_count_max}, history_count={history_count}")
@@ -3220,7 +3218,7 @@ def loadGroupHistory(config, app_id, redis, historyListKey, content, messages, n
             now_history_content = nowHistory.get('content','')
             now_history_bytes = text_byte_size(now_history_content)
             history_bytes += now_history_bytes
-            logging.info(f"history_bytes: app_id={app_id}, content={now_history_content}, bytes={now_history_bytes}")
+            logging.info(f"history_bytes: app_id={app_id}, bytes={now_history_bytes}")
         if history_count > history_msg_count_min:
             if history_count > history_msg_count_max:
                 logging.info(f"stop history for history_msg_count_max: app_id={app_id}, history_msg_count_max={history_msg_count_max}, history_count={history_count}")
@@ -3439,7 +3437,7 @@ def addHistory(redis, historyListKey, history):
         history['assistant'], history['assistant_metadata'] = format_content_and_metadata(history['assistant'], history['assistant_metadata'])
     if 'content' in history and 'metadata' in history:
         history['content'], history['metadata'] = format_content_and_metadata(history['content'], history['metadata'])
-    logging.info(f"Add History to Redis: historyKey:{historyListKey}, history:{history}")
+    logging.info("add history to Redis | key:%s", historyListKey)
     if redis:
         Count = redis.rpush(historyListKey, json.dumps(history))
         redis.expire(historyListKey, expireSeconds)
@@ -4360,7 +4358,6 @@ def calc_used_text_size(preset, response, model_config):
             text_size += sum(text_byte_size(text) for text in texts if isinstance(text, str))
     except Exception as e:
         logging.exception("calc_used_text_size error:")
-        logging.info(f"preset: {preset}, reponse: {response}, model_config: {model_config}")
     return text_size
 
 def get_message_quota_period(config):
@@ -6983,7 +6980,7 @@ def replyMessageOperAsync(config, stream_msg_id, oper_type, content, ext, msg_co
         else:
             return lanying_message.send_group_message_oper_async(config, app_id, reply_from, reply_to, stream_msg_id, oper_type, content, ext, msg_config, online_only)
     else:
-        logging.info(f"Skip replyMessageOperAsync for config:{config}")
+        logging.info("Skip replyMessageOperAsync | app_id:%s", config.get("app_id"))
 
 def is_add_debug_message(ext):
     try:

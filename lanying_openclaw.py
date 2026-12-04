@@ -6416,7 +6416,8 @@ def maybe_auto_repair_probe_mismatch(node_info, event):
         )
 
 def handle_client_event(event, app_id, user_id, ctype):
-    logging.info(f"handle client event | event: {event}, app_id: {app_id}, user_id: {user_id}, ctype: {ctype}")
+    logging.info("handle client event | type:%s app_id:%s user_id:%s ctype:%s",
+                 event['type'], app_id, user_id, ctype)
     if event['type'] == 'online':
         node_list = get_nodes_by_user_id(app_id, user_id)
         plugin_version = str(event.get('plugin_version', '')).strip()
@@ -6524,7 +6525,7 @@ def handle_client_event(event, app_id, user_id, ctype):
             sync_session_mapping_snapshot_to_node(updated_node)
     elif event['type'] == 'router_reply':
         if ctype != 'COMMAND':
-            logging.info(f"handle_client_event skip not command router_reply | ctype: {ctype}, event: {event}")
+            logging.info(f"handle_client_event skip not command router_reply | ctype: {ctype}")
             return
         suppression_reason = str(event.get('suppression_reason', '')).strip()
         if suppression_reason == 'duplicate_parent_after_subagent':
@@ -6536,11 +6537,10 @@ def handle_client_event(event, app_id, user_id, ctype):
         node_list = get_nodes_by_user_id(app_id, user_id)
         for node in node_list:
             node_id = node['node_id']
-            logging.info(f"handle_client router_reply | node_id: {node_id}, event: {event}")
+            logging.info(f"handle_client router_reply | node_id: {node_id}")
             if 'message' in event:
                 meta_message = event['message']
                 message = convert_from_meta_message(meta_message)
-                logging.info(f"convert_from_meta_message: meta_message{meta_message}, message: {message}")
                 router_reply_message(app_id, node, message)
             return
     elif event['type'] in ['session_message_sync', 'session_transcript_observed']:
@@ -6552,7 +6552,7 @@ def handle_client_event(event, app_id, user_id, ctype):
             handle_session_message_sync_event(app_id, node, event)
 
 def router_reply_message(app_id, node_info, message):
-    logging.info(f"router_reply_message start | node: {node_info}, message: {message}")
+    logging.info("router_reply_message start | node_id:%s msg_id:%s", node_info['node_id'], message.get('msgId'))
     node_id = node_info['node_id']
     chatbot_user_id = resolve_bound_chatbot_user_id(app_id, node_id)
     if chatbot_user_id == '':
@@ -6566,7 +6566,7 @@ def router_reply_message(app_id, node_info, message):
     content = strip_router_reply_current_prefix(message['content'])
     to_id = message['to']['uid']
     if str(chatbot_user_id) == str(to_id):
-        logging.info(f"router_reply_message stop for to is chatbot | chatbot_user_id: {chatbot_user_id}, to_id: {to_id}, message: {message}")
+        logging.info(f"router_reply_message stop for to is chatbot | chatbot_user_id: {chatbot_user_id}, to_id: {to_id}")
         return
     ext = build_router_reply_delivery_ext(message)
     openclaw_ext = ext.get('openclaw', {}) if isinstance(ext.get('openclaw', {}), dict) else {}
@@ -7719,7 +7719,7 @@ def redirect_to_openclaw(node_info, message, knowledge='', router_type='router_r
     content_type = 6 # COMMAND = 6;
     content = ''
     if str(message['from']['uid']) == str(chatbot_user_id):
-        logging.info(f"redirect_to_openclaw force stop for from chatbot_id | chatbot_user_id: {chatbot_user_id}, message: {message}")
+        logging.info("redirect_to_openclaw skipped sender | chatbot_user_id:%s msg_id:%s", chatbot_user_id, message.get("msgId"))
         return ''
     # if message['to']['uid'] == node_user_id:
     #     logging.info(f"redirect_to_openclaw force stop for to node_user_id | node_user_id: {node_user_id}, message: {message}")
@@ -7727,7 +7727,7 @@ def redirect_to_openclaw(node_info, message, knowledge='', router_type='router_r
     if str(message['to']['uid']) == str(chatbot_user_id):
         message['to']['uid'] = node_user_id
     meta_message = convert_to_meta_message(message, str(chatbot_user_id), node_user_id)
-    logging.info(f"redirect_to_openclaw transform meta | message: {message}, meta: {meta_message}")
+    logging.info("redirect_to_openclaw | node_id:%s msg_id:%s route:%s", node_id, message.get("msgId"), router_type)
     ext = {
         'openclaw': {
             'type': router_type,
