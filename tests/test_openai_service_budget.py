@@ -2754,6 +2754,26 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                                               m.ModelResponse(response, preset, None), {}, {}, 'share', {}, {})
                     self.assertEqual(texts[0], result.response['reply'])
 
+    def test_audio_upload_failure_sends_transcript_or_configured_notice_once(self):
+        m = importlib.import_module('openai_service')
+        config = {'app_id': 'app', 'reply_msg_type': 'CHAT', 'reply_to': '1', 'reply_from': '2', 'request_msg_id': 'req'}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m, 'add_ai_message_cnt'))
+            stack.enter_context(mock.patch.object(m.AudioSegment, 'from_file', create=True))
+            stack.enter_context(mock.patch.object(m.os.path, 'getsize', return_value=12))
+            upload = stack.enter_context(mock.patch.object(m.lanying_im_api, 'upload_chat_file', create=True))
+            notice = stack.enter_context(mock.patch.object(m.lanying_config, 'get_message_404', return_value='配置的提示', create=True))
+            send = stack.enter_context(mock.patch.object(m, 'replyMessageAsync'))
+            for transcript, result in [('', {'result': 'error'}), ('  ', m.requests.exceptions.Timeout()),
+                                       ('这是转写', {'result': 'error'})]:
+                with self.subTest(transcript=transcript):
+                    upload.side_effect = [result]
+                    m.replyAudioMessageAsync(config, transcript, 'voice.mp3', {})
+                    send.assert_called_once_with(config, transcript if transcript.strip() else '配置的提示', {})
+                    self.assertEqual([] if transcript.strip() else [mock.call('app')], notice.call_args_list)
+                    send.reset_mock()
+                    notice.reset_mock()
+
     def test_media_tool_reply_suppresses_only_the_empty_notice(self):
         m = importlib.import_module('openai_service')
         config = {'app_id': 'app', 'reply_msg_type': 'CHAT', 'reply_to': '1', 'reply_from': '2'}

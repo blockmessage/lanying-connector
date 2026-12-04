@@ -594,7 +594,7 @@ def get_user_file_upload_url(app_id, user_id, file_type, to_type, to_id):
         }
         response = requests.get(apiEndpoint + '/file/upload/chat',
                                     headers={'app_id': app_id, 'access-token': adminToken, 'user_id': str(user_id)},
-                                    params=params)
+                                    params=params, timeout=(3, 10))
         result = response.json()
         logging.info(f"get_user_file_upload_url, app_id={app_id} user_id={user_id}, params={params}, result:{result}")
         return result
@@ -643,9 +643,6 @@ def upload_chat_file(app_id, user_id, file_suffix, file_content_type, file_type,
         upload_url = upload_info_data.get('upload_url', '')
         download_url = upload_info_data.get('download_url', '')
         oss_body_param = upload_info_data.get('oss_body_param', {})
-        files = {
-            'file': (f'file.{file_suffix}', open(filename, 'rb'), file_content_type),
-        }
         data = {
             'OSSAccessKeyId': oss_body_param.get('OSSAccessKeyId', ''),
             'policy': oss_body_param.get('policy', ''),
@@ -653,7 +650,9 @@ def upload_chat_file(app_id, user_id, file_suffix, file_content_type, file_type,
             'callback': oss_body_param.get('callback', ''),
             'key': oss_body_param.get('key', ''),
         }
-        response = requests.post(upload_url, headers={}, files=files, data=data)
+        with open(filename, 'rb') as upload_file:
+            files = {'file': (f'file.{file_suffix}', upload_file, file_content_type)}
+            response = requests.post(upload_url, headers={}, files=files, data=data, timeout=(3, 60))
         logging.info(f"upload to oss result | app_id:{app_id}, user_id:{user_id}, response.status_code:{response.status_code}, response_text:{response.text}")
         if response.status_code == 200:
             return {'result': 'ok', 'url': download_url}

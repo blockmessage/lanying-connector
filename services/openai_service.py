@@ -6937,12 +6937,17 @@ def replyAudioMessageAsync(config, content, audio_filename, ext = {}):
             "fLen": file_size,
             'duration': duration
         }
-        upload_res = lanying_im_api.upload_chat_file(app_id, reply_from, 'mp3', 'audio/mpeg', file_type, to_type, reply_to, audio_filename)
+        try:
+            upload_res = lanying_im_api.upload_chat_file(app_id, reply_from, 'mp3', 'audio/mpeg', file_type, to_type, reply_to, audio_filename)
+        except requests.exceptions.RequestException as error:
+            logging.warning("IM audio upload failed | msg_id:%s error_type:%s", request_msg_id, type(error).__name__)
+            upload_res = {'result': 'error'}
         if upload_res['result'] == 'ok':
             download_url = upload_res['url']
             attachment['url'] = download_url
         else:
-            return replyMessageAsync(config, content, ext)
+            fallback = content if content and content.strip() else lanying_config.get_message_404(app_id)
+            return replyMessageAsync(config, fallback, ext)
         if get_is_sync_mode(config):
             add_sync_mode_audio_message(config, reply_msg_type, reply_from, reply_to, content, ext, {}, attachment)
             return

@@ -40,6 +40,18 @@ lanying_im_api = _load_lanying_im_api()
 
 
 class LanyingImApiTests(unittest.TestCase):
+    def test_audio_upload_sets_timeouts_on_both_http_requests(self):
+        lookup = mock.Mock()
+        lookup.json.return_value = {'code': 200, 'data': {'upload_url': 'https://oss.example/upload',
+                                                         'download_url': 'https://im.example/audio'}}
+        with mock.patch.object(lanying_im_api.requests, 'get', return_value=lookup) as get, \
+             mock.patch.object(lanying_im_api.requests, 'post', return_value=mock.Mock(status_code=200)) as post, \
+             mock.patch('builtins.open', mock.mock_open(read_data=b'audio')):
+            result = lanying_im_api.upload_chat_file('app', 'bot', 'mp3', 'audio/mpeg', 104, 1, 'user', 'voice.mp3')
+        self.assertEqual({'result': 'ok', 'url': 'https://im.example/audio'}, result)
+        self.assertEqual((3, 10), get.call_args.kwargs['timeout'])
+        self.assertEqual((3, 60), post.call_args.kwargs['timeout'])
+
     def test_summarize_conversation_result_for_log_omits_message_bodies(self):
         summary = lanying_im_api.summarize_conversation_result_for_log({
             "code": 200,
