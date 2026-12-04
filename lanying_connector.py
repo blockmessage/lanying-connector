@@ -1,5 +1,7 @@
 import os
 from flask import Flask, Response, request, render_template, send_file
+from werkzeug.datastructures import Headers
+from werkzeug.http import remove_hop_by_hop_headers
 import requests
 import logging
 import json
@@ -513,6 +515,22 @@ def get_message_limit_state(service):
         return resp
     resp = app.make_response({'code':401, 'message':'bad authorization'})
     return resp
+
+
+def openai_stream_response(upstream, generate):
+    headers = Headers(getattr(upstream, 'headers', {}).items())
+    # The connector emits a new SSE body. Keep upstream request IDs and rate limits.
+    connection_headers = headers.get('Connection', '').split(',')
+    remove_hop_by_hop_headers(headers)
+    body_headers = ['Content-Length', 'Content-Encoding', 'Content-Range', 'ETag', 'Content-MD5',
+                    'Last-Modified', 'Digest', 'Content-Digest', 'Repr-Digest']
+    for name in connection_headers + body_headers:
+        headers.remove(name.strip())
+    headers['Cache-Control'] = 'no-cache'
+    return Response(generate(), status=getattr(upstream, 'status_code', 200), headers=headers,
+                    content_type='text/event-stream; charset=utf-8')
+
+
 @app.route("/v1/chat/completions", methods=["POST"])
 @app.route("/v1/models", methods=["GET"])
 @app.route("/v1/embeddings", methods=["POST"])
@@ -533,15 +551,7 @@ def openai_request():
             response = res['response']
             iter = res.get('iter')
             if iter:
-                if isinstance(response, dict):
-                    headers = {
-                        'Content-Type': 'text/event-stream; charset=utf-8',
-                        'Cache-Control': 'no-cache',
-                        'Connection': 'keep-alive'
-                    }
-                    return Response(iter(), status=200, headers=headers)
-                else:
-                    return Response(iter(), status=response.status_code, headers=response.headers.items())
+                return openai_stream_response(response, iter)
             else:
                 if isinstance(response, dict):
                     response_json = json.dumps(response, ensure_ascii=False, separators=(",", ":"))
@@ -570,7 +580,7 @@ def openai_form_request():
             response = res['response']
             iter = res.get('iter')
             if iter:
-                return Response(iter(), status=response.status_code, headers=response.headers.items())
+                return openai_stream_response(response, iter)
             else:
                 response.headers['Content-Encoding'] = 'identity'
                 resp = Response(response.content, status=response.status_code, headers=response.headers.items())

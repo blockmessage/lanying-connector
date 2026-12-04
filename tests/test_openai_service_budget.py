@@ -2819,6 +2819,42 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual(frames[-1]['usage'], ledger.call_args.args[6]['usage'])
             self.assertEqual(4, ledger.call_args.args[3])
 
+    def test_rewritten_sse_http_headers_match_the_streamed_body(self):
+        from flask import Response, request
+        from requests import Response as UpstreamResponse
+        from werkzeug.datastructures import Headers
+        from werkzeug.http import remove_hop_by_hop_headers
+        from test_embedding_submission import load_functions
+        service = mock.Mock()
+        app = Flask(__name__)
+        ns = dict(app=app, Response=Response, request=request, Headers=Headers,
+                  remove_hop_by_hop_headers=remove_hop_by_hop_headers, get_service_module=lambda _: service)
+        load_functions('lanying_connector.py', {'openai_stream_response', 'openai_request', 'openai_form_request'}, ns)
+        for path, handler in (('/v1/chat/completions', 'openai_request'), ('/v1/images/edits', 'openai_form_request')):
+            app.add_url_rule(path, handler, ns[handler], methods=['POST'])
+        upstream = UpstreamResponse()
+        upstream.status_code = 200
+        upstream.headers.update({
+            'Content-Length': '1', 'Content-Encoding': 'gzip', 'Transfer-Encoding': 'chunked',
+            'ETag': 'old', 'Connection': 'keep-alive, X-Upstream', 'X-Upstream': 'internal',
+            'X-Request-Id': 'request-id'})
+        for path in ('/v1/chat/completions', '/v1/images/edits'):
+            with self.subTest(path=path), ExitStack() as stack:
+                chunks = [{'choices': [{'delta': {'content': 'answer'}, 'finish_reason': 'stop'}]}]
+                stream, ledger = self._api_stream(stack, 'openai', chunks, True)
+                service.handle_request.return_value = {'result': 'ok', 'response': upstream, 'iter': lambda: stream}
+                with app.test_client().post(path, buffered=False) as response:
+                    self.assertEqual(200, response.status_code)
+                    self.assertEqual('text/event-stream', response.mimetype)
+                    self.assertEqual('request-id', response.headers['X-Request-Id'])
+                    for header in ('Content-Length', 'Content-Encoding', 'Transfer-Encoding', 'ETag', 'Connection', 'X-Upstream'):
+                        self.assertNotIn(header, response.headers)
+                    body = response.get_data(as_text=True)
+                    self.assertIn('answer', body)
+                    self.assertIn('"usage"', body)
+                    self.assertTrue(body.endswith('data: [DONE]\n\n'))
+                    ledger.assert_called_once()
+
     def test_group_history_card_reaches_text_model_with_unread_image_markers(self):
         m = importlib.import_module('openai_service')
         msg = m.normalize_card_message(self.card_message('GROUPCHAT'))
