@@ -268,34 +268,30 @@ def chat(prepare_info, preset, model_config):
             logging.info(f"baidu chat_completion finish | code={response.status_code}, stream={stream}")
             if response.status_code == 200:
                 def generator():
-                    completion_tokens = 0
-                    for line in response.iter_lines():
-                        line_str = line.decode('utf-8')
-                        #logging.info(f"stream got line:{line_str}|")
-                        if line_str.startswith('data:'):
-                            try:
-                                data = json.loads(line_str[5:])
-                                text = data.get('result','')
-                                chunk_info = {'content': text}
-                                if 'usage' in data:
-                                    chunk_info['usage'] = data['usage']
-                                if 'function_call' in data:
-                                    chunk_info['tool_calls'] = lanying_openai_compat.function_call_to_tool_calls({
-                                        'name': data['function_call'].get('name'),
-                                        'arguments': data['function_call'].get('arguments'),
-                                    })
-                                if 'finish_reason' in data:
-                                    chunk_info['finish_reason'] = data['finish_reason']
-                                yield chunk_info
-                            except Exception as e:
-                                pass
+                    for fields, payload in lanying_openai_compat.iter_sse_events(response):
+                        if payload.strip() == '[DONE]':
+                            yield {'stream_done': True}
+                            return
+                        # Baidu may also return a plain JSON error on a streaming request.
+                        if not payload and not (fields and fields[0].lstrip().startswith('{')):
+                            continue
+                        data = json.loads(payload or '\n'.join(fields))
+                        if 'error_code' in data and 'error_msg' in data:
+                            chunk_info = {'error': {'code': data['error_code'], 'message': data['error_msg']}}
+                        elif payload:
+                            chunk_info = {'content': data.get('result', '')}
+                            if 'function_call' in data:
+                                chunk_info['tool_calls'] = lanying_openai_compat.function_call_to_tool_calls(data['function_call'])
+                            if 'finish_reason' in data:
+                                chunk_info['finish_reason'] = data['finish_reason']
                         else:
-                            try:
-                                data = json.loads(line_str)
-                                if 'error_code' in data and 'error_msg' in data:
-                                    logging.info(f"baidu got error:{data}")
-                            except Exception as e:
-                                pass
+                            continue
+                        if 'usage' in data:
+                            chunk_info['usage'] = data['usage']
+                        yield chunk_info
+                        if data.get('is_end'):
+                            yield {'stream_done': True}
+                            return
                 return {
                     'result': 'ok',
                     'reply' : '',

@@ -534,30 +534,10 @@ def chat(prepare_info, preset, model_config):
             if response.status_code == 200:
                 def generator():
                     got_stream_usage = False
-                    for line in response.iter_lines():
-                        line_str = line.decode('utf-8')
-                        # logging.info(f"stream got line:{line_str}|")
-                        if line_str.startswith('data:'):
-                            try:
-                                data = json.loads(line_str[5:])
-                                delta = None
-                                if 'choices' in data and len(data['choices']) > 0:
-                                    choice = data['choices'][0]
-                                    delta = choice['delta']
-                                    if 'finish_reason' in choice and choice['finish_reason'] is not None:
-                                        delta['finish_reason'] = choice['finish_reason']
-                                else:
-                                    if 'usage' in data and isinstance(data['usage'], dict):
-                                        got_stream_usage = True
-                                        logging.info(f"openai stream got usage chunk | model:{final_preset.get('model', '')}, usage:{data['usage']}")
-                                        delta = {
-                                            'usage' : data['usage']
-                                        }
-                                if delta:
-                                    # logging.info(f"yield delta:{delta}")
-                                    yield delta
-                            except Exception as e:
-                                pass
+                    for delta in lanying_openai_compat.iter_chat_sse_deltas(response):
+                        if 'usage' in delta:
+                            got_stream_usage = True
+                        yield delta
                     if got_stream_usage:
                         logging.info(f"openai stream usage chunk received | model:{final_preset.get('model', '')}")
                     else:

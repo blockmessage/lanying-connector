@@ -491,7 +491,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         self._assert_supplied_card_http_request('off', include_image_history=True)
 
     def test_supplied_card_missing_usage_counts_both_images_in_quota(self):
-        for stream in (False,):
+        for stream in (False, True):
             with self.subTest(stream=stream):
                 self._assert_missing_usage_card_quota(stream)
 
@@ -2190,6 +2190,635 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     self.assertEqual(expected, (usage['prompt_tokens'], usage['completion_tokens'], usage['total_tokens']))
                     self.assertEqual((input_calls, output_calls), (inputs.call_count, outputs.call_count))
 
+    def test_partial_usage_reaches_quota_from_model_response(self):
+        m = importlib.import_module('openai_service')
+        model = {'model': 'gpt-5-mini', 'type': 'chat', 'vendor': 'openai',
+                 'api_key_type': 'share', 'quota': 1, 'token_limit': 40000}
+        preset = {'model': model['model'], 'messages': [{'role': 'user', 'content': [
+            {'type': 'image_url', 'image_url': {'url': 'https://example.com/offline'}}]}]}
+        for stream in (False, True):
+            with self.subTest(stream=stream), ExitStack() as stack:
+                # The request guard already counted the image. Missing input usage
+                # must reuse that estimate; a later reported input count takes precedence.
+                count = stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=5000))
+                output = stack.enter_context(mock.patch.object(m, 'calcMessageTokens'))
+                response = {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 20}}
+                if stream:
+                    response['reply_generator'] = iter([
+                        {'usage': {'total_tokens': 3200, 'output_tokens': 0}},
+                        {'content': '收到', 'finish_reason': 'stop', 'usage': {'prompt_tokens': None, 'completion_tokens': 4000}},
+                    ])
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=model, create=True))
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', return_value=response, create=True))
+                stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=mock.Mock(), create=True))
+                ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=False))
+                stack.enter_context(mock.patch.object(m, 'build_openclaw_reply_ext', return_value={}))
+                prompt = m.Prompt(preset, False, {})
+                result = m.invoke_chat_model('app', {}, 'openai', {}, model, prompt)
+                result = m.run_chat_tools('app', {'product_id': 1}, 'openai', {}, model, prompt,
+                                          result, {}, {}, 'share', {}, {})
+                self.assertEqual(7200 if stream else 5020, result.response['usage']['total_tokens'])
+                self.assertEqual(4 if stream else 2, ledger.call_args.args[3])
+                self.assertEqual(result.response['usage']['total_tokens'], ledger.call_args.args[5]['total_tokens'])
+                count.assert_called_once()
+                output.assert_not_called()
+
+    def _api_stream(self, stack, vendor, chunks, include_usage, done=True, n=1, wire_chunks=None):
+        m = importlib.import_module('openai_service')
+        request = mock.Mock(path='/v1/chat/completions', headers={'vendor': vendor})
+        preset = {'model': 'model', 'messages': [], 'stream': True}
+        if n != 1:
+            preset['n'] = n
+        if include_usage is not None:
+            preset['stream_options'] = {'include_usage': include_usage}
+        request.get_data.return_value = json.dumps(preset)
+        cfg = {'vendor': vendor, 'type': 'chat', 'quota': 1, 'api_key_type': 'share'}
+        stack.enter_context(mock.patch.object(m, 'check_authorization',
+            return_value={'result': 'ok', 'app_id': 'app', 'config': {'product_id': 1}}))
+        for name in ('check_message_rate', 'check_message_deduct_failed', 'check_message_limit'):
+            stack.enter_context(mock.patch.object(m, name, return_value={'result': 'ok', 'api_key_type': 'share'}))
+        stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=cfg, create=True))
+        stack.enter_context(mock.patch.object(m, 'get_preset_auth_info', return_value={'api_key': 'offline'}))
+        from requests import Response
+        response = Response()
+        response.status_code = 200
+        response.raw = mock.Mock()
+        if wire_chunks is None:
+            wire_chunks = [('data: ' + json.dumps(chunk) + '\n\n').encode() for chunk in chunks]
+            if done:
+                wire_chunks.append(b'data: [DONE]\n\n')
+        response.raw.stream.return_value = wire_chunks
+        if vendor == 'openai':
+            post = stack.enter_context(mock.patch.object(m.requests, 'post', return_value=response))
+        elif vendor == 'azure':
+            adapter = importlib.import_module('lanying_vendor_azure')
+            post = stack.enter_context(mock.patch.object(adapter.requests, 'request', return_value=response))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'prepare_chat', return_value={'api_key': 'offline'}, create=True))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
+                side_effect=lambda app, vendor, prep, preset: adapter.chat(prep, preset, {'url': 'offline'})))
+        else:
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'prepare_chat', return_value={}, create=True))
+            deltas = m.lanying_openai_compat.iter_chat_sse_deltas(response)
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
+                return_value={'result': 'ok', 'reply_generator': deltas}))
+        stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=10))
+        stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=1600))
+        stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=mock.Mock(), create=True))
+        ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=False))
+        result = m.handle_request(request, 'json')
+        if vendor == 'openai':
+            self.assertTrue(json.loads(post.call_args.kwargs['data'])['stream_options']['include_usage'])
+        if vendor == 'azure':
+            self.assertEqual(n, post.call_args.kwargs['json'].get('n', 1))
+        return result['iter'](), ledger
+
+    def test_multiline_sse_delivers_text_and_bills_reported_usage(self):
+        payload = [b'{"choices": [',
+                   b'{"index": 0, "delta": {"content": "hello"}, "finish_reason": "stop"}],',
+                   b'"usage": {"prompt_tokens": 3200, "completion_tokens": 4000}}']
+        multiline = b'\n'.join(b'data: ' + line for line in payload) + b'\n\ndata: [DONE]\n\n'
+        single_line = b'data: ' + b' '.join(payload) + b'\n\ndata: [DONE]\n\n'
+        crlf = multiline.replace(b'\n', b'\r\n')
+        split = crlf.index(b'\r\n') + 1
+        cases = {
+            'plain': [b': keepalive\n\n' + multiline],
+            'cr_only': [multiline.replace(b'\n', b'\r')],
+            'split_bom': [b'\xef', b'\xbb', b'\xbf' + single_line],
+            'split_crlf': [crlf[:split], crlf[split:]],
+        }
+        for vendor in ('openai', 'azure'):
+            for case, chunks in cases.items():
+                with self.subTest(vendor=vendor, case=case), ExitStack() as stack:
+                    stream, ledger = self._api_stream(stack, vendor, [], True, wire_chunks=chunks)
+                    body = ''.join(stream)
+                    events = [event[5:].strip() for event in body.strip().split('\n\n') if event.startswith('data:')]
+                    self.assertEqual('[DONE]', events.pop())
+                    frames = [json.loads(event) for event in events]
+                    choices = [choice for frame in frames for choice in frame['choices']]
+                    self.assertEqual(['hello'], [c['delta']['content'] for c in choices if c['delta'].get('content')])
+                    self.assertEqual(['stop'], [c['finish_reason'] for c in choices if c.get('finish_reason')])
+                    self.assertEqual(7200, frames[-1]['usage']['total_tokens'])
+                    ledger.assert_called_once()
+                    self.assertEqual(frames[-1]['usage'], ledger.call_args.args[6]['usage'])
+                    self.assertEqual(7200, ledger.call_args.args[5]['total_tokens'])
+                    self.assertEqual(4, ledger.call_args.args[3])
+
+    def test_azure_stream_keeps_and_bills_each_choice_in_a_frame(self):
+        m = importlib.import_module('openai_service')
+        choices = [{'index': 1, 'delta': {'content': 'B' * 4000}},
+                   {'index': 0, 'delta': {'content': 'A'}, 'finish_reason': 'length'}]
+        for end in ('closed', 'complete', 'missing_second_finish'):
+            with self.subTest(end=end), ExitStack() as stack:
+                chunks = [{'choices': choices}]
+                if end == 'complete':
+                    chunks.append({'choices': [{'index': 1, 'delta': {}, 'finish_reason': 'stop'}]})
+                stream, ledger = self._api_stream(stack, 'azure', chunks, True, done=False, n=2)
+                stack.enter_context(mock.patch.object(m, 'calcMessageTokens',
+                                                      side_effect=lambda app, msg, *_: len(msg['content'])))
+                frame = json.loads(next(stream)[5:])
+                self.assertEqual([(1, 'B' * 4000), (0, 'A')],
+                                 [(c['index'], c['delta']['content']) for c in frame['choices']])
+                self.assertEqual([(0, 'length')], [(c['index'], c['finish_reason']) for c in frame['choices']
+                                                  if 'finish_reason' in c])
+                if end == 'closed':
+                    stream.close()
+                else:
+                    events = ''.join(stream).strip().split('\n\n')
+                    if end == 'complete':
+                        self.assertEqual('data: [DONE]', events[-1])
+                        endings = json.loads(events[0][5:])['choices']
+                        self.assertEqual([(1, 'stop')],
+                                         [(c['index'], c['finish_reason']) for c in endings])
+                        self.assertEqual(ledger.call_args.args[6]['usage'], json.loads(events[1][5:])['usage'])
+                    else:
+                        self.assertEqual(1, len(events))
+                        self.assertEqual('stream_error', json.loads(events[0][5:])['error']['code'])
+                ledger.assert_called_once()
+                self.assertEqual(4001, ledger.call_args.args[6]['usage']['completion_tokens'])
+                self.assertEqual(5601, ledger.call_args.args[5]['total_tokens'])
+
+    def test_closing_at_empty_choice_finish_settles_the_completed_request(self):
+        chunks = [{'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]}]
+        for vendor in ('openai', 'azure'):
+            with self.subTest(vendor=vendor), ExitStack() as stack:
+                stream, ledger = self._api_stream(stack, vendor, chunks, False)
+                self.assertEqual('stop', json.loads(next(stream)[5:])['choices'][0]['finish_reason'])
+                stream.close()
+                ledger.assert_called_once()
+                self.assertEqual(1600, ledger.call_args.args[6]['usage']['prompt_tokens'])
+
+    def test_im_multi_choice_dispatches_only_primary_tool_and_uses_frame_usage(self):
+        calls = [{'id': 'c' + str(i), 'function': {'name': 'lookup', 'arguments': '{}'}} for i in range(2)]
+        choices = [{'index': i, 'delta': {'tool_calls': [calls[i]]}, 'finish_reason': 'tool_calls'}
+                   for i in (1, 0)]
+        response = {'result': 'ok', 'reply': '', 'reply_generator': iter([
+            {'choices': choices, 'usage': {'prompt_tokens': 3200, 'completion_tokens': 4000}}])}
+        with ExitStack() as stack:
+            _, ledger, dispatch = self._run_im_stream(stack, 'azure', {'model': 'model', 'messages': [], 'n': 2}, response)
+            dispatch.assert_called_once()
+            self.assertEqual('c0', dispatch.call_args.args[2]['id'])
+            ledger.assert_called_once()
+            self.assertEqual(7200, ledger.call_args.args[5]['total_tokens'])
+
+    def test_api_stream_read_failure_and_unterminated_last_event(self):
+        from requests.exceptions import ChunkedEncodingError
+        line = b'data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}'
+        for vendor in ('openai', 'azure'):
+            for has_text, separator, read_error in ((False, False, True), (True, True, True),
+                                                    (True, False, True), (True, False, False)):
+                with self.subTest(vendor=vendor, text=has_text, separator=separator, error=read_error), ExitStack() as stack:
+                    def wire_chunks():
+                        if has_text:
+                            yield line + b'\n'
+                        if separator:
+                            yield b'\n'
+                        if read_error:
+                            raise ChunkedEncodingError('offline interruption')
+                    stream, ledger = self._api_stream(stack, vendor, [], True, wire_chunks=wire_chunks())
+                    body = ''.join(stream)
+                    self.assertTrue(body.endswith('\n\n'))
+                    events = [json.loads(event.removeprefix('data: ')) for event in body.rstrip().split('\n\n')]
+                    self.assertEqual('stream_error', events[-1]['error']['code'])
+                    self.assertEqual(['partial'] if has_text else [],
+                                     [c['delta']['content'] for event in events[:-1] for c in event['choices']])
+                    self.assertEqual(int(has_text), ledger.call_count)
+                    if has_text:
+                        self.assertEqual(1610, ledger.call_args.args[5]['total_tokens'])
+
+    def test_api_stream_merges_snapshots_and_respects_usage_option(self):
+        chunks = [
+            {'choices': [{'delta': {'content': '收到'}}], 'usage': {'total_tokens': 3200, 'completion_tokens': 0}},
+            {'choices': [{'delta': {}, 'finish_reason': 'length'}], 'usage': {'completion_tokens': 4000}},
+            {'choices': [], 'usage': {'prompt_tokens': None}},
+        ]
+        expected = {'prompt_tokens': 3200, 'completion_tokens': 4000, 'total_tokens': 7200}
+        for vendor in ('openai', 'moonshot'):
+            for include in (True, False, None):
+                with self.subTest(vendor=vendor, include=include), ExitStack() as stack:
+                    stream, ledger = self._api_stream(stack, vendor, chunks, include)
+                    events = [line.strip()[5:].strip() for line in stream if line.startswith('data:')]
+                    self.assertEqual('[DONE]', events.pop())
+                    frames = [json.loads(event) for event in events]
+                    choices = [choice for frame in frames for choice in frame['choices']]
+                    self.assertEqual('收到', ''.join(choice['delta'].get('content', '') for choice in choices))
+                    self.assertEqual('length', choices[-1]['finish_reason'])
+                    self.assertEqual([expected] if include else [], [f['usage'] for f in frames if 'usage' in f])
+                    ledger.assert_called_once()
+                    self.assertEqual(expected, ledger.call_args.args[6]['usage'])
+                    self.assertEqual(7200, ledger.call_args.args[5]['total_tokens'])
+                    self.assertEqual(4, ledger.call_args.args[3])
+
+    def test_forwarded_stream_keeps_tool_calls_and_vendor_usage_details(self):
+        tool = {'index': 0, 'id': 'call-1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{}'}}
+        choices = [{'index': 0, 'delta': {'tool_calls': [tool]}, 'finish_reason': 'tool_calls'}]
+        details = {'cached_tokens': 1200}
+        chunks = [{'id': 'stream-1', 'choices': choices, 'usage': {'input_tokens': 3200, 'output_tokens': 0}},
+                  {'id': 'stream-1', 'choices': [], 'usage': {'completion_tokens': 4000, 'prompt_tokens_details': details}}]
+        for include in (False, True):
+            with self.subTest(include=include), ExitStack() as stack:
+                stream, ledger = self._api_stream(stack, 'openai', chunks, include)
+                frames = [json.loads(line[5:]) for line in stream if line.startswith('data: {')]
+                self.assertEqual({'id': 'stream-1', 'choices': choices}, frames[0])
+                ledger.assert_called_once()
+                if include:
+                    usage = dict(ledger.call_args.args[6]['usage'], prompt_tokens_details=details)
+                    self.assertEqual([{'id': 'stream-1', 'choices': [], 'usage': usage}], frames[1:])
+                else:
+                    self.assertEqual([], frames[1:])
+
+    def test_api_stream_settles_once_when_closed_and_returns_billed_estimate(self):
+        chunks = [{'choices': [{'delta': {'content': '收到'}}], 'usage': {'prompt_tokens': 3200}}]
+        expected = {'prompt_tokens': 3200, 'completion_tokens': 10, 'total_tokens': 3210}
+        for vendor in ('openai', 'moonshot'):
+            for close_at in ('content', 'usage', 'done', 'eof'):
+                with self.subTest(vendor=vendor, close_at=close_at), ExitStack() as stack:
+                    stream, ledger = self._api_stream(stack, vendor, chunks, True)
+                    returned_usage = []
+                    for line in stream:
+                        if not line.startswith('data:'):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == '[DONE]':
+                            ledger.assert_called_once()
+                            if close_at == 'done':
+                                break
+                            continue
+                        frame = json.loads(payload)
+                        if 'usage' in frame:
+                            returned_usage.append(frame['usage'])
+                            ledger.assert_called_once()
+                            if close_at == 'usage':
+                                break
+                        elif close_at == 'content':
+                            self.assertEqual('收到', frame['choices'][0]['delta']['content'])
+                            break
+                    stream.close()
+                    ledger.assert_called_once()
+                    self.assertEqual(expected, ledger.call_args.args[6]['usage'])
+                    self.assertEqual(3210, ledger.call_args.args[5]['total_tokens'])
+                    self.assertEqual([] if close_at == 'content' else [expected], returned_usage)
+
+    def test_stream_close_after_new_output_uses_received_text_or_tool_arguments(self):
+        m = importlib.import_module('openai_service')
+        for vendor in ('openai', 'claude'):
+            for output in ({'content': 'x' * 4000},
+                           {'tool_calls': [{'index': 0, 'id': 'call',
+                                            'function': {'name': 'f', 'arguments': 'x' * 4000}}]}):
+                with self.subTest(vendor=vendor, output=list(output)), ExitStack() as stack:
+                    chunks = [
+                        {'choices': [{'delta': {'role': 'assistant'}}],
+                         'usage': {'prompt_tokens': 3200, 'completion_tokens': 1}},
+                        {'choices': [{'delta': output}]},
+                        {'choices': [], 'usage': {'total_tokens': 9999}},
+                    ]
+                    stream, ledger = self._api_stream(stack, vendor, chunks, True)
+                    def count(app, message, model, provider):
+                        return len(message['content']) + sum(
+                            len(call['function']['arguments']) for call in message.get('tool_calls', []))
+                    stack.enter_context(mock.patch.object(m, 'calcMessageTokens', side_effect=count))
+                    for line in stream:
+                        if line.startswith('data: {') and 'xxxx' in line:
+                            break
+                    stream.close()
+                    ledger.assert_called_once()
+                    self.assertEqual({'prompt_tokens': 3200, 'completion_tokens': 4000, 'total_tokens': 7200},
+                                     ledger.call_args.args[6]['usage'])
+                    self.assertEqual(4, ledger.call_args.args[3])
+
+    def test_total_only_snapshot_is_a_floor_until_new_usage_arrives(self):
+        chunks = [{'choices': [], 'usage': {'total_tokens': 7200}},
+                  {'choices': [{'delta': {'content': 'received'}}]}]
+        for tail, expected in ((None, (1600, 5600)), ({'completion_tokens': 20}, (7180, 20)),
+                               ({'prompt_tokens': 1700}, (1700, 5500)),
+                               ({'total_tokens': 7300, 'prompt_tokens': 1800}, (1800, 5500))):
+            with self.subTest(tail=tail), ExitStack() as stack:
+                frames = chunks if tail is None else chunks + [{'choices': [], 'usage': tail}]
+                stream, ledger = self._api_stream(stack, 'openai', frames, True)
+                if tail is None:
+                    next(line for line in stream if 'received' in line)
+                    stream.close()
+                else:
+                    returned = [json.loads(line[5:])['usage'] for line in stream if '"usage"' in line]
+                ledger.assert_called_once()
+                usage = {'prompt_tokens': expected[0], 'completion_tokens': expected[1],
+                         'total_tokens': sum(expected)}
+                self.assertEqual(usage, ledger.call_args.args[6]['usage'])
+                self.assertEqual(4, ledger.call_args.args[3])
+                if tail is not None:
+                    self.assertEqual([usage], returned)
+
+    def _run_im_stream(self, stack, vendor, preset, response, tool_result=None, tool_action=None):
+        m = importlib.import_module('openai_service')
+        model = {'type': 'chat', 'model': preset['model'], 'token_limit': 1000, 'vendor': vendor, 'quota': 1, 'api_key_type': 'share'}
+        stack.enter_context(mock.patch.object(m, 'build_openclaw_reply_ext', return_value={}))
+        stack.enter_context(mock.patch.object(m, 'add_debug_message'))
+        stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=mock.Mock(), create=True))
+        ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=False))
+        dispatch = stack.enter_context(mock.patch.object(m, 'handle_function_call',
+            side_effect=tool_action, return_value=tool_result or {'result': 'ok', 'deferred_client_tool': True}))
+        result = m.run_chat_tools('app', {'product_id': 1}, vendor, {}, model, m.Prompt(preset, False, {}),
+                                  m.ModelResponse(response, preset, None), {}, {}, 'share', {}, {})
+        return result.response, ledger, dispatch
+
+    def test_im_vendor_error_frame_without_work_is_free(self):
+        error = {'error': {'message': 'unavailable'}}
+        cases = [(vendor, 'data: ', error) for vendor in ('aliyun', 'ppinfra', 'siliconflow', 'volcengine')]
+        cases += [('minimax', 'data: ', {'base_resp': {'status_code': 1008, 'status_msg': 'unavailable'}}),
+                  ('baidu', '', {'error_code': 17, 'error_msg': 'unavailable'}),
+                  ('baidu', 'data: ', {'error_code': 17, 'error_msg': 'unavailable'})]
+        preset = {'model': 'model', 'stream': True, 'messages': []}
+        for vendor, prefix, frame in cases:
+            with self.subTest(vendor=vendor, prefix=prefix), ExitStack() as stack:
+                adapter = importlib.import_module('lanying_vendor_' + vendor)
+                upstream = mock.Mock(status_code=200)
+                upstream.iter_content.return_value = [(prefix + json.dumps(frame) + '\n\n').encode(), b'data: [DONE]\n\n']
+                stack.enter_context(mock.patch.object(adapter.requests, 'request', return_value=upstream))
+                if vendor == 'baidu':
+                    stack.enter_context(mock.patch.object(adapter, 'get_access_token', return_value='offline'))
+                response = adapter.chat({'api_key': 'k', 'secret_key': 's', 'api_group_id': 'g',
+                                         'bot_name': 'bot', 'user_name': 'user'}, preset, {'url': 'offline'})
+                result, ledger, dispatch = self._run_im_stream(stack, vendor, preset, response)
+                self.assertEqual(('error', 'stream_error'), (result['result'], result['reason']))
+                ledger.assert_not_called()
+                dispatch.assert_not_called()
+
+    def test_stream_eof_without_finish_or_done_never_completes_tools(self):
+        role = {'choices': [{'delta': {'role': 'assistant'}}]}
+        tool = {'choices': [{'delta': {'tool_calls': [
+            {'index': 0, 'id': 'c', 'function': {'name': 'lookup', 'arguments': '{}'}}]}}]}
+        finish = {'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}]}
+        adapter = importlib.import_module('lanying_vendor_aliyun')
+        m = importlib.import_module('openai_service')
+        preset = {'messages': [], 'model': 'model', 'stream': True}
+        for chunks, done, successful, charged in (([role], False, False, False), ([tool], False, False, True),
+                                                  ([tool, finish], False, True, True), ([tool], True, True, True)):
+            with self.subTest(chunks=chunks, done=done), ExitStack() as stack:
+                upstream = mock.Mock(status_code=200)
+                frames = [('data: ' + json.dumps(chunk) + '\n\n').encode() for chunk in chunks]
+                upstream.iter_content.return_value = frames + ([b'data: [DONE]\n\n'] if done else [])
+                stack.enter_context(mock.patch.object(adapter.requests, 'request', return_value=upstream))
+                response = adapter.chat({'api_key': 'offline'}, preset, {})
+                stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=10))
+                stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=1600))
+                result, ledger, dispatch = self._run_im_stream(stack, 'aliyun', preset, response)
+                self.assertEqual('ok' if successful else 'error', result['result'])
+                self.assertEqual(int(successful), dispatch.call_count)
+                self.assertEqual(int(charged), ledger.call_count)
+            for vendor in ('aliyun', 'openai'):
+                with self.subTest(vendor=vendor, chunks=chunks, done=done), ExitStack() as stack:
+                    stream, ledger = self._api_stream(stack, vendor, chunks, True, done=done)
+                    lines = list(stream)
+                    frames = [json.loads(line[5:]) for line in lines if line.startswith('data: {')]
+                    self.assertEqual(not successful, any('error' in frame for frame in frames))
+                    if not successful:
+                        self.assertFalse(any('[DONE]' in line for line in lines))
+                        self.assertFalse(any(choice.get('finish_reason') for frame in frames
+                                             for choice in frame.get('choices', [])))
+                    self.assertEqual(int(charged), ledger.call_count)
+
+    def test_later_usage_component_exceeding_old_total_estimates_only_missing_side(self):
+        for vendor in ('openai', 'aliyun'):
+            for counts, expected in (({'completion_tokens': 7200}, (1600, 7200)),
+                                     ({'prompt_tokens': 7200}, (7200, 10))):
+                with self.subTest(vendor=vendor, counts=counts), ExitStack() as stack:
+                    chunks = [{'choices': [], 'usage': {'total_tokens': 3200}},
+                              {'choices': [{'delta': {}, 'finish_reason': 'stop'}], 'usage': counts}]
+                    stream, ledger = self._api_stream(stack, vendor, chunks, True)
+                    returned = [json.loads(line[5:])['usage'] for line in stream if '"usage"' in line]
+                    actual = {'prompt_tokens': expected[0], 'completion_tokens': expected[1],
+                              'total_tokens': sum(expected)}
+                    self.assertEqual([actual], returned)
+                    ledger.assert_called_once()
+                    self.assertEqual(actual, ledger.call_args.args[6]['usage'])
+                    self.assertEqual(4, ledger.call_args.args[3])
+
+    def test_im_interruption_notifies_once_and_finishes_the_visible_message(self):
+        m = importlib.import_module('openai_service')
+        notice = '回复生成中断，请重试。'
+        for visible in (False, True):
+            with self.subTest(visible=visible), ExitStack() as stack:
+                stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=10))
+                stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=1600))
+                clock = stack.enter_context(mock.patch.object(m.time, 'time', return_value=1000))
+                stack.enter_context(mock.patch.object(m.time, 'sleep'))
+                stack.enter_context(mock.patch.object(m, 'add_ai_message_cnt'))
+                start = stack.enter_context(mock.patch.object(m, 'replyMessageSync', return_value=42))
+                replace = stack.enter_context(mock.patch.object(m, 'replyMessageOperAsync'))
+                send = stack.enter_context(mock.patch.object(m, 'replyMessageAsync'))
+                def source():
+                    if visible:
+                        clock.return_value += 5
+                        yield {'content': '这是已经发送到客户端的正文'}
+                        yield {'content': '和缓冲的结尾'}
+                    yield {'error': {'message': 'upstream error'}}
+                response = {'result': 'ok', 'reply': '', 'reply_generator': source()}
+                result, ledger, dispatch = self._run_im_stream(stack, 'aliyun', {'model': 'model', 'messages': []}, response)
+                m.emit_chat_handler_result({}, {'appId': 'app', 'type': 'CHAT'}, m.normalize_chat_handler_result(result))
+                dispatch.assert_not_called()
+                self.assertEqual(int(visible), ledger.call_count)
+                if visible:
+                    start.assert_called_once()
+                    replace.assert_called_once()
+                    _, msg_id, operation, content, ext, _, online_only = replace.call_args.args
+                    self.assertEqual((42, 12, False), (msg_id, operation, online_only))
+                    self.assertEqual('这是已经发送到客户端的正文和缓冲的结尾' + '\n\n' + notice, content)
+                    self.assertTrue(ext['ai']['finish'])
+                    self.assertEqual('error', ext['ai']['result'])
+                    send.assert_not_called()
+                else:
+                    start.assert_not_called()
+                    replace.assert_not_called()
+                    send.assert_called_once()
+                    self.assertEqual(notice, send.call_args.args[1])
+
+    def test_visible_im_message_finishes_when_tool_continuation_fails(self):
+        m = importlib.import_module('openai_service')
+        for raised in (False, True):
+            with self.subTest(raised=raised), ExitStack() as stack:
+                clock = stack.enter_context(mock.patch.object(m.time, 'time', return_value=1000))
+                stack.enter_context(mock.patch.object(m.time, 'sleep'))
+                stack.enter_context(mock.patch.object(m, 'add_ai_message_cnt'))
+                stack.enter_context(mock.patch.object(m, 'replyMessageSync', return_value=42))
+                replace = stack.enter_context(mock.patch.object(m, 'replyMessageOperAsync'))
+                send = stack.enter_context(mock.patch.object(m, 'replyMessageAsync'))
+                def source():
+                    clock.return_value += 5
+                    yield {'content': '这段文本已经发到了客户端'}
+                    yield {'tool_calls': [{'id': 'c', 'function': {'name': 'lookup', 'arguments': '{}'}}],
+                           'finish_reason': 'tool_calls', 'usage': {'prompt_tokens': 3200, 'completion_tokens': 40}}
+                response = {'result': 'ok', 'reply': '', 'reply_generator': source()}
+                failure = {'result': 'error', 'code': 'message_too_long', 'msg': '工具结果超出上下文长度。'}
+                preset = {'model': 'model', 'messages': [{'role': 'user', 'content': '当前请求'}], 'max_tokens': 50}
+                stack.enter_context(mock.patch.object(m.lanying_config, 'get_message_too_long',
+                                                      return_value=failure['msg'], create=True))
+                stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=90))
+                stack.enter_context(mock.patch.object(m, 'calcMessagesTokens',
+                    side_effect=lambda app, messages, *_: 800 + 90 * (len(messages) - 1)))
+                def continue_tool(app, config, tool, preset, key_type, model, vendor, prep, messages, subs, ext, **kwargs):
+                    return m._append_function_result_and_continue(app, config, tool, tool['id'], preset, model,
+                                                                  vendor, prep, messages, {'result': 'ok'}, True)
+                result, ledger, dispatch = self._run_im_stream(stack, 'azure', preset, response, tool_result=failure,
+                                                              tool_action=continue_tool if raised else None)
+                dispatch.assert_called_once()
+                ledger.assert_called_once()
+                replace.assert_called_once()
+                _, msg_id, operation, content, ext, _, online_only = replace.call_args.args
+                self.assertEqual((42, 12, False), (msg_id, operation, online_only))
+                self.assertEqual('这段文本已经发到了客户端\n\n' + failure['msg'], content)
+                self.assertTrue(ext['ai']['finish'])
+                self.assertEqual('message_too_long', ext['ai']['error_code'])
+                m.emit_chat_handler_result({}, {'appId': 'app', 'type': 'CHAT'}, m.normalize_chat_handler_result(result))
+                send.assert_not_called()
+
+    def test_failed_im_stream_bills_reported_work_without_dispatching_tools(self):
+        tool = {'tool_calls': [{'index': 0, 'id': 'call', 'function': {'name': 'lookup', 'arguments': '{}'}}]}
+        usage = {'prompt_tokens': 3200, 'completion_tokens': 4000}
+        for prefix in ([], [tool]):
+            with self.subTest(tool=bool(prefix)), ExitStack() as stack:
+                response = {'result': 'ok', 'reply': '', 'reply_generator': iter([
+                    *prefix, {'usage': usage}, {'error': {'message': 'unavailable'}}])}
+                result, ledger, dispatch = self._run_im_stream(stack, 'openai', {'model': 'model', 'messages': []}, response)
+                self.assertEqual('error', result['result'])
+                self.assertNotIn('tool_calls', result)
+                dispatch.assert_not_called()
+                ledger.assert_called_once()
+                self.assertEqual(7200, ledger.call_args.args[5]['total_tokens'])
+                self.assertEqual(4, ledger.call_args.args[3])
+
+    def test_native_anthropic_tool_stream_accounts_for_received_arguments(self):
+        m = importlib.import_module('openai_service')
+        events = importlib.import_module('anthropic.types')
+        preset = {'model': 'model', 'stream': True, 'messages': []}
+        arguments = json.dumps({'text': 'x' * 18000})
+        start = mock.Mock(spec=events.RawMessageStartEvent)
+        start.message = types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=3200, output_tokens=1))
+        block = mock.Mock(spec=events.RawContentBlockStartEvent, index=1)
+        block.content_block = types.SimpleNamespace(type='tool_use', id='c', name='lookup', input={})
+        parts = [mock.Mock(spec=events.RawContentBlockDeltaEvent, index=1,
+                           delta=types.SimpleNamespace(type='input_json_delta', partial_json=part))
+                 for part in (arguments[:-1], arguments[-1:])]
+        stop = mock.Mock(spec=events.RawMessageDeltaEvent)
+        stop.usage = types.SimpleNamespace(output_tokens=4000)
+        stop.delta = types.SimpleNamespace(stop_reason='tool_use')
+        for vendor in ('claude', 'aws'):
+            for ending in ('exception', 'eof', 'length', 'complete'):
+                with self.subTest(vendor=vendor, ending=ending), ExitStack() as stack:
+                    adapter = importlib.import_module('lanying_vendor_' + vendor)
+                    def sdk_stream():
+                        yield from (start, block, parts[0])
+                        if ending == 'exception':
+                            raise OSError('upstream interrupted')
+                        if ending == 'length':
+                            yield mock.Mock(spec=events.RawMessageDeltaEvent, usage=stop.usage,
+                                            delta=types.SimpleNamespace(stop_reason='max_tokens'))
+                        if ending == 'complete':
+                            yield from (parts[1], stop)
+                    source = sdk_stream()
+                    stack.enter_context(mock.patch.object(adapter.anthropic, 'Stream', type(source)))
+                    factory = (mock.patch.object(adapter.anthropic, 'Anthropic') if vendor == 'claude'
+                               else mock.patch.object(adapter, 'AnthropicBedrock'))
+                    stack.enter_context(factory).return_value.messages.create.return_value = source
+                    estimate = stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=4000))
+                    response = adapter.chat({'api_key': 'k', 'aws_access_key': 'k', 'aws_secret_key': 's',
+                                             'region': 'us-west-2'}, preset, {})
+                    result, ledger, dispatch = self._run_im_stream(stack, vendor, preset, response)
+                    ledger.assert_called_once()
+                    self.assertEqual(7200, ledger.call_args.args[5]['total_tokens'])
+                    self.assertEqual(4, ledger.call_args.args[3])
+                    if ending == 'complete':
+                        estimate.assert_not_called()
+                        dispatch.assert_called_once()
+                        self.assertEqual(arguments, dispatch.call_args.args[2]['function']['arguments'])
+                    else:
+                        self.assertEqual('error', result['result'])
+                        dispatch.assert_not_called()
+                        if ending == 'length':
+                            estimate.assert_not_called()
+                        else:
+                            estimate.assert_called_once()
+                            self.assertEqual(arguments[:-1], estimate.call_args.args[1]['tool_calls'][0]['function']['arguments'])
+
+    def test_stale_output_estimate_respects_provider_floor_until_final_usage(self):
+        m = importlib.import_module('openai_service')
+        start = {'choices': [], 'usage': {'prompt_tokens': 3200, 'completion_tokens': 200}}
+        text = {'choices': [{'delta': {'content': 'next'}}]}
+        final = {'choices': [], 'usage': {'completion_tokens': 201}}
+        for chunks, expected in (([start, text], 200), ([start, text, final], 201)):
+            with self.subTest(expected=expected), ExitStack() as stack:
+                stream, ledger = self._api_stream(stack, 'openai', chunks, True)
+                estimate = stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=10))
+                list(stream)
+                ledger.assert_called_once()
+                self.assertEqual(expected, ledger.call_args.args[6]['usage']['completion_tokens'])
+                self.assertEqual(1 if expected == 200 else 0, estimate.call_count)
+
+    def test_im_stream_failure_before_output_is_free_and_partial_reply_is_billed(self):
+        m = importlib.import_module('openai_service')
+        preset = {'model': 'model', 'messages': []}
+        def interrupted(deltas):
+            yield from deltas
+            raise RuntimeError('upstream unavailable')
+        for deltas, expected_total in (([], None), ([
+                {'usage': {'prompt_tokens': 3200, 'completion_tokens': 1}},
+                {'content': 'received'}], 7200)):
+            with self.subTest(expected_total=expected_total), ExitStack() as stack:
+                stack.enter_context(mock.patch.object(m, 'build_openclaw_reply_ext', return_value={}))
+                stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=4000))
+                bill = stack.enter_context(mock.patch.object(m, 'add_message_statistic'))
+                response = {'result': 'ok', 'reply': '', 'reply_generator': interrupted(deltas)}
+                result = m.run_chat_tools('app', {}, 'claude', {}, {'type': 'chat'}, m.Prompt(preset, False, {}),
+                                          m.ModelResponse(response, preset, None), {}, {}, 'share', {}, {})
+                if expected_total is None:
+                    bill.assert_not_called()
+                    self.assertEqual('error', result.response['result'])
+                else:
+                    bill.assert_called_once()
+                    self.assertEqual(expected_total, bill.call_args.args[3]['usage']['total_tokens'])
+
+    def test_stream_error_only_skips_quota_but_partial_work_is_charged(self):
+        error = {'error': {'type': 'server_error', 'message': 'unavailable'}}
+        role = {'choices': [{'delta': {'role': 'assistant'}}]}
+        for vendor in ('openai', 'moonshot'):
+            for prefix, total in (([role], None),
+                                  ([dict(role, usage={'total_tokens': 0})], None),
+                                  ([dict(role, usage={'prompt_tokens': 3200})], 3200),
+                                  ([{'choices': [{'delta': {'content': 'partial'}}]}], 1610)):
+                with self.subTest(vendor=vendor, total=total), ExitStack() as stack:
+                    stream, ledger = self._api_stream(stack, vendor, [*prefix, error], True)
+                    frames = [json.loads(line[5:]) for line in stream if line.startswith('data: {')]
+                    self.assertIn(error, frames)
+                    self.assertFalse(any('usage' in frame for frame in frames))
+                    if total is None:
+                        ledger.assert_not_called()
+                    else:
+                        ledger.assert_called_once()
+                        self.assertEqual(total, ledger.call_args.args[5]['total_tokens'])
+
+    def test_stream_estimates_each_choice_and_keeps_tool_indices_separate(self):
+        m = importlib.import_module('openai_service')
+        def choice(index, text, args):
+            return {'index': index, 'delta': {'content': text, 'tool_calls': [
+                {'index': 0, 'function': {'arguments': args}}]}}
+        chunks = [
+            {'choices': [choice(0, 'A', 'ab'), choice(1, 'B' * 3998, 'cd')], 'usage': {'prompt_tokens': 3200}},
+            {'choices': [choice(1, 'C', 'ef'), choice(0, '', 'gh')]},
+        ]
+        with ExitStack() as stack:
+            stream, ledger = self._api_stream(stack, 'openai', chunks, True)
+            def count(app, message, model, vendor):
+                return len(message['content']) + len(message['tool_calls'][0]['function']['arguments'])
+            counter = stack.enter_context(mock.patch.object(m, 'calcMessageTokens', side_effect=count))
+            frames = [json.loads(line[5:]) for line in stream if line.startswith('data: {')]
+            self.assertEqual([c['choices'] for c in chunks], [f['choices'] for f in frames[:-1]])
+            messages = [call.args[1] for call in counter.call_args_list]
+            self.assertEqual([('A', 'abgh'), ('B' * 3998 + 'C', 'cdef')],
+                             [(msg['content'], msg['tool_calls'][0]['function']['arguments']) for msg in messages])
+            self.assertEqual({'prompt_tokens': 3200, 'completion_tokens': 4008, 'total_tokens': 7208},
+                             frames[-1]['usage'])
+            ledger.assert_called_once()
+            self.assertEqual(frames[-1]['usage'], ledger.call_args.args[6]['usage'])
+            self.assertEqual(4, ledger.call_args.args[3])
+
     def test_group_history_card_reaches_text_model_with_unread_image_markers(self):
         m = importlib.import_module('openai_service')
         msg = m.normalize_card_message(self.card_message('GROUPCHAT'))
@@ -2285,6 +2914,31 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             result = m.stream_lines_to_response('app', preset, '收到', 'openai', actual)
             self.assertEqual(actual, result['usage'])
             probe.assert_not_called()
+
+    def test_stream_tool_continuation_estimates_its_actual_request(self):
+        m = importlib.import_module('openai_service')
+        initial = {'model': 'gpt-5-mini', 'messages': [{'role': 'user', 'content': '旧上下文'}]}
+        continuation = {'model': 'gpt-5-mini', 'stream': True, 'messages': [
+            {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': 'https://example.com/image.jpg'}}]},
+            {'role': 'tool', 'tool_call_id': 'call-1', 'content': '检索结果'}]}
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config',
+                return_value={'token_limit': 400000, 'type': 'chat'}, create=True))
+            count = stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=5000))
+            stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=20))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat',
+                return_value={'result': 'ok', 'reply': '', 'reply_generator': iter([{'finish_reason': 'stop'}])}, create=True))
+            response = m.chat_or_force_function_call('app', {}, 'openai', {}, continuation)
+            self.assertEqual(5000, response['_estimated_prompt_tokens'])
+            count.assert_called_once_with('app', continuation['messages'], 'gpt-5-mini', 'openai')
+            count.reset_mock()
+            stack.enter_context(mock.patch.object(m, 'add_message_statistic'))
+            stack.enter_context(mock.patch.object(m, 'build_openclaw_reply_ext', return_value={}))
+            result = m.run_chat_tools('app', {}, 'openai', {}, {'type': 'chat'},
+                m.Prompt(initial, False, {}), m.ModelResponse(response, initial, None),
+                {}, {}, 'share', {}, {})
+            self.assertEqual(5020, result.response['usage']['total_tokens'])
+            count.assert_not_called()
 
     def test_chat_usage_estimation_preserves_reported_zero_errors_and_no_cost(self):
         m = importlib.import_module('openai_service')

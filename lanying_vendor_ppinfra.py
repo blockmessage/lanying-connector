@@ -55,35 +55,15 @@ def chat(prepare_info, preset, model_config):
             logging.info(f"ppinfra chat_completion finish | code={response.status_code}, stream:{stream}")
             if response.status_code == 200:
                 def generator():
-                    for line in response.iter_lines():
-                        line_str = line.decode('utf-8')
-                        logging.info(f"stream got line:{line_str}|")
-                        if line_str.startswith('data:'):
-                            try:
-                                data = json.loads(line_str[5:])
-                                if 'choices' in data and len(data['choices']) > 0:
-                                    choice = data['choices'][0]
-                                    delta = choice['delta']
-                                    if 'finish_reason' in choice and choice['finish_reason'] is not None:
-                                        delta['finish_reason'] = choice['finish_reason']
-                                    if 'tool_calls'in delta and isinstance(delta['tool_calls'], list) and len(delta['tool_calls']) > 0:
-                                        tool_calls = delta['tool_calls']
-                                        function_call = {}
-                                        if 'name' in tool_calls[0]['function']:
-                                            function_call['name'] = tool_calls[0]['function']['name']
-                                        if 'arguments' in tool_calls[0]['function']:
-                                            function_call['arguments'] = tool_calls[0]['function']['arguments']
-                                        if 'id' in tool_calls[0]:
-                                            function_call['id'] = tool_calls[0]['id']
-                                        delta['function_call'] = function_call
-                                else:
-                                    delta = {'content': ''}
-                                if 'usage' in data:
-                                    delta['usage'] = data['usage']
-                                logging.info(f"yield delta:{delta}")
-                                yield delta
-                            except Exception as e:
-                                pass
+                    for delta in lanying_openai_compat.iter_chat_sse_deltas(response):
+                        calls = delta.get('tool_calls')
+                        if calls:
+                            first = calls[0]
+                            function_call = dict(first.get('function') or {})
+                            if 'id' in first:
+                                function_call['id'] = first['id']
+                            delta['function_call'] = function_call
+                        yield delta
                 return {
                     'result': 'ok',
                     'reply' : '',

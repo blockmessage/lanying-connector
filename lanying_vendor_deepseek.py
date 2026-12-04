@@ -70,30 +70,13 @@ def chat(prepare_info, preset, model_config):
                                         **lanying_openai_compat.chat_timeout_options(prepare_info))
             logging.info(f"deepseek chat_completion finish | code={response.status_code}, stream:{stream}")
             if response.status_code == 200:
-                def generator():
-                    for line in response.iter_lines():
-                        line_str = line.decode('utf-8')
-                        logging.info(f"stream got line:{line_str}|")
-                        if line_str.startswith('data:'):
-                            try:
-                                data = json.loads(line_str[5:])
-                                choice = data['choices'][0]
-                                delta = choice['delta']
-                                if 'finish_reason' in choice and choice['finish_reason'] is not None:
-                                    delta['finish_reason'] = choice['finish_reason']
-                                if 'usage' in data:
-                                    delta['usage'] = data['usage']
-                                logging.info(f"yield delta:{delta}")
-                                yield delta
-                            except Exception as e:
-                                pass
                 first_data = None
-                old_generator = generator()
+                old_generator = lanying_openai_compat.iter_chat_sse_deltas(response)
                 for delta in old_generator:
                     first_data = delta  # 获取第一个数据
                     break  # 只取第一个数据
 
-                if first_data is None:
+                if first_data is None or first_data.get('stream_done'):
                     return {
                         'result': 'error',
                         'reason': 'empty_reply'

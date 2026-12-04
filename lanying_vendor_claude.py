@@ -8,7 +8,6 @@ from anthropic.types import (
     RawContentBlockDeltaEvent,
     RawContentBlockStartEvent,
     RawMessageDeltaEvent,
-    RawContentBlockStopEvent,
     Message,
     TextBlock,
     ToolUseBlock
@@ -133,6 +132,39 @@ def prepare_chat(auth_info, preset):
 def should_use_proxy_for_custom_endpoint(prepare_info):
     return str(prepare_info.get('api_endpoint_server_location', 'overseas') or 'overseas').strip().lower() != 'domestic'
 
+def anthropic_stream_deltas(response):
+    prompt_tokens = 0
+    tool_indices = {}
+    for chunk in response:
+        if isinstance(chunk, RawContentBlockStartEvent):
+            block = chunk.content_block
+            if block.type == 'text':
+                yield {'content': block.text}
+            elif block.type == 'tool_use':
+                index = len(tool_indices)
+                tool_indices[chunk.index] = index
+                yield {'tool_calls': [{'index': index, 'type': 'function', 'id': block.id,
+                                       'function': {'name': block.name, 'arguments': ''}}]}
+        elif isinstance(chunk, RawContentBlockDeltaEvent):
+            if chunk.delta.type == 'text_delta':
+                yield {'content': chunk.delta.text}
+            elif chunk.delta.type == 'input_json_delta':
+                yield {'tool_calls': [{'index': tool_indices[chunk.index],
+                                       'function': {'arguments': chunk.delta.partial_json}}]}
+        elif isinstance(chunk, RawMessageStartEvent) and chunk.message.usage:
+            prompt_tokens = chunk.message.usage.input_tokens
+            output_tokens = chunk.message.usage.output_tokens
+            yield {'usage': {'prompt_tokens': prompt_tokens, 'completion_tokens': output_tokens,
+                             'total_tokens': prompt_tokens + output_tokens}}
+        elif isinstance(chunk, RawMessageDeltaEvent):
+            delta = {'finish_reason': chunk.delta.stop_reason}
+            if chunk.usage:
+                output_tokens = chunk.usage.output_tokens
+                delta['usage'] = {'prompt_tokens': prompt_tokens, 'completion_tokens': output_tokens,
+                                  'total_tokens': prompt_tokens + output_tokens}
+            yield delta
+
+
 def chat(prepare_info, preset, model_config):
     client = anthropic.Anthropic(
         api_key=prepare_info['api_key'],
@@ -163,64 +195,10 @@ def chat(prepare_info, preset, model_config):
                 time.sleep(2)
     logging.info(f"vendor claude chat response: task_id:{task_id}, {response}")
     if isinstance(response, anthropic.Stream):
-        def generator():
-            usage = {
-                'completion_tokens': 0,
-                'prompt_tokens': 0,
-                'total_tokens': 0
-            }
-            function_call = None
-            function_content = ''
-            for chunk in response:
-                # logging.info(f"vendor claude chunk: {chunk}")
-                chunk_reply = {}
-                if isinstance(chunk, RawContentBlockStartEvent):
-                    if chunk.content_block.type == 'text':
-                        content = chunk.content_block.text
-                        chunk_reply['content'] = content
-                    elif chunk.content_block.type == 'tool_use':
-                        function_content = ''
-                        function_call = {
-                            'id': chunk.content_block.id,
-                            'name': chunk.content_block.name,
-                            'arguments': chunk.content_block.input
-                        }
-                elif isinstance(chunk, RawContentBlockDeltaEvent):
-                    if chunk.delta.type == 'text_delta':
-                        content = chunk.delta.text
-                        chunk_reply['content'] = content
-                    elif chunk.delta.type == 'input_json_delta':
-                        function_content += chunk.delta.partial_json
-                elif isinstance(chunk, RawMessageDeltaEvent):
-                    if chunk.usage:
-                        usage['completion_tokens'] = chunk.usage.output_tokens
-                        usage['total_tokens'] = usage['prompt_tokens'] + usage['completion_tokens']
-                        chunk_reply['usage'] = usage
-                        finish_reason = ''
-                        try:
-                            finish_reason = str(chunk.delta.stop_reason)
-                            chunk_reply['finish_reason'] = finish_reason
-                        except Exception as e:
-                            pass
-                elif isinstance(chunk, RawMessageStartEvent):
-                    if chunk.message.usage:
-                        usage['prompt_tokens'] = chunk.message.usage.input_tokens
-                        usage['completion_tokens'] = chunk.message.usage.output_tokens
-                        usage['total_tokens'] = usage['prompt_tokens'] + usage['completion_tokens']
-                        chunk_reply['usage'] = usage
-                elif isinstance(chunk, RawContentBlockStopEvent):
-                    if function_call is not None:
-                        function_call['arguments'] = function_content
-                        chunk_reply['tool_calls'] = lanying_openai_compat.function_call_to_tool_calls(function_call)
-                        function_call = None
-                        function_content = ''
-                if len(chunk_reply) > 0:
-                    # logging.info(f"vendor claude yield:{chunk_reply}")
-                    yield chunk_reply
         return {
             'result': 'ok',
             'reply' : '',
-            'reply_generator': generator(),
+            'reply_generator': anthropic_stream_deltas(response),
             'usage' : {
                 'completion_tokens': 0,
                 'prompt_tokens': 0,

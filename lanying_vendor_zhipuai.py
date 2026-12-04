@@ -96,15 +96,12 @@ def chat(prepare_info, preset, model_config):
             def generator():
                 for chunk in response:
                     # logging.info(f"chunk:{chunk}")
-                    content = chunk.choices[0].delta.content
-                    chunk_info = {}
-                    if content:
-                        chunk_info['content'] = content
-                    else:
-                        chunk_info['content'] = ''
-                    if chunk.choices[0].delta.tool_calls:
+                    choice = chunk.choices[0] if chunk.choices else None
+                    delta = choice.delta if choice else None
+                    chunk_info = {'content': (delta.content or '') if delta else ''}
+                    if delta and delta.tool_calls:
                         tool_calls = []
-                        for tool_call in chunk.choices[0].delta.tool_calls:
+                        for tool_call in delta.tool_calls:
                             tool_calls.append({
                                 'id': tool_call.id,
                                 'type': 'function',
@@ -120,12 +117,8 @@ def chat(prepare_info, preset, model_config):
                             'prompt_tokens' : chunk.usage.prompt_tokens,
                             'total_tokens' : chunk.usage.total_tokens
                         }
-                    finish_reason = ''
-                    try:
-                        finish_reason = chunk.choices[0].finish_reason
-                        chunk_info['finish_reason'] = finish_reason
-                    except Exception as e:
-                        pass
+                    if choice:
+                        chunk_info['finish_reason'] = choice.finish_reason
                     # logging.info(f"yield delta: {chunk_info}")
                     yield chunk_info
             return {

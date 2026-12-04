@@ -216,6 +216,74 @@ class VendorProtocolContractTests(unittest.TestCase):
                     self.assertEqual('ok', result['result'])
                     self.assertEqual(usage if usage is zero or usage is actual else None, result['usage'])
 
+    def test_stream_adapters_keep_usage_with_content_and_in_empty_choice_tail(self):
+        vendors = ('azure', 'deepseek', 'moonshot', 'openai', 'wanjie', 'ppinfra',
+                   'siliconflow', 'aliyun', 'volcengine', 'baidu', 'minimax')
+        first = {'prompt_tokens': 3200, 'completion_tokens': 0}
+        final = {'completion_tokens': 4000}
+        for vendor in vendors:
+            with self.subTest(vendor=vendor), ExitStack() as stack:
+                m = importlib.import_module('lanying_vendor_' + vendor)
+                choice = {'delta': {'content': '收到'}}
+                if vendor == 'minimax':
+                    choice = {'messages': [{'text': '收到'}]}
+                chunk = {'choices': [choice], 'usage': first}
+                tail = {'choices': [], 'usage': final}
+                if vendor == 'baidu':
+                    chunk['result'] = '收到'
+                    tail['is_end'] = True
+                    stack.enter_context(mock.patch.object(m, 'get_access_token', return_value='token'))
+                response = mock.Mock(status_code=200)
+                lines = []
+                for event in (chunk, tail):
+                    lines.extend(('data: ' + line).encode() for line in json.dumps(event, indent=2).splitlines())
+                    lines.append(b'')
+                if vendor != 'baidu':
+                    lines.append(b'data: [DONE]')
+                response.iter_content.return_value = [b'\n'.join(lines) + b'\n']
+                stack.enter_context(mock.patch.object(m.requests, 'request', return_value=response))
+                result = m.chat({'api_key': 'key', 'secret_key': 'secret', 'api_group_id': 'group',
+                                 'bot_name': 'bot', 'user_name': 'user'},
+                                {'model': 'model', 'stream': True, 'messages': []},
+                                {'url': 'https://example.com/model', 'function_call': True})
+                deltas = list(result['reply_generator'])
+                self.assertEqual('收到', ''.join(d.get('content', '') for d in deltas))
+                self.assertEqual([first, final], [d['usage'] for d in deltas if 'usage' in d])
+                self.assertTrue(deltas[-1]['stream_done'])
+
+    def test_anthropic_stream_adapters_keep_start_and_final_usage(self):
+        events = importlib.import_module('anthropic.types')
+        for vendor in ('claude', 'aws'):
+            with self.subTest(vendor=vendor):
+                m = importlib.import_module('lanying_vendor_' + vendor)
+                start = mock.Mock(spec=events.RawMessageStartEvent)
+                start.message = types.SimpleNamespace(usage=types.SimpleNamespace(input_tokens=3200, output_tokens=0))
+                end = mock.Mock(spec=events.RawMessageDeltaEvent)
+                end.usage = types.SimpleNamespace(output_tokens=4000)
+                end.delta = types.SimpleNamespace(stop_reason='end_turn')
+                factory = (mock.patch.object(m.anthropic, 'Anthropic') if vendor == 'claude'
+                           else mock.patch.object(m, 'AnthropicBedrock'))
+                with factory as client, mock.patch.object(m.anthropic, 'Stream', list):
+                    client.return_value.messages.create.return_value = [start, end]
+                    result = m.chat({'api_key': 'key', 'aws_access_key': 'key', 'aws_secret_key': 'secret',
+                                     'region': 'us-west-2'}, {'model': 'model', 'stream': True, 'messages': []}, {})
+                    counts = [dict(d['usage']) for d in result['reply_generator']]
+                self.assertEqual([{'prompt_tokens': 3200, 'completion_tokens': 0, 'total_tokens': 3200},
+                                  {'prompt_tokens': 3200, 'completion_tokens': 4000, 'total_tokens': 7200}], counts)
+
+    def test_zhipu_stream_preserves_sdk_usage_in_empty_choice_tail(self):
+        m = importlib.import_module('lanying_vendor_zhipuai')
+        usage = types.SimpleNamespace(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+        choice = types.SimpleNamespace(delta=types.SimpleNamespace(content='收到', tool_calls=[]), finish_reason=None)
+        chunks = [types.SimpleNamespace(choices=[choice], usage=usage),
+                  types.SimpleNamespace(choices=[], usage=usage)]
+        with mock.patch.object(m, 'ZhipuAI') as client:
+            client.return_value.chat.completions.create.return_value = chunks
+            result = m.chat({'api_key': 'key'}, {'model': 'model', 'stream': True, 'messages': []}, {})
+            deltas = list(result['reply_generator'])
+        self.assertEqual('收到', deltas[0]['content'])
+        self.assertEqual([vars(usage), vars(usage)], [d['usage'] for d in deltas])
+
     def test_embedding_adapters_preserve_missing_usage(self):
         actual = {'prompt_tokens': 40, 'completion_tokens': 0, 'total_tokens': 40}
         for vendor in ('openai', 'azure', 'minimax', 'baidu'):

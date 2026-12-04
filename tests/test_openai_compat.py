@@ -135,6 +135,25 @@ class OpenAICompatTests(unittest.TestCase):
         self.assertEqual(out["usage"]["completion_tokens"], 3)
         self.assertEqual(out["usage"]["total_tokens"], 13)
 
+    def test_stream_usage_derives_total_after_last_reported_counts(self):
+        for first in ({'input_tokens': 3200}, {'input_tokens': 3200, 'output_tokens': 0},
+                      {'prompt_tokens': 3200, 'completion_tokens': 0, 'total_tokens': 3200},
+                      {'prompt_tokens': 3200, 'total_tokens': 3200},
+                      {'completion_tokens': 0, 'total_tokens': 3200}):
+            with self.subTest(first=first):
+                merged = {}
+                for usage in (first, {'input_tokens': None, 'output_tokens': 4000}):
+                    delta = compat.normalize_stream_delta({'usage': usage})
+                    compat.merge_stream_usage(merged, delta['usage'])
+                self.assertEqual({'prompt_tokens': 3200, 'completion_tokens': 4000, 'total_tokens': 7200},
+                                 compat.normalize_usage(merged))
+
+    def test_total_only_tail_updates_output_with_known_input(self):
+        merged = {}
+        for counts in ({'prompt_tokens': 3200, 'completion_tokens': 0}, {'total_tokens': 7200}):
+            compat.merge_stream_usage(merged, counts)
+        self.assertEqual({'prompt_tokens': 3200, 'completion_tokens': 4000, 'total_tokens': 7200}, merged)
+
     def test_missing_usage_is_distinct_from_reported_zero(self):
         for usage in (None, {}, {'prompt_tokens': None, 'completion_tokens': None, 'total_tokens': None}):
             with self.subTest(usage=usage):
@@ -164,6 +183,16 @@ class OpenAICompatTests(unittest.TestCase):
         self.assertEqual([x["id"] for x in result], ["call_a", "call_b"])
         self.assertEqual(result[0]["function"]["arguments"], "{\"k\":2}")
         self.assertEqual(result[1]["function"]["arguments"], "{\"x\":1}")
+
+    def test_late_tool_argument_delta_keeps_its_original_call_index(self):
+        cache = {}
+        for calls in ([{'index': 0, 'function': {'name': 'first', 'arguments': 'A'}},
+                       {'index': 1, 'function': {'name': 'second', 'arguments': 'B'}}],
+                      [{'index': 1, 'function': {'arguments': 'C'}}]):
+            delta = compat.normalize_stream_delta({'tool_calls': calls})
+            compat.merge_stream_tool_calls(cache, delta['tool_calls'])
+        result = compat.sorted_stream_tool_calls(cache)
+        self.assertEqual(['A', 'BC'], [call['function']['arguments'] for call in result])
 
     def test_normalize_stream_delta_function_call_arguments_only_chunk(self):
         delta = {

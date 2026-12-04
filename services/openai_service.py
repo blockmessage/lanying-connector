@@ -374,6 +374,10 @@ def trace_finish(request):
         else:
             sendMessageAsync(app_id, notify_from, user_id, f"文章（ID：{doc_id}）加入知识库 {embedding_name}失败：{message}",{'ai':{'role': 'ai'}})
 
+def incomplete_chat_sse_event():
+    return 'data: ' + json.dumps({'error': lanying_openai_compat.incomplete_stream_error()}) + '\n\n'
+
+
 def handle_request(request, request_type):
     path = request.path
     if request_type == 'json':
@@ -491,41 +495,66 @@ def handle_request(request, request_type):
         if response.status_code == 200:
             if stream:
                 def generate_response():
-                    contents = []
-                    usage = {}
-                    stream_tool_calls = {}
+                    accounting = StreamAccounting()
+                    error_frame = None
+                    last_chunk = None
+                    usage_details = {}
+                    done = False
+                    finished_choices = set()
                     try:
-                        for line in response.iter_lines():
-                            line_str = line.decode('utf-8')
-                            # logging.info(f"stream got line:{line_str}|")
-                            is_usage_line = False
-                            content = None
-                            if line_str.startswith('data:'):
-                                try:
-                                    data = json.loads(line_str[5:])
-                                    if 'usage' in data and isinstance(data['usage'], dict):
-                                        usage = data['usage']
-                                        logging.info(f"stream got usage:{usage}")
-                                        is_usage_line = True
-                                    delta = data.get('choices', [{}])[0].get('delta', {})
-                                    if isinstance(delta, dict):
-                                        content = delta.get('content')
-                                        if content is not None:
-                                            contents.append(content)
-                                        tool_calls = delta.get('tool_calls', [])
-                                        if isinstance(tool_calls, list) and len(tool_calls) > 0:
-                                            lanying_openai_compat.merge_stream_tool_calls(stream_tool_calls, tool_calls)
-                                except Exception as e:
-                                    pass
-                            if drop_stream_usage_line and is_usage_line and content is None:
-                                pass
-                            else:
-                                yield line_str + '\n'
+                        for fields, payload in lanying_openai_compat.iter_sse_events(response):
+                            prefix = ''.join(field + '\n' for field in fields)
+                            if not payload:
+                                yield prefix + '\n'
+                                continue
+                            if payload.strip() == '[DONE]':
+                                done = True
+                                break
+                            data = json.loads(payload)
+                            if not isinstance(data, dict):
+                                raise ValueError('Invalid chat completion frame')
+                            choices = data.get('choices') or []
+                            if 'choices' in data:
+                                last_chunk = data
+                            for position, choice in enumerate(choices):
+                                index = choice.get('index', position)
+                                accounting.add_delta(index, choice.get('delta') or {})
+                                if choice.get('finish_reason'):
+                                    finished_choices.add(index)
+                            if 'usage' in data:
+                                reported = data.pop('usage')
+                                if isinstance(reported, dict):
+                                    accounting.add_usage(lanying_openai_compat.reported_usage(reported))
+                                    if not drop_stream_usage_line:
+                                        usage_details.update((key, value) for key, value in reported.items()
+                                                             if key not in ('input_tokens', 'output_tokens'))
+                                if not choices and 'error' not in data:
+                                    continue
+                            event = prefix + 'data: ' + json.dumps(data, ensure_ascii=False) + '\n\n'
+                            if data.get('error'):
+                                error_frame = event
+                                break
+                            yield event
+                    except (OSError, ValueError) as error:
+                        logging.warning("OpenAI stream interrupted | error_type:%s", type(error).__name__)
+                        error_frame = incomplete_chat_sse_event()
                     finally:
-                        reply = ''.join(contents)
-                        response_json = stream_lines_to_response(app_id, preset, reply, vendor, usage, lanying_openai_compat.sorted_stream_tool_calls(stream_tool_calls))
-                        logging.info(f"forward request: stream response | status_code: {response.status_code}, response_json:{response_json}")
-                        add_message_statistic(app_id, config, preset, response_json, model_config)
+                        try:
+                            completed = done or len(finished_choices) == (preset.get('n') or 1)
+                            final_usage = accounting.settle(app_id, config, preset, vendor, model_config,
+                                                            completed=completed and error_frame is None)
+                        finally:
+                            response.close()
+                    if error_frame or not completed:
+                        yield error_frame or incomplete_chat_sse_event()
+                        return
+                    if not drop_stream_usage_line and last_chunk is not None and final_usage is not None:
+                        # Preserve vendor token details alongside the final accounting counts.
+                        usage_details.update(final_usage)
+                        tail = dict(last_chunk, choices=[], usage=usage_details)
+                        yield 'data: ' + json.dumps(tail, ensure_ascii=False) + '\n\n'
+                    if done:
+                        yield 'data: [DONE]\n\n'
                 return {'result':'ok', 'response':response, 'iter': generate_response}
             else:
                 if path == '/v1/audio/speech':
@@ -552,90 +581,55 @@ def handle_request(request, request_type):
             return {'result':'error', 'msg':reason, 'code': reason}
         if stream:
             def generate_response():
-                contents = []
+                accounting = StreamAccounting()
+                completed = False
                 id = f'chatcmpl-{int(time.time()*1000000)}{random.randint(1,100000000)}'
                 created = int(time.time())
-                usage = {}
-                role_count = 0
-                stream_tool_calls = {}
-                stream_finish_reason = ''
+                # None marks a candidate whose finish reason was already sent.
+                pending_endings = {}
+                error = None
+                base = {'id': id, 'object': 'chat.completion.chunk', 'created': created, 'model': model}
                 try:
-                    reply_generator = response.get('reply_generator')
-                    for delta in reply_generator:
-                        delta = lanying_openai_compat.normalize_stream_delta(delta)
-                        #logging.info(f"forward request other vendor: vendor:{vendor}, delta:{delta}")
-                        if 'content' in delta:
-                            content = delta['content']
-                        else:
-                            content = ''
-                        contents.append(content)
-                        if 'usage' in delta:
-                            usage = delta['usage']
-                        if 'tool_calls' in delta:
-                            lanying_openai_compat.merge_stream_tool_calls(stream_tool_calls, delta.get('tool_calls', []), delta.get('arguments_merge_type', 'append'))
-                        if isinstance(delta.get('finish_reason'), str) and len(delta.get('finish_reason')) > 0:
-                            stream_finish_reason = delta.get('finish_reason')
-                        delta_response = {
-                            'id': id,
-                            'object': 'chat.completion.chunk',
-                            'created': created,
-                            'model': model,
-                            'choices': [
-                                {
-                                    'index': 0,
-                                    'delta':{
-                                        'content': content
-                                    }
-                                }
-                            ]
-                        }
-                        if role_count == 0:
-                            role_count += 1
-                            delta_response['choices'][0]['delta']['role'] = 'assistant'
-                        if 'tool_calls' in delta:
-                            delta_response['choices'][0]['delta']['tool_calls'] = delta.get('tool_calls')
-                        delta_line = f"data: {json.dumps(delta_response, ensure_ascii=False)}\n\n"
-                        #logging.info(f"delta_line:{delta_line}")
-                        yield delta_line
+                    choice_count = preset.get('n') or 1
+                    chunks = lanying_openai_compat.checked_chat_chunks(response['reply_generator'], choice_count)
+                    for choices, usage, error in chunks:
+                        accounting.add_chunk(choices, usage)
+                        if error:
+                            break
+                        outgoing = []
+                        for index, delta in choices:
+                            content = {key: delta[key] for key in ('role', 'content', 'tool_calls', 'refusal', 'reasoning_content')
+                                       if key in delta}
+                            if index not in pending_endings:
+                                content.setdefault('role', 'assistant')
+                                pending_endings[index] = 'stop'
+                            choice = {'index': index, 'delta': content}
+                            if pending_endings[index] is not None:
+                                if delta.get('finish_reason'):
+                                    choice['finish_reason'] = delta['finish_reason']
+                                    pending_endings[index] = None
+                                    completed = len(pending_endings) == choice_count and not any(pending_endings.values())
+                                elif delta.get('tool_calls'):
+                                    pending_endings[index] = 'tool_calls'
+                            if content or 'finish_reason' in choice:
+                                outgoing.append(choice)
+                        if outgoing:
+                            yield 'data: ' + json.dumps(dict(base, choices=outgoing), ensure_ascii=False) + '\n\n'
+                    completed = error is None
                 finally:
-                    finish_reason = stream_finish_reason
-                    if not isinstance(finish_reason, str) or len(finish_reason) == 0:
-                        finish_reason = 'stop'
-                        if len(stream_tool_calls) > 0:
-                            finish_reason = 'tool_calls'
-                    delta_response = {
-                            'id': id,
-                            'object': 'chat.completion.chunk',
-                            'created': created,
-                            'model': model,
-                            'choices': [
-                                {
-                                    'index': 0,
-                                    'delta':{
-                                    },
-                                    'finish_reason': finish_reason
-                                }
-                            ]
-                        }
-                    delta_line = f"data: {json.dumps(delta_response, ensure_ascii=False)}\n\n"
-                    #logging.info(f"delta_line:{delta_line}")
-                    yield delta_line
-                    if isinstance(usage, dict) and len(usage) > 0:
-                        usage_delta_response = {
-                            'id': id,
-                            'object': 'chat.completion.chunk',
-                            'created': created,
-                            'model': model,
-                            'choices': [],
-                            'usage': usage
-                        }
-                        usage_delta_line = f"data: {json.dumps(usage_delta_response, ensure_ascii=False)}\n\n"
-                        yield usage_delta_line
-                    yield 'data: [DONE]\n\n'
-                    reply = ''.join(contents)
-                    response_json = stream_lines_to_response(app_id, preset, reply, vendor, usage, lanying_openai_compat.sorted_stream_tool_calls(stream_tool_calls))
-                    logging.info(f"forward request: stream response | response: {response}, response_json:{response_json}")
-                    add_message_statistic(app_id, config, preset, response_json, model_config)
+                    final_usage = accounting.settle(app_id, config, preset, vendor, model_config, completed)
+                if error:
+                    yield 'data: ' + json.dumps({'error': error}, ensure_ascii=False) + '\n\n'
+                    return
+                endings = [{'index': index, 'delta': {}, 'finish_reason': reason}
+                           for index, reason in sorted((pending_endings or {0: 'stop'}).items())
+                           if reason is not None]
+                if endings:
+                    yield 'data: ' + json.dumps(dict(base, choices=endings), ensure_ascii=False) + '\n\n'
+                if final_usage is not None and (preset.get('stream_options') or {}).get('include_usage'):
+                    chunk = dict(base, choices=[], usage=final_usage)
+                    yield 'data: ' + json.dumps(chunk, ensure_ascii=False) + '\n\n'
+                yield 'data: [DONE]\n\n'
             return {'result':'ok', 'response':response, 'iter': generate_response}
         else:
             message_content = response.get('reply', '')
@@ -706,12 +700,9 @@ def forward_request(app_id, request, auth_info, force_no_stream, request_type, f
         if 'model' in request_json and request_json['model'] != model:
             request_json['model'] = model
         if stream:
-            if 'stream' in request_json and request_json['stream'] == True:
-                if request_json.get('stream_options', {}).get('include_usage', False) == False:
-                    drop_stream_usage_line = True
-                    request_json['stream_options'] = {
-                        'include_usage': True
-                    }
+            stream_options = request_json.get('stream_options') or {}
+            drop_stream_usage_line = not stream_options.get('include_usage', False)
+            request_json['stream_options'] = dict(stream_options, include_usage=True)
             logging.info(f"forward request stream start: app_id:{app_id}, url:{url}, request_json:{request_json}")
             data = json.dumps(request_json)
             response = requests.post(url, data=data, headers=headers, stream=True)
@@ -1609,6 +1600,7 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
     reply_ext.update(build_openclaw_reply_ext(msg))
     if 'feedback' in lc_ext:
         reply_ext['ai']['feedback'] = lc_ext['feedback']
+    sent_parts = []
     function_call_times = 5
     is_stream = False
     stream_msg_last_send_time = 0
@@ -1616,6 +1608,9 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
     subsequent_messages = []
     while True:
         is_stream = 'reply_generator' in response
+        stream_failed = False
+        if response.get('result') == 'error':
+            break
         if is_stream:
             reply_generator = response.get('reply_generator')
             reply = response['reply']
@@ -1628,25 +1623,26 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
             collect_start_time = time.time()
             reply_ext['ai']['stream'] = True
             reply_ext['ai']['stream_interval'] = stream_interval
-            reply_ext['ai']['seq'] = 0
+            reply_ext['ai'].setdefault('seq', 0)
             reply_ext['ai']['finish'] = False
-            stream_usage = {}
-            stream_tool_calls = {}
+            accounting = StreamAccounting()
             stream_finish_reason = ""
             reasoning_content_count = 0
             reasoning_content_collect = []
             reason_finish = False
             try:
-                for delta in reply_generator:
-                    delta = lanying_openai_compat.normalize_stream_delta(delta)
-                    delta_content = delta.get('content', '') or ''
-                    delta_reasoning_content = delta.get('reasoning_content', '') or ''
-                    if 'usage' in delta:
-                        stream_usage = delta['usage']
-                    if 'tool_calls' in delta:
-                        lanying_openai_compat.merge_stream_tool_calls(
-                            stream_tool_calls, delta.get('tool_calls', []),
-                            delta.get('arguments_merge_type', 'append'))
+                chunks = lanying_openai_compat.checked_chat_chunks(reply_generator, model_response.preset.get('n') or 1)
+                for choices, usage, error in chunks:
+                    accounting.add_chunk(choices, usage)
+                    if error:
+                        stream_failed = True
+                        break
+                    # IM sends one reply. Other candidates still contribute to usage.
+                    delta = next((part for index, part in choices if index == 0), None)
+                    if delta is None:
+                        continue
+                    delta_content = delta.get('content') or ''
+                    delta_reasoning_content = delta.get('reasoning_content') or ''
                     if delta.get('finish_reason'):
                         stream_finish_reason = delta['finish_reason']
                     content_count += len(delta_content)
@@ -1672,6 +1668,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                                     stream_msg_id = 0
                             except Exception:
                                 pass
+                        if stream_msg_id > 0:
+                            sent_parts.append(message_to_send)
                         reply += message_to_send
                         content_count = 0
                         content_collect = []
@@ -1690,19 +1688,26 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                             'need_antispam_check': True,
                         })
             except Exception as error:
+                stream_failed = True
                 logging.info("stream got error")
                 logging.exception(error)
             reply += ''.join(content_collect)
-            stream_response = stream_lines_to_response(
-                app_id, model_response.preset, reply, vendor, stream_usage,
-                lanying_openai_compat.sorted_stream_tool_calls(stream_tool_calls))
+            if stream_failed and not accounting.has_work():
+                break
+            stream_response = accounting.response(app_id, model_response.preset, vendor,
+                                                  response.get('_estimated_prompt_tokens'), completed=not stream_failed)
             response['reply'] = reply
             response['finish_reason'] = stream_finish_reason
             response['usage'] = stream_response['usage']
             if 'tool_calls' in stream_response:
-                response['tool_calls'] = stream_response['tool_calls']
+                if stream_finish_reason in ('length', 'content_filter'):
+                    stream_failed = True
+                if not stream_failed:
+                    response['tool_calls'] = stream_response['tool_calls']
         add_message_statistic(
             app_id, config, prompt.preset, response, model_config)
+        if stream_failed:
+            break
         tool_calls = response.get('tool_calls', [])
         if not (isinstance(tool_calls, list) and len(tool_calls) > 0 and
                 function_call_times > 0):
@@ -1721,20 +1726,51 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
             add_debug_message(
                 config, f"触发函数：{function_call_debug}",
                 {'need_antispam_check': True})
-            current_response = handle_function_call(
-                app_id, config, tool_call, prompt.preset, api_key_type,
-                model_config, vendor, prepare_info, function_messages,
-                subsequent_messages, reply_ext,
-                continue_chat=(idx == len(tool_calls) - 1), msg=msg)
+            try:
+                current_response = handle_function_call(
+                    app_id, config, tool_call, prompt.preset, api_key_type,
+                    model_config, vendor, prepare_info, function_messages,
+                    subsequent_messages, reply_ext,
+                    continue_chat=(idx == len(tool_calls) - 1), msg=msg)
+            except MessageTooLongError:
+                current_response = {'result': 'error', 'code': 'message_too_long',
+                                    'msg': lanying_config.get_message_too_long(app_id)}
+            except Exception:
+                if not stream_msg_id:
+                    raise
+                logging.exception("Tool continuation failed after sending an IM reply")
+                current_response = {'result': 'error', 'code': 'internal_error',
+                                    'msg': lanying_config.get_message_404(app_id)}
             function_call_times -= 1
-            if current_response.get('deferred_client_tool'):
+            if current_response.get('result') == 'error' or current_response.get('deferred_client_tool'):
                 break
         response = current_response
         if response.get('deferred_client_tool'):
             break
+    if stream_failed:
+        notice = '回复生成中断，请重试。'
+        response.update(result='error', reason='stream_error', code='stream_error', msg=notice)
+    if response.get('result') == 'error' and stream_msg_id > 0:
+        failure = normalize_chat_handler_result(response)
+        notice = '\n'.join(filter(None, failure.replies)) or failure.error_message or '回复生成中断，请重试。'
+        partial = ''.join(sent_parts) + ''.join(content_collect)
+        reply_ext['ai'].update(result='error', error_code=failure.error_code or 'stream_error', error_message=notice)
+        finish_im_stream_message(config, stream_msg_id, partial + '\n\n' + notice, reply_ext,
+                                 prompt.oper_msg_config, stream_msg_last_send_time)
+        response['msg_list'] = []
     return ToolRunResult(
         response, reply_ext, stream_msg_id, is_stream,
         stream_msg_last_send_time, function_messages, subsequent_messages)
+
+def finish_im_stream_message(config, stream_msg_id, content, reply_ext, oper_msg_config, last_send_time):
+    reply_ext['ai']['seq'] += 1
+    reply_ext['ai']['finish'] = True
+    send_delay = last_send_time + 1 - time.time()
+    if send_delay > 0:
+        time.sleep(send_delay)
+    add_ai_message_cnt(content)
+    replyMessageOperAsync(config, stream_msg_id, 12, content, reply_ext, oper_msg_config, False)
+
 
 def build_reply_result(config, vendor, model, tool_result):
     return build_pipeline_reply_result(
@@ -2429,15 +2465,7 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
             reply_ext['reference'] = reference_doc_id_list
     if len(reply) > 0:
         if stream_msg_id > 0:
-            reply_ext['ai']['seq'] += 1
-            reply_ext['ai']['finish'] = True
-            now = time.time()
-            send_delay = stream_msg_last_send_time + 1 - now
-            if send_delay > 0:
-                logging.info(f"Delay Send replace msg |  stream_msg_delay_send_time: {stream_msg_last_send_time}, now:{now}, send_delay: {send_delay}")
-                time.sleep(send_delay)
-            add_ai_message_cnt(reply)
-            replyMessageOperAsync(config, stream_msg_id, 12, reply, reply_ext, oper_msg_config, False)
+            finish_im_stream_message(config, stream_msg_id, reply, reply_ext, oper_msg_config, stream_msg_last_send_time)
         else:
             if is_stream:
                 reply_ext['ai']['seq'] += 1
@@ -2893,6 +2921,10 @@ def fill_function_args(function_args, obj):
     else:
         return obj
 
+class MessageTooLongError(ValueError):
+    """The current turn exceeds the input budget after removing all older turns."""
+
+
 def append_message(app_id, preset, model_config, message):
     model = model_config['model']
     vendor = model_config['vendor']
@@ -2916,7 +2948,7 @@ def append_message(app_id, preset, model_config, message):
     messages.append(message)
     while function_tokens + calcMessagesTokens(app_id, messages, model, vendor) > input_limit:
         if not lanying_token_budget.drop_oldest_turn(messages):
-            raise ValueError('message_too_long')
+            raise MessageTooLongError('message_too_long')
     preset['messages'] = messages
     return preset
 
@@ -5119,6 +5151,82 @@ def list_models_openai_api(request):
             'data': data
         }
     }
+
+class StreamAccounting:
+    """Per-request output and provider usage, shared by the API and IM streams."""
+    def __init__(self):
+        self.choices = {}
+        self.usage = {}
+        self.reported_output_floor = 0
+        self.reported_total_floor = 0
+
+    def add_delta(self, index, delta):
+        content = delta.get('content') or delta.get('refusal') or ''
+        reasoning = delta.get('reasoning_content') or ''
+        calls = delta.get('tool_calls')
+        if not calls and delta.get('function_call'):
+            calls = lanying_openai_compat.function_call_to_tool_calls(delta['function_call'], allow_empty_name=True)
+        if not (content or reasoning or calls):
+            return
+        # The last output snapshot predates this delta. A usage report on the
+        # same frame is merged after all of its choices have been collected.
+        self.reported_output_floor = self.usage.pop('completion_tokens', self.reported_output_floor)
+        self.reported_total_floor = self.usage.pop('total_tokens', self.reported_total_floor)
+        if index not in self.choices:
+            self.choices[index] = ([], [], {})
+        text, reasoning_parts, tools = self.choices[index]
+        if content:
+            text.append(content)
+        if reasoning:
+            reasoning_parts.append(reasoning)
+        if calls:
+            lanying_openai_compat.merge_stream_tool_calls(tools, calls, delta.get('arguments_merge_type', 'append'))
+
+    def add_chunk(self, choices, counts):
+        for index, delta in choices:
+            self.add_delta(index, delta)
+        self.add_usage(counts)
+
+    def add_usage(self, counts):
+        lanying_openai_compat.merge_stream_usage(self.usage, counts)
+
+    def response(self, app_id, preset, vendor, estimated_prompt_tokens=None, completed=True):
+        messages = []
+        calls = None
+        for index, (text, reasoning, tools) in self.choices.items():
+            message = {'role': 'assistant', 'content': ''.join(text)}
+            if reasoning:
+                message['reasoning_content'] = ''.join(reasoning)
+            if tools:
+                message['tool_calls'] = lanying_openai_compat.sorted_stream_tool_calls(tools)
+                if index == 0:
+                    calls = message['tool_calls']
+            messages.append(message)
+        usage = self.usage.copy()
+        if not completed and not messages and 'total_tokens' not in usage:
+            usage.setdefault('completion_tokens', 0)
+        if messages and 'completion_tokens' not in usage:
+            estimate_output_usage(app_id, messages, preset['model'], vendor, usage, self.reported_output_floor)
+        response = stream_lines_to_response(app_id, preset, ''.join(m['content'] for m in messages),
+                                            vendor, usage, calls, estimated_prompt_tokens)
+        final = response['usage']
+        if 'total_tokens' not in self.usage and final['total_tokens'] < self.reported_total_floor:
+            # Keep a reported side exact. With two estimates, keep the input estimate.
+            missing = 'prompt_tokens' if 'completion_tokens' in self.usage else 'completion_tokens'
+            final[missing] += self.reported_total_floor - final['total_tokens']
+            final['total_tokens'] = self.reported_total_floor
+        return response
+
+    def has_work(self):
+        return bool(self.choices or any(self.usage.values()))
+
+    def settle(self, app_id, config, preset, vendor, model_config, completed):
+        if not completed and not self.has_work():
+            return None
+        response = self.response(app_id, preset, vendor, completed=completed)
+        add_message_statistic(app_id, config, preset, response, model_config)
+        return response['usage']
+
 
 def stream_lines_to_response(app_id, preset, reply, vendor, usage, stream_tool_calls=None,
                              estimated_prompt_tokens=None):

@@ -1,5 +1,6 @@
 import copy
 import json
+import logging
 
 
 def chat_timeout_options(prepare_info):
@@ -108,6 +109,24 @@ def reported_usage(usage):
     return counts or None
 
 
+def merge_stream_usage(usage, counts):
+    if not counts:
+        return
+    if "total_tokens" in counts:
+        # A total and one side describe the same snapshot. Preserve both sides
+        # before a later delta replaces the cumulative output count.
+        counts = normalize_usage(counts)
+        if len(counts) == 1 and "prompt_tokens" in usage:
+            usage.pop("completion_tokens", None)
+    usage.update(counts)
+    if "total_tokens" not in counts and "total_tokens" in usage:
+        # A later component can already exceed the whole earlier snapshot.
+        if ({"prompt_tokens", "completion_tokens"} <= usage.keys()
+                or max(counts.values()) > usage["total_tokens"]):
+            del usage["total_tokens"]
+    usage.update(normalize_usage(usage))
+
+
 def normalize_usage(usage):
     counts = reported_usage(usage)
     if not counts:
@@ -122,24 +141,17 @@ def normalize_usage(usage):
     return counts or None
 
 
-def normalize_tool_calls(tool_calls):
-    if isinstance(tool_calls, list):
-        normalized = []
-        for item in tool_calls:
-            if isinstance(item, dict):
-                tool_call = copy.deepcopy(item)
-                if "index" in tool_call:
-                    del tool_call["index"]
-                normalized.append(tool_call)
-            else:
-                normalized.append(item)
-        return normalized
+def normalize_tool_calls(tool_calls, keep_index=False):
     if isinstance(tool_calls, dict):
-        tool_call = copy.deepcopy(tool_calls)
-        if "index" in tool_call:
-            del tool_call["index"]
-        return [tool_call]
-    return []
+        tool_calls = [tool_calls]
+    if not isinstance(tool_calls, list):
+        return []
+    normalized = copy.deepcopy(tool_calls)
+    if not keep_index:
+        for call in normalized:
+            if isinstance(call, dict):
+                call.pop("index", None)
+    return normalized
 
 
 def tools_to_functions(tools):
@@ -393,18 +405,127 @@ def normalize_vendor_response(response):
     return new_resp
 
 
+def _iter_sse_lines(response):
+    pending = bytearray()
+    ended_with_cr = False
+    for chunk in response.iter_content(chunk_size=512):
+        if not chunk:
+            continue
+        # A CR already terminated the line, even if its paired LF arrives later.
+        if ended_with_cr:
+            chunk = chunk.removeprefix(b'\n')
+        ended_with_cr = chunk.endswith(b'\r')
+        for part in chunk.splitlines(keepends=True):
+            pending.extend(part)
+            if part.endswith((b'\r', b'\n')):
+                yield pending.rstrip(b'\r\n')
+                pending.clear()
+    if pending:
+        yield pending
+
+
+def iter_sse_events(response):
+    """Separate SSE fields from data so locally generated events always have a boundary."""
+    fields, data = [], []
+    try:
+        for index, raw_line in enumerate(_iter_sse_lines(response)):
+            line = raw_line.decode('utf-8-sig' if index == 0 else 'utf-8')
+            if line.startswith('data:'):
+                data.append(line[5:].removeprefix(' '))
+            elif line:
+                fields.append(line)
+            elif fields or data:
+                yield fields, '\n'.join(data)
+                fields, data = [], []
+    except OSError:
+        if data:
+            yield fields, '\n'.join(data)
+        raise
+    if fields or data:
+        yield fields, '\n'.join(data)
+
+
+def iter_chat_sse_deltas(response):
+    for _, payload in iter_sse_events(response):
+        if not payload:
+            continue
+        if payload.strip() == '[DONE]':
+            yield {'stream_done': True}
+            return
+        chunk = json.loads(payload)
+        delta = chat_chunk_delta(chunk)
+        if delta:
+            yield delta
+
+
+def incomplete_stream_error():
+    return {'code': 'stream_error', 'message': 'Upstream stream ended before completion'}
+
+
+def _read_vendor_stream(deltas):
+    try:
+        yield from deltas
+    except Exception as error:
+        # Vendor SDKs and HTTP transports expose different read exceptions.
+        logging.warning("Vendor stream interrupted | error_type:%s", type(error).__name__)
+        yield {'error': incomplete_stream_error()}
+
+
+def checked_chat_chunks(deltas, choice_count):
+    """Keep each provider frame atomic, including its cumulative usage."""
+    finished = set()
+    for frame in _read_vendor_stream(deltas):
+        if frame.get('stream_done'):
+            return
+        choices = []
+        if 'choices' in frame:
+            for position, choice in enumerate(frame['choices']):
+                delta = dict(choice.get('delta') or {}, finish_reason=choice.get('finish_reason'))
+                choices.append((choice.get('index', position), normalize_stream_delta(delta)))
+        elif any(key not in ('usage', 'error', 'finish_reason') for key in frame) or frame.get('finish_reason'):
+            choices.append((0, normalize_stream_delta(frame)))
+        for index, delta in choices:
+            if delta.get('finish_reason'):
+                finished.add(index)
+        error = frame.get('error')
+        yield choices, reported_usage(frame.get('usage')), error
+        if error:
+            return
+    if len(finished) != choice_count:
+        yield [], None, incomplete_stream_error()
+
+
+def chat_chunk_delta(data):
+    choices = data.get("choices") or []
+    choice = choices[0] if choices else {}
+    if len(choices) > 1 or choice.get("index", 0) != 0:
+        delta = {"choices": choices}
+    else:
+        delta = dict(choice.get("delta") or {})
+        if choice.get("finish_reason") is not None:
+            delta["finish_reason"] = choice["finish_reason"]
+    if data.get("error"):
+        delta["error"] = data["error"]
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        usage = choice.get("usage")
+    if isinstance(usage, dict):
+        delta["usage"] = usage
+    return delta
+
+
 def normalize_stream_delta(delta):
     if not isinstance(delta, dict):
         return delta
     new_delta = delta
     if "tool_calls" in new_delta:
-        new_delta["tool_calls"] = normalize_tool_calls(new_delta.get("tool_calls"))
+        new_delta["tool_calls"] = normalize_tool_calls(new_delta.get("tool_calls"), keep_index=True)
     elif "function_call" in new_delta:
         tool_calls = function_call_to_tool_calls(new_delta.get("function_call"), allow_empty_name=True)
         if len(tool_calls) > 0:
             new_delta["tool_calls"] = tool_calls
     if "usage" in new_delta:
-        new_delta["usage"] = normalize_usage(new_delta.get("usage"))
+        new_delta["usage"] = reported_usage(new_delta.get("usage"))
     if "content" in new_delta and new_delta.get("content") is None:
         new_delta["content"] = ""
     new_delta["finish_reason"] = normalize_finish_reason(new_delta.get("finish_reason"))

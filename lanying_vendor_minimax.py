@@ -104,30 +104,32 @@ def chat(prepare_info, preset, model_config):
             logging.info(f"minimax chat_completion finish | code={response.status_code}, stream={stream}")
             if response.status_code == 200:
                 def generator():
-                    for line in response.iter_lines():
-                        line_str = line.decode('utf-8')
-                        # logging.info(f"stream got line:{line_str}|")
-                        if line_str.startswith('data:'):
-                            try:
-                                data = json.loads(line_str[5:])
-                                if 'usage' in data:
-                                    finish_reason = ''
-                                    try:
-                                        finish_reason = data['choices'][0]['finish_reason']
-                                    except Exception as e:
-                                        pass
-                                    yield {'usage': data['usage'], 'finish_reason': finish_reason}
-                                elif 'function_call' in data['choices'][0]['messages'][0]:
-                                    function_call = data['choices'][0]['messages'][0]['function_call']
-                                    yield {
-                                        'tool_calls': lanying_openai_compat.function_call_to_tool_calls(function_call),
-                                        'arguments_merge_type': 'replace'
-                                    }
-                                else:
-                                    text = data['choices'][0]['messages'][0]['text']
-                                    yield {'content': text}
-                            except Exception as e:
-                                pass
+                    for _, payload in lanying_openai_compat.iter_sse_events(response):
+                        if not payload:
+                            continue
+                        if payload.strip() == '[DONE]':
+                            yield {'stream_done': True}
+                            return
+                        data = json.loads(payload)
+                        choices = data.get('choices') or []
+                        choice = choices[0] if choices else {}
+                        messages = choice.get('messages') or []
+                        message = messages[0] if messages else {}
+                        delta = {}
+                        status = data.get('base_resp') or {}
+                        if status.get('status_code'):
+                            delta['error'] = {'code': status['status_code'], 'message': status.get('status_msg', '')}
+                        if 'function_call' in message:
+                            delta['tool_calls'] = lanying_openai_compat.function_call_to_tool_calls(message['function_call'])
+                            delta['arguments_merge_type'] = 'replace'
+                        elif 'text' in message:
+                            delta['content'] = message['text']
+                        if choice.get('finish_reason') is not None:
+                            delta['finish_reason'] = choice['finish_reason']
+                        if isinstance(data.get('usage'), dict):
+                            delta['usage'] = data['usage']
+                        if delta:
+                            yield delta
                 return {
                     'result': 'ok',
                     'reply' : '',

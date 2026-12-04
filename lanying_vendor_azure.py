@@ -140,24 +140,10 @@ def chat(prepare_info, preset, model_config):
             response = requests.request("POST", url, headers=headers, json=final_preset, stream=True, timeout=request_timeout)
             logging.info(f"azure chat_completion finish | code={response.status_code}, stream:{stream}")
             if response.status_code == 200:
-                def generator():
-                    for line in response.iter_lines():
-                        line_str = line.decode('utf-8')
-                        # logging.info(f"stream got line:{line_str}|")
-                        if line_str.startswith('data:'):
-                            try:
-                                data = json.loads(line_str[5:])
-                                choice = data['choices'][0]
-                                delta = choice['delta']
-                                if 'finish_reason' in choice and choice['finish_reason'] is not None:
-                                    delta['finish_reason'] = choice['finish_reason']
-                                yield delta
-                            except Exception as e:
-                                pass
                 return {
                     'result': 'ok',
                     'reply' : '',
-                    'reply_generator': generator(),
+                    'reply_generator': lanying_openai_compat.iter_chat_sse_deltas(response),
                     'usage' : {
                         'completion_tokens': 0,
                         'prompt_tokens': 0,

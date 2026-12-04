@@ -5,17 +5,13 @@ import os
 import time
 import tiktoken
 from anthropic.types import (
-    RawMessageStartEvent,
-    RawContentBlockDeltaEvent,
-    RawContentBlockStartEvent,
-    RawMessageDeltaEvent,
-    RawContentBlockStopEvent,
     Message,
     TextBlock,
     ToolUseBlock
 )
 import json
 import lanying_openai_compat
+from lanying_vendor_claude import anthropic_stream_deltas
 import lanying_utils
 ASSISTANT_MESSAGE_DEFAULT = '好的'
 USER_MESSAGE_DEFAULT = '继续'
@@ -171,64 +167,10 @@ def chat(prepare_info, preset, model_config):
                 time.sleep(2)
     logging.info(f"vendor aws chat response: task_id:{task_id}, {response}")
     if isinstance(response, anthropic.Stream):
-        def generator():
-            usage = {
-                'completion_tokens': 0,
-                'prompt_tokens': 0,
-                'total_tokens': 0
-            }
-            function_call = None
-            function_content = ''
-            for chunk in response:
-                # logging.info(f"vendor aws chunk: {chunk}")
-                chunk_reply = {}
-                if isinstance(chunk, RawContentBlockStartEvent):
-                    if chunk.content_block.type == 'text':
-                        content = chunk.content_block.text
-                        chunk_reply['content'] = content
-                    elif chunk.content_block.type == 'tool_use':
-                        function_content = ''
-                        function_call = {
-                            'id': chunk.content_block.id,
-                            'name': chunk.content_block.name,
-                            'arguments': chunk.content_block.input
-                        }
-                elif isinstance(chunk, RawContentBlockDeltaEvent):
-                    if chunk.delta.type == 'text_delta':
-                        content = chunk.delta.text
-                        chunk_reply['content'] = content
-                    elif chunk.delta.type == 'input_json_delta':
-                        function_content += chunk.delta.partial_json
-                elif isinstance(chunk, RawMessageDeltaEvent):
-                    if chunk.usage:
-                        usage['completion_tokens'] = chunk.usage.output_tokens
-                        usage['total_tokens'] = usage['prompt_tokens'] + usage['completion_tokens']
-                        chunk_reply['usage'] = usage
-                        finish_reason = ''
-                        try:
-                            finish_reason = str(chunk.delta.stop_reason)
-                            chunk_reply['finish_reason'] = finish_reason
-                        except Exception as e:
-                            pass
-                elif isinstance(chunk, RawMessageStartEvent):
-                    if chunk.message.usage:
-                        usage['prompt_tokens'] = chunk.message.usage.input_tokens
-                        usage['completion_tokens'] = chunk.message.usage.output_tokens
-                        usage['total_tokens'] = usage['prompt_tokens'] + usage['completion_tokens']
-                        chunk_reply['usage'] = usage
-                elif isinstance(chunk, RawContentBlockStopEvent):
-                    if function_call is not None:
-                        function_call['arguments'] = function_content
-                        chunk_reply['tool_calls'] = lanying_openai_compat.function_call_to_tool_calls(function_call)
-                        function_call = None
-                        function_content = ''
-                if len(chunk_reply) > 0:
-                    # logging.info(f"vendor aws yield:{chunk_reply}")
-                    yield chunk_reply
         return {
             'result': 'ok',
             'reply' : '',
-            'reply_generator': generator(),
+            'reply_generator': anthropic_stream_deltas(response),
             'usage' : {
                 'completion_tokens': 0,
                 'prompt_tokens': 0,
