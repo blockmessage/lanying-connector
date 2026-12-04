@@ -78,6 +78,7 @@ bp = Blueprint(service, __name__)
 global_lanying_connector_server = os.getenv("EMBEDDING_LANYING_CONNECTOR_SERVER", "https://lanying-connector.lanyingim.com")
 
 expireSeconds = 86400 * 30
+IMAGE_UNREAD_TEXT = '[图片未读取：图片识别未开启]'
 imMessageExpireSeconds = expireSeconds
 presetNameExpireSeconds = 86400 * 3
 using_embedding_expire_seconds = 86400 * 3
@@ -1485,9 +1486,12 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
     content = msg.get('content','')
     command_ext = {}
     is_openclaw_redirect = 'openclaw_node_info' in config
-    if (any(part['type'] == 'image' for part in get_message_card_parts(msg))
-            and config.get('chatbot', {}).get('image_vision') != 'on'):
-        return '对不起，我无法处理图片消息。'
+    card_parts = get_message_card_parts(msg)
+    card_images_disabled = (any(part['type'] == 'image' for part in card_parts)
+                            and config.get('chatbot', {}).get('image_vision') != 'on')
+    if card_images_disabled and not any(
+            part['type'] == 'text' and part['text'].strip() for part in card_parts):
+        return '当前未开启图片识别，暂时无法分析图片。'
     if msg_type == 'CHAT':
         if ctype == 'TEXT':
             if content.startswith("/"):
@@ -1527,6 +1531,12 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
                 save_im_message(msg)
         elif ctype != 'TEXT':
             return ''
+    if card_images_disabled:
+        # Leave the cached card unchanged; the reply uses text only, even
+        # when the selected model does not run the vision transformation.
+        msg = dict(msg, content='\n'.join(
+            part['text'] if part['type'] == 'text' else IMAGE_UNREAD_TEXT
+            for part in card_parts))
     if is_chatbot_mode:
         chatbot = config.get('chatbot')
         if chatbot:
@@ -3079,6 +3089,23 @@ def loadHistory(config, app_id, redis, historyListKey, content, messages, now, p
     logging.info(f"history finish: app_id={app_id}, vendor:{vendor}, now_prompt_size:{nowSize}, completionTokens:{completionTokens}, token_limit:{token_limit}")
     return {'result':'ok', 'data': reversed(res)}
 
+def group_history_card_text(config, app_id, msg_id, content):
+    prefix = f'[图片][image_id:{msg_id}] '
+    if (config.get('chatbot', {}).get('image_vision') == 'on'
+            or not isinstance(content, str) or not content.startswith(prefix)):
+        return content
+    # Decode the fallback within this history row, before adjacent messages are merged.
+    lines = content[len(prefix):].split('\n')
+    if '[图片]' not in lines:
+        return content
+    cached = get_im_message(msg_id)
+    if cached and cached.get('ctype') == 'TEXT':
+        parts = get_im_vision_content(config, app_id, cached)
+        if parts:
+            return parts[0]['text']
+    return '\n'.join(IMAGE_UNREAD_TEXT if line == '[图片]' else line for line in lines)
+
+
 def loadGroupHistory(config, app_id, redis, historyListKey, content, messages, now, preset, presetExt, model_config, vendor):
     group_history_use_mode = config.get('group_history_use_mode', 'all')
     history_msg_count_min = ensure_even(config.get('history_msg_count_min', 1))
@@ -3127,6 +3154,8 @@ def loadGroupHistory(config, app_id, redis, historyListKey, content, messages, n
         history_msg_id = ''
         if isinstance(history_metadata, dict):
             history_msg_id = str(history_metadata.get('msg_id', '')).strip()
+        if history_msg_id and history_metadata.get('ctype') == 'TEXT':
+            message_content = group_history_card_text(config, app_id, history_msg_id, message_content)
         if message_from == ai_user_id:
             now_message = {'role': 'assistant', 'content': message_content}
         else:
@@ -7020,9 +7049,11 @@ def get_im_vision_content(config, app_id, im_message):
         image_vision = config.get('chatbot', {}).get('image_vision') == 'on'
         if not image_vision:
             return [{'type': 'text', 'text': '\n'.join(
-                part['text'] if part['type'] == 'text' else '[图片]'
+                part['text'] if part['type'] == 'text' else IMAGE_UNREAD_TEXT
                 for part in parts)}]
     else:
+        if config.get('chatbot', {}).get('image_vision') != 'on':
+            return [{'type': 'text', 'text': IMAGE_UNREAD_TEXT}]
         attachment = lanying_utils.safe_json_loads(im_message.get('attachment', ''))
         if not isinstance(attachment, dict) or 'url' not in attachment:
             return None
@@ -7073,7 +7104,8 @@ def transform_image_references(config, app_id, content, image_ids=None):
                     if content.startswith(fallback, match.start()):
                         end = match.start() + len(fallback)
         if image_content is None:
-            parts.append({'type': 'text', 'text': '[图片]'})
+            placeholder = '[图片]' if config.get('chatbot', {}).get('image_vision') == 'on' else IMAGE_UNREAD_TEXT
+            parts.append({'type': 'text', 'text': placeholder})
         else:
             parts.extend(image_content)
         offset = end
@@ -7086,8 +7118,9 @@ def transform_image_references(config, app_id, content, image_ids=None):
     return parts
 
 def maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset):
-    if model_config.get('support_vision', False) != True:
-        return preset
+    if not model_config.get('support_vision'):
+        if config.get('reply_msg_type') != 'GROUPCHAT' or config.get('chatbot', {}).get('image_vision') == 'on':
+            return preset
     new_preset = copy.deepcopy(preset)
     for message in new_preset.get('messages', []):
         message['content'] = transform_image_references(

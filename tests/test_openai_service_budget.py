@@ -408,22 +408,49 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 self.assertNotIn('请升级', reply.call_args.args[1]['content'])
                 self.assertIn('请升级', original['content'])
 
-    def test_card_images_follow_image_vision_setting(self):
+    def test_disabled_card_images_keep_text_or_explain_image_only_for_chat_and_group(self):
         m = importlib.import_module('openai_service')
-        for msg_type in ('CHAT', 'GROUPCHAT'):
-            config = dict(self.card_config(msg_type, 'off'), from_user_id='100', to_user_id='200')
-            with self.subTest(msg_type=msg_type), ExitStack() as stack:
+        for msg_type, vision, text in (
+                (kind, vision, text) for kind in ('CHAT', 'GROUPCHAT')
+                for vision in ('off', None) for text in ('今天下雨了', '', ' \n\t', None)):
+            config = dict(self.card_config(msg_type, vision), from_user_id='100', to_user_id='200')
+            config['chatbot']['preset'] = {'model': 'gpt-5-mini'}
+            if vision is None:
+                del config['chatbot']['image_vision']
+            msg = self.card_message(msg_type)
+            parts = json.loads(msg['ext'])['bmx_card_v1'][:2]
+            if text is not None:
+                parts.insert(1, {'type': 'text', 'text': text})
+            msg = m.normalize_card_message(dict(msg, ext={'bmx_card_v1': parts}))
+            original_content = msg['content']
+            with self.subTest(msg_type=msg_type, vision=vision, text=text), ExitStack() as stack:
                 stack.enter_context(mock.patch.object(m, 'check_message_need_reply',
                     return_value={'result': 'ok', 'chatbot_user_id': '200'}))
-                for name in ('check_message_deduct_failed', 'check_product_id'):
+                for name in ('check_message_deduct_failed', 'check_product_id',
+                             'check_message_per_month_per_user'):
                     stack.enter_context(mock.patch.object(m, name, return_value={'result': 'ok'}))
                 stack.enter_context(mock.patch.object(m, 'add_debug_message'))
                 stack.enter_context(mock.patch.object(m.lanying_chatbot, 'is_chatbot_mode',
                                                      return_value=True, create=True))
-                invoke = stack.enter_context(mock.patch.object(m, 'handle_chat_message_with_config'))
-                result = m.handle_chat_message_try(config, self.card_message(msg_type), 3)
-                self.assertEqual('对不起，我无法处理图片消息。', result)
-                invoke.assert_not_called()
+                stack.enter_context(mock.patch.object(m, 'resolve_chat_preset', return_value=types.SimpleNamespace(
+                    model_config={'model': 'gpt-5-mini'}, vendor='openai', preset={},
+                    lc_ext={}, preset_ext={}, preset_name='test')))
+                invoke = stack.enter_context(mock.patch.object(m, 'handle_chat_message_with_config', return_value='文字回复'))
+                resolve = stack.enter_context(mock.patch.object(m.lanying_im_api,
+                    'get_card_image_download_url', create=True))
+                probe = stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens'))
+                result = m.handle_chat_message_try(config, msg, 3)
+                if text and text.strip():
+                    self.assertEqual('文字回复', result)
+                    invoke.assert_called_once()
+                    self.assertEqual('[图片未读取：图片识别未开启]\n今天下雨了\n[图片未读取：图片识别未开启]',
+                                     invoke.call_args.args[3]['content'])
+                else:
+                    self.assertEqual('当前未开启图片识别，暂时无法分析图片。', result)
+                    invoke.assert_not_called()
+                self.assertEqual(original_content, msg['content'])
+                resolve.assert_not_called()
+                probe.assert_not_called()
 
     def test_card_vision_expands_all_parts_in_order_in_both_paths(self):
         m = importlib.import_module('openai_service')
@@ -455,6 +482,15 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 self.assertEqual(content, preset['messages'][0]['content'])
 
     def test_supplied_two_image_card_reaches_gpt5_mini_http_request_in_order(self):
+        self._assert_supplied_card_http_request('on')
+
+    def test_supplied_card_with_vision_disabled_sends_only_text_without_image_io(self):
+        self._assert_supplied_card_http_request('off')
+
+    def test_disabled_card_with_ordinary_image_history_sends_no_images_to_gpt5_mini(self):
+        self._assert_supplied_card_http_request('off', include_image_history=True)
+
+    def _assert_supplied_card_http_request(self, vision, include_image_history=False):
         from test_card_image_security import CardImageSecurityTests, load_real_module
         from test_lanying_im_api import _load_lanying_im_api
         import socket
@@ -469,7 +505,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         msg = json.loads((Path(__file__).parent / 'fixtures/card_two_images_rain.json').read_text())
         app_id = msg['appId']
         config = {'send_from': msg['to']['uid'], 'send_to': msg['from']['uid'],
-                  'reply_msg_type': 'CHAT', 'chatbot': {'image_vision': 'on'},
+                  'reply_msg_type': 'CHAT', 'chatbot': {'image_vision': vision},
                   'lanying_admin_token': 'offline-admin-token'}
         model_config = next(item for item in vendor.model_configs() if item['model'] == 'gpt-5-mini')
         self.assertTrue(model_config['support_vision'])
@@ -498,12 +534,17 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             for redis_module in (m.lanying_redis, api.lanying_redis):
                 stack.enter_context(mock.patch.object(redis_module, 'get_redis_connection', return_value=redis, create=True))
                 stack.enter_context(mock.patch.object(redis_module, 'redis_get', side_effect=lambda _r, key: cache.get(key), create=True))
-            stack.enter_context(mock.patch.object(api.lanying_webpage.socket, 'getaddrinfo',
+            dns = stack.enter_context(mock.patch.object(api.lanying_webpage.socket, 'getaddrinfo',
                 return_value=CardImageSecurityTests.dns('93.184.215.14')))
+            resolve = stack.enter_context(mock.patch.object(api, 'get_card_image_download_url',
+                wraps=api.get_card_image_download_url))
+            legacy_resolve = stack.enter_context(mock.patch.object(api,
+                'get_attachment_real_download_url_with_cache',
+                side_effect=AssertionError('ordinary image resolution forbidden')))
             attachments = stack.enter_context(mock.patch.object(api.requests, 'get', side_effect=resolve_attachment))
             stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=model_config, create=True))
             stack.enter_context(mock.patch.object(m.lanying_vendor, 'encoding_for_model', return_value=encoding, create=True))
-            stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=85))
+            probe = stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=85))
             # Select the real OpenAI adapter without loading unrelated vendors.
             dispatch = stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
                 side_effect=lambda _app, _vendor, prepared, preset: vendor.chat(prepared, preset, model_config)))
@@ -512,6 +553,12 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             m.maybe_save_image_msg(config, normalized)
             preset = {'model': 'gpt-5-mini', 'max_tokens': 1024, 'stream': False,
                       'messages': [{'role': 'user', 'content': normalized['content']}]}
+            if include_image_history:
+                old_image = dict(msg, msgId='old-image', ctype='IMAGE', ext='', content='',
+                                 attachment=json.dumps({'url': 'https://example.com/old.jpg'}))
+                m.save_im_message(old_image)
+                history_content, _ = m.format_content_and_metadata('', m.make_metadata_from_msg(old_image))
+                preset['messages'].insert(0, {'role': 'user', 'content': history_content})
             prepared = vendor.prepare_chat({'api_key': 'offline-model-key'}, preset)
             result = m.invoke_chat_model(app_id, config, 'openai', prepared, model_config,
                                         m.Prompt(preset, False, {}))
@@ -522,16 +569,25 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         self.assertEqual([mock.call(url, headers={'app_id': app_id, 'access-token': 'offline-admin-token',
                                                 'user_id': config['send_from']},
                                     params={'image_type': '1'}, allow_redirects=False, timeout=(3, 5))
-                          for url in fixed_api_urls], attachments.call_args_list)
+                          for url in fixed_api_urls] if vision == 'on' else [], attachments.call_args_list)
+        if vision == 'off':
+            resolve.assert_not_called()
+            legacy_resolve.assert_not_called()
+            dns.assert_not_called()
+            probe.assert_not_called()
         request.assert_called_once()
         self.assertEqual(('POST', 'https://api.openai.com/v1/chat/completions'), request.call_args.args)
         body = request.call_args.kwargs['json']
         self.assertEqual('gpt-5-mini', body['model'])
-        self.assertEqual([{'role': 'user', 'content': [
+        expected_messages = [{'role': 'user', 'content': [
             {'type': 'image_url', 'image_url': {'url': image_urls[0]}},
             {'type': 'image_url', 'image_url': {'url': image_urls[1]}},
             {'type': 'text', 'text': '今天下雨了'},
-        ]}], body['messages'])
+        ]}] if vision == 'on' else [{'role': 'user', 'content':
+            '[图片未读取：图片识别未开启]\n[图片未读取：图片识别未开启]\n今天下雨了'}]
+        if include_image_history:
+            expected_messages.insert(0, {'role': 'user', 'content': '[图片未读取：图片识别未开启]'})
+        self.assertEqual(expected_messages, body['messages'])
         self.assertEqual(1024, body['max_completion_tokens'])
         self.assertEqual(msg['ext'], normalized['ext'])
         self.assertEqual('[无法展示的消息，请升级到最新版本]', msg['content'])
@@ -548,13 +604,69 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             get_message.assert_not_called()
             result = m.maybe_transform_preset_to_vision_preset(self.card_config(vision='off'), 'app',
                                                              {'support_vision': True}, preset)
-            self.assertEqual('[图片]\n[图片]\n今天下雨了', result['messages'][0]['content'])
+            self.assertEqual('[图片未读取：图片识别未开启]\n[图片未读取：图片识别未开启]\n今天下雨了',
+                             result['messages'][0]['content'])
             get_message.return_value = None
             result = m.maybe_transform_preset_to_vision_preset(self.card_config(), 'app',
                                                              {'support_vision': True}, preset)
             self.assertIn('今天下雨了', result['messages'][0]['content'])
             self.assertNotIn('image_id:', result['messages'][0]['content'])
             resolve.assert_not_called()
+
+    def test_disabled_card_history_never_resolves_images_in_native_or_plugin_path(self):
+        import socket
+
+        m = importlib.import_module('openai_service')
+        for msg_type in ('CHAT', 'GROUPCHAT'):
+            with self.subTest(msg_type=msg_type), ExitStack() as stack:
+                msg = self.card_message(msg_type)
+                msg['ext'] = {'bmx_card_v1': [
+                    {'type': 'image', 'url': 'https://example.com/public.jpg'},
+                    {'type': 'text', 'text': '今天下雨了'},
+                    {'type': 'image', 'url': 'http://127.0.0.1/private.jpg'},
+                ]}
+                config = self.card_config(msg_type, 'off')
+                preset = {'messages': [{'role': 'user', 'content': m.normalize_card_message(msg)['content']}]}
+                stack.enter_context(mock.patch.object(m, 'get_im_message', return_value=msg))
+                resolve = stack.enter_context(mock.patch.object(m.lanying_im_api,
+                    'get_card_image_download_url', create=True))
+                dns = stack.enter_context(mock.patch.object(socket, 'getaddrinfo'))
+                connect = stack.enter_context(mock.patch.object(socket.socket, 'connect',
+                    side_effect=AssertionError('network forbidden')))
+                expected = [{'role': 'user', 'content':
+                    '[图片未读取：图片识别未开启]\n今天下雨了\n[图片未读取：图片识别未开启]'}]
+                self.assertEqual(expected, m.maybe_transform_preset_to_vision_preset(
+                    config, 'app', {'support_vision': True}, preset)['messages'])
+                self.assertEqual(expected, m.transform_to_vision_messages(config, 'app', preset, ['card-1']))
+                resolve.assert_not_called()
+                dns.assert_not_called()
+                connect.assert_not_called()
+
+    def test_disabled_ordinary_image_history_skips_attachment_parsing_in_both_paths(self):
+        m = importlib.import_module('openai_service')
+        for msg_type in ('CHAT', 'GROUPCHAT'):
+            for vision in ('off', None):
+                with self.subTest(msg_type=msg_type, vision=vision), ExitStack() as stack:
+                    msg = dict(self.card_message(msg_type), ctype='IMAGE', ext='',
+                               attachment='{"url":"https://example.com/old-image.jpg"}')
+                    config = self.card_config(msg_type, vision)
+                    if vision is None:
+                        del config['chatbot']['image_vision']
+                    preset = {'messages': [{'role': 'user', 'content':
+                        '之前的图片：[图片][image_id:card-1] 继续聊文字'}]}
+                    stack.enter_context(mock.patch.object(m, 'get_im_message', return_value=msg))
+                    parse = stack.enter_context(mock.patch.object(m.lanying_utils, 'safe_json_loads',
+                        side_effect=AssertionError('attachment parsing forbidden')))
+                    resolve = stack.enter_context(mock.patch.object(m.lanying_im_api,
+                        'get_attachment_real_download_url_with_cache', create=True))
+                    expected = [{'role': 'user', 'content':
+                        '之前的图片：[图片未读取：图片识别未开启]继续聊文字'}]
+                    self.assertEqual(expected, m.maybe_transform_preset_to_vision_preset(
+                        config, 'app', {'support_vision': True}, preset)['messages'])
+                    self.assertEqual(expected, m.transform_to_vision_messages(
+                        config, 'app', preset, ['card-1']))
+                    parse.assert_not_called()
+                    resolve.assert_not_called()
 
     def test_card_vision_keeps_surrounding_text_and_multiple_cards_in_merged_history(self):
         m = importlib.import_module('openai_service')
@@ -1974,6 +2086,43 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             send.assert_called_once()
             self.assertEqual('error', send.call_args.args[2]['ai']['result'])
             self.assertEqual('request-1', send.call_args.args[2]['seenical_tool_request']['request_id'])
+
+    def test_group_history_card_reaches_text_model_with_unread_image_markers(self):
+        m = importlib.import_module('openai_service')
+        msg = m.normalize_card_message(self.card_message('GROUPCHAT'))
+        config = dict(self.card_config('GROUPCHAT', 'off'), reply_from='200')
+        cfg = {'model': 'text-only', 'support_vision': False, 'token_limit': 40000, 'type': 'chat'}
+        preset = {'model': 'text-only', 'max_tokens': 100}
+        history = {'content': msg['content'], 'metadata': m.make_metadata_from_msg(msg),
+                   'from': '100', 'type': 'group', 'time': int(time.time())}
+        for cached in (msg, None):
+            with self.subTest(cached=bool(cached)), ExitStack() as stack:
+                stack.enter_context(mock.patch.object(m, 'reversed_group_history_generator', return_value=iter([history])))
+                stack.enter_context(mock.patch.object(m, 'get_im_message', return_value=cached))
+                stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=100))
+                stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=20))
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=cfg, create=True))
+                chat = stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
+                    return_value={'result': 'ok', 'reply': '收到', 'usage': {'total_tokens': 50}}))
+                resolver = stack.enter_context(mock.patch.object(m.lanying_im_api, 'get_card_image_download_url', create=True))
+                loaded = m.loadGroupHistory(config, 'app', None, 'group-key', '今天下雨了', [],
+                                            int(time.time()), preset, {}, cfg, 'vendor')
+                prompt = m.build_chat_prompt(config, 'GROUPCHAT', preset, list(loaded['data']), [], [], {})
+                m.invoke_chat_model('app', config, 'vendor', {}, cfg, prompt)
+                self.assertEqual('[图片未读取：图片识别未开启]\n[图片未读取：图片识别未开启]\n今天下雨了',
+                                 chat.call_args.args[3]['messages'][0]['content'])
+                self.assertEqual(msg['content'], history['content'])
+                resolver.assert_not_called()
+
+    def test_expired_group_card_only_replaces_image_lines_in_its_own_row(self):
+        m = importlib.import_module('openai_service')
+        config = self.card_config('GROUPCHAT', 'off')
+        content = '[图片][image_id:card-1] 前文提到[图片]\n[图片]\n今天下雨了\n[图片]\n后文'
+        with mock.patch.object(m, 'get_im_message', return_value=None) as lookup:
+            self.assertEqual('前文提到[图片]\n[图片未读取：图片识别未开启]\n今天下雨了\n[图片未读取：图片识别未开启]\n后文',
+                             m.group_history_card_text(config, 'app', 'card-1', content))
+            self.assertEqual('[图片]', m.group_history_card_text(config, 'app', 'other', '[图片]'))
+            lookup.assert_called_once_with('card-1')
 
     def test_fallback_usage_does_not_include_context_headroom(self):
         m = importlib.import_module('openai_service')
