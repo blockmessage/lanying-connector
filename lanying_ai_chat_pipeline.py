@@ -45,6 +45,7 @@ class ToolRunResult:
     stream_msg_last_send_time: float
     function_messages: list
     subsequent_messages: list
+    client_reply_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class ReplyResult:
     stream_msg_last_send_time: float
     function_messages: list
     subsequent_messages: list
+    empty_notice: str = ''
 
 
 def resolve_chat_preset(config, app_id, preset, is_chatbot_mode, chatbot,
@@ -202,14 +204,22 @@ def invoke_chat_model(app_id, config, vendor, prepare_info, model_config,
 
 
 def build_reply_result(config, vendor, model, tool_result,
-                       notify_empty_reply, add_debug_message):
+                       notify_empty_reply, add_debug_message, get_message_404):
     response = tool_result.response
     reply = response['reply']
-    if reply == '' and vendor == 'deepseek':
-        notify_empty_reply(
-            f'【蓝莺Connector】AI Chat 返回空白内容, vendor:{vendor}, model:{model}',
-            f'ai_chat_resp_failed_{vendor}')
-        reply = '抱歉，我暂时无法回答你的问题。'
+    empty_notice = ''
+    if not reply or (isinstance(reply, str) and not reply.strip()):
+        reply = ''
+        if not (tool_result.client_reply_sent or response.get('audio') or response.get('deferred_client_tool')):
+            logging.warning(
+                "Empty IM model reply | msg_id:%s vendor:%s model:%s finish_reason:%s completion_tokens:%s reasoning_tokens:%s",
+                config.get('request_msg_id'), vendor, model, response.get('finish_reason'),
+                (response.get('usage') or {}).get('completion_tokens'), response.get('_reasoning_tokens'))
+            if vendor == 'deepseek':
+                notify_empty_reply(
+                    f'【蓝莺Connector】AI Chat 返回空白内容, vendor:{vendor}, model:{model}',
+                    f'ai_chat_resp_failed_{vendor}')
+            empty_notice = get_message_404(config['app_id'])
     tool_result.reply_ext['ai']['finish_reason'] = response.get(
         'finish_reason', '')
     command = None
@@ -231,4 +241,4 @@ def build_reply_result(config, vendor, model, tool_result,
         reply, response.get('audio'), tool_result.reply_ext, command,
         tool_result.stream_msg_id, tool_result.is_stream,
         tool_result.stream_msg_last_send_time, tool_result.function_messages,
-        tool_result.subsequent_messages)
+        tool_result.subsequent_messages, empty_notice)

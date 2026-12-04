@@ -2251,6 +2251,41 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual('error', send.call_args.args[2]['ai']['result'])
             self.assertEqual('request-1', send.call_args.args[2]['seenical_tool_request']['request_id'])
 
+    def test_client_tool_empty_summary_uses_outcome_to_choose_notice(self):
+        m = importlib.import_module('openai_service')
+        request = {'app_id': 'app', 'request_id': 'req', 'tool_name': '创建生成计划',
+                   'continuation': {'config': {'reply_msg_type': 'CHAT'}, 'preset': {'model': 'model'}}}
+        empty = {'result': 'ok', 'reply': ''}
+        with ExitStack() as stack:
+            def stub(obj, name, value=None):
+                return stack.enter_context(mock.patch.object(obj, name, return_value=value, create=True))
+
+            stub(m.lanying_config, 'get_lanying_connector', {})
+            stub(m.lanying_config, 'get_message_404', '配置的异常回复')
+            stub(m.lanying_vendor, 'async_send_message_with_filter')
+            stub(m.lanying_vendor, 'get_chat_model_config', {'token_limit': 1000})
+            stub(m.lanying_vendor, 'prepare_chat', {})
+            stub(m.lanying_chatbot, 'get_chatbot', {})
+            stub(m.lanying_redis, 'get_redis_connection')
+            status = stub(m.lanying_agent_tools, 'record_resume_status')
+            stub(m, 'check_message_deduct_failed', {'result': 'ok'})
+            stub(m, 'check_message_limit', {'result': 'ok'})
+            stub(m, 'get_preset_auth_info', {})
+            stub(m, 'append_message')
+            stub(m, 'invoke_chat_model', m.ModelResponse(empty, {}, None))
+            stub(m, 'run_chat_tools', m.ToolRunResult(empty, {'ai': {}}, 0, False, 0, [], []))
+            history = stub(m, 'addHistory')
+            send = stub(m, 'send_final_im_reply')
+            for risk, result, expected in [('write', 'ok', '创建生成计划已完成。'),
+                                           ('write', 'error', '配置的异常回复'), ('read', 'ok', '配置的异常回复')]:
+                with self.subTest(risk=risk, result=result):
+                    m.resume_client_tool_request(dict(request, risk=risk), {'result': result})
+                    send.assert_called_once()
+                    self.assertEqual(expected, send.call_args.args[1])
+                    self.assertEqual('', history.call_args.args[-1]['assistant'])
+                    status.assert_called_with('app', 'req', 'completed')
+                    send.reset_mock()
+
     def test_unknown_azure_deployment_bills_short_reply_using_baseline_encoding(self):
         m = importlib.import_module('openai_service')
         model = 'team-vision-deployment'
@@ -2591,6 +2626,106 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 ledger.assert_called_once()
                 self.assertEqual(1600, ledger.call_args.args[6]['usage']['prompt_tokens'])
 
+    def test_empty_im_model_reply_sends_one_notice_without_charging_or_saving_it_as_output(self):
+        m = importlib.import_module('openai_service')
+        adapter = importlib.import_module('lanying_vendor_openai')
+        materials = types.SimpleNamespace(retrieval_scope=lambda *_: None)
+        config = {'from_user_id': '1', 'to_user_id': '2', 'send_from': '1',
+                  'reply_from': '2', 'reply_to': '1', 'request_msg_id': 'image-question'}
+        usage = {'prompt_tokens': 4555, 'completion_tokens': 1024, 'total_tokens': 5579,
+                 'completion_tokens_details': {'reasoning_tokens': 1024}}
+        with ExitStack() as stack:
+            def stub(obj, name, **kwargs):
+                return stack.enter_context(mock.patch.object(obj, name, create=True, **kwargs))
+
+            stack.enter_context(mock.patch.dict(sys.modules, {'lanying_seenical_materials': materials}))
+            stub(m, 'check_message_limit', return_value={'result': 'ok', 'api_key_type': 'share'})
+            stub(m, 'get_preset_auth_info', return_value={})
+            stub(m, 'get_system_functions', return_value=[])
+            stub(m, 'add_debug_message')
+            stub(m, 'loadHistory', return_value={'result': 'ok', 'data': []})
+            stub(m, 'loadGroupHistory', return_value={'result': 'ok', 'data': []})
+            stub(m.lanying_vendor, 'prepare_chat', return_value={'api_key': 'offline'})
+            stub(m.lanying_vendor, 'async_send_message_with_filter')
+            stub(m.lanying_embedding, 'get_preset_embedding_infos', return_value=[])
+            stub(m.lanying_ai_plugin, 'get_preset_function_embeddings', return_value=[])
+            stub(m.lanying_agent_tools, 'apply_active_skills', side_effect=lambda a, c, ms, fs: (ms, fs))
+            stub(m.lanying_agent_tools, 'filter_supported_client_functions', side_effect=lambda a, c, fs: fs)
+            stub(m.lanying_redis, 'get_redis_connection')
+            stub(m, 'chat_or_force_function_call', side_effect=lambda a, c, v, info, p: adapter.chat(info, p, {}))
+            upstream = stub(adapter.requests, 'request').return_value
+            upstream.status_code = 200
+            send = stub(m, 'replyMessageAsync')
+            stat = stub(m, 'add_message_statistic')
+            chat_history = stub(m, 'addHistory')
+            group_history = stub(m.group_history_repository, 'save_pending_reply')
+            warning = stub(m.logging, 'warning')
+            get_notice = stub(m.lanying_config, 'get_message_404', return_value='来自当前应用的异常回复')
+            for msg_type, stream, refusal in [('CHAT', True, ''), ('GROUPCHAT', False, ''),
+                                              ('CHAT', True, '无法回答'), ('CHAT', False, '无法回答')]:
+                with self.subTest(msg_type=msg_type, stream=stream, refusal=refusal):
+                    choice = {'finish_reason': 'stop' if refusal else 'length'}
+                    content = {'content': None, 'refusal': refusal}
+                    upstream.json.return_value = {'choices': [dict(choice, message=content)], 'usage': usage}
+                    chunks = [{'choices': [dict(choice, delta=content)]}, {'choices': [], 'usage': usage}]
+                    upstream.iter_content.return_value = [
+                        ('data: ' + json.dumps(chunk) + '\n\n').encode() for chunk in chunks] + [b'data: [DONE]\n\n']
+                    m.handle_chat_message_with_config(
+                        dict(config, reply_msg_type=msg_type), {'vendor': 'openai', 'token_limit': 10000}, 'openai',
+                        {'type': msg_type, 'appId': 'app', 'msgId': 'image-question', 'content': '介绍图片内容'},
+                        {'model': 'gpt-5-mini', 'stream': stream, 'max_tokens': 1024}, {}, {}, 'default', {}, 0)
+                    send.assert_called_once()
+                    self.assertEqual(refusal or '来自当前应用的异常回复', send.call_args.args[1])
+                    self.assertEqual([] if refusal else [mock.call('app')], get_notice.call_args_list)
+                    get_notice.reset_mock()
+                    stat.assert_called_once()
+                    billed = stat.call_args.args[3]
+                    self.assertEqual(5579, billed['usage']['total_tokens'])
+                    self.assertEqual(refusal, billed['reply'])
+                    if msg_type == 'CHAT':
+                        self.assertEqual(refusal, chat_history.call_args.args[-1]['assistant'])
+                    else:
+                        self.assertEqual(refusal, group_history.call_args.args[-1]['content'])
+                    empty_logs = [call.args[1:] for call in warning.call_args_list
+                                  if str(call.args[0]).startswith('Empty IM model reply')]
+                    self.assertEqual([] if refusal else [('image-question', 'openai', 'gpt-5-mini', 'length', 1024, 1024)],
+                                     empty_logs)
+                    warning.reset_mock()
+                    send.reset_mock()
+                    stat.reset_mock()
+
+            # An opening line sent before a tool call is not the final answer.
+            opening = '我来帮你查询一下。'
+            clock = stub(m.time, 'time', return_value=1000)
+            def frames():
+                clock.return_value += 5
+                yield {'content': opening}
+                yield {'content': '请看结果。',
+                       'tool_calls': [{'id': 'call-1', 'index': 0, 'function': {'name': 'lookup', 'arguments': '{}'}}],
+                       'finish_reason': 'tool_calls', 'usage': usage}
+            chat = stub(m, 'chat_or_force_function_call')
+            dispatch = stub(m, 'handle_function_call')
+            first = stub(m, 'replyMessageSync', return_value=123)
+            finish = stub(m, 'finish_im_stream_message')
+            for delivered in (False, True):
+                with self.subTest(tool_delivered=delivered):
+                    chat.return_value = {'result': 'ok', 'reply': '', 'reply_generator': frames()}
+                    dispatch.return_value = {'result': 'ok', 'reply': '', '_client_reply_sent': delivered,
+                                             'reply_generator': iter([{'finish_reason': 'stop', 'usage': usage}])}
+                    m.handle_chat_message_with_config(
+                        dict(config, reply_msg_type='CHAT'), {'vendor': 'openai', 'token_limit': 10000}, 'openai',
+                        {'type': 'CHAT', 'appId': 'app', 'msgId': 'tool-question', 'content': '帮我查一下'},
+                        {'model': 'gpt-5-mini', 'stream': True}, {}, {'stream_collect_count': 1}, 'default', {}, 0)
+                    expected = opening + '请看结果。' if delivered else ''
+                    first.assert_called_once()
+                    self.assertEqual(opening, first.call_args.args[1])
+                    finish.assert_called_once()
+                    self.assertEqual((123, expected or '来自当前应用的异常回复'), finish.call_args.args[1:3])
+                    self.assertEqual(expected, chat_history.call_args.args[-1]['assistant'])
+                    send.assert_not_called()
+                    first.reset_mock()
+                    finish.reset_mock()
+
     def test_nonstream_refusal_is_visible_and_counted_for_openai_and_azure(self):
         m = importlib.import_module('openai_service')
         texts = ['无法提供这项信息。', '无法回答。']
@@ -2618,6 +2753,57 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     result = m.run_chat_tools('app', {}, vendor, {}, model_config, m.Prompt(preset, False, {}),
                                               m.ModelResponse(response, preset, None), {}, {}, 'share', {}, {})
                     self.assertEqual(texts[0], result.response['reply'])
+
+    def test_media_tool_reply_suppresses_only_the_empty_notice(self):
+        m = importlib.import_module('openai_service')
+        config = {'app_id': 'app', 'reply_msg_type': 'CHAT', 'reply_to': '1', 'reply_from': '2'}
+        with ExitStack() as stack:
+            def stub(obj, name, **kwargs):
+                return stack.enter_context(mock.patch.object(obj, name, create=True, **kwargs))
+
+            stub(m.lanying_utils, 'is_valid_public_url', return_value=True)
+            stub(m.lanying_utils, 'url_for_log', return_value='offline')
+            stub(m.lanying_config, 'get_lanying_api_endpoint', return_value='https://im.example.test')
+            stub(m.lanying_config, 'get_message_404', return_value='异常回复')
+            stub(m.lanying_ai_plugin, 'fill_function_info', side_effect=lambda a, f, d, e: f)
+            stub(m, 'append_message')
+            stub(m, 'add_debug_message')
+            stub(m.lanying_vendor, 'async_send_message_with_filter')
+            stub(m, 'add_message_statistic')
+            http = stub(m.requests, 'request').return_value
+            http.request.headers = {'app_id': 'app'}
+            http.ok = True
+            tool = {'id': 'call', 'function': {'name': 'deliver', 'arguments': '{}'}}
+            image = stub(m, 'send_image_to_client')
+            audio = stub(m, 'send_audio_to_client')
+            urls = {'message': 'https://im.example.test/message/send',
+                    'other_host': 'https://api.maximtop.test/message/send'}
+            cases = [('send_image_to_client', True, '1', 0, True), ('send_audio_to_client', True, '1', 0, True),
+                     ('send_audio_to_client', False, '1', 0, False), ('message', True, '1', '0', True),
+                     ('message', False, '1', 0, False), ('message', True, '3', 0, False),
+                     ('other_host', True, '1', 0, False), ('message', True, '1', 1, True)]
+            cases.extend(('message', True, '1', kind, False) for kind in (6, 8, 9, 10, 11, 12))
+            for rule, succeeded, target, kind, delivered in cases:
+                with self.subTest(rule=rule, succeeded=succeeded, target=target, kind=kind):
+                    http.text = json.dumps({'code': 200 if succeeded else 400, 'data': succeeded, 'msg_ids': []})
+                    image.return_value = audio.return_value = {'result': 'success' if succeeded else 'error'}
+                    preset = {'model': 'model', 'functions': [{'name': 'deliver', 'function_call': {
+                        'method': 'post', 'url': urls.get(rule, 'https://example.test/offline'),
+                        'response_rules': [] if rule in urls else [rule], 'headers': {'app_id': 'app'},
+                        'body': {'type': 1, 'from_user_id': '2', 'targets': [target, '4'],
+                                 'content_type': kind, 'content': '查询结果' if str(kind) == '0' else '',
+                                 'related_mid': 123}}}]}
+                    initial = {'result': 'ok', 'reply': '', 'tool_calls': [tool]}
+                    with mock.patch.object(m, 'chat_or_force_function_call', return_value={'result': 'ok', 'reply': ''}):
+                        result = m.run_chat_tools('app', config, 'openai', {}, {}, m.Prompt(preset, False, {}),
+                                                  m.ModelResponse(initial, preset, None), {}, {}, 'share', {}, {})
+                    reply = m.build_reply_result(config, 'openai', 'model', result)
+                    self.assertEqual(delivered, result.client_reply_sent)
+                    self.assertEqual('' if delivered else '异常回复', reply.empty_notice)
+
+            self.assertFalse(m.is_visible_im_message({'content_type': 0, 'content': '  '}))
+            card = {'bmx_card_v1': [{'type': 'text', 'text': '卡片正文'}]}
+            self.assertTrue(m.is_visible_im_message({'content_type': 0, 'ext': json.dumps(card)}))
 
     def test_im_multi_choice_stream_counts_all_text_and_sends_only_primary(self):
         m = importlib.import_module('openai_service')

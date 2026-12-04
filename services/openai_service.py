@@ -1598,7 +1598,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
     reply_ext.update(build_openclaw_reply_ext(msg))
     if 'feedback' in lc_ext:
         reply_ext['ai']['feedback'] = lc_ext['feedback']
-    sent_parts = []
+    stream_turn_texts = []
+    client_reply_sent = False
     function_call_times = 5
     is_stream = False
     stream_msg_last_send_time = 0
@@ -1657,7 +1658,7 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                             replyMessageOperAsync(
                                 config, stream_msg_id, 11, message_to_send,
                                 reply_ext, prompt.oper_msg_config, True)
-                        else:
+                        elif message_to_send.strip():
                             try:
                                 reply_ext['ai']['seq'] += 1
                                 stream_msg_id = replyMessageSync(
@@ -1666,8 +1667,6 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                                     stream_msg_id = 0
                             except Exception:
                                 pass
-                        if stream_msg_id > 0:
-                            sent_parts.append(message_to_send)
                         reply += message_to_send
                         content_count = 0
                         content_collect = []
@@ -1690,6 +1689,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                 logging.info("stream got error")
                 logging.exception(error)
             reply += ''.join(content_collect)
+            if stream_msg_id > 0:
+                stream_turn_texts.append(reply)
             if stream_failed and not accounting.has_work():
                 break
             stream_response = accounting.response(app_id, model_response.preset, vendor,
@@ -1745,6 +1746,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                 current_response = {'result': 'error', 'code': 'internal_error',
                                     'msg': lanying_config.get_message_404(app_id)}
             function_call_times -= 1
+            if current_response.pop('_client_reply_sent', False):
+                client_reply_sent = True
             if current_response.get('result') == 'error' or current_response.get('deferred_client_tool'):
                 break
         response = current_response
@@ -1756,14 +1759,16 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
     if response.get('result') == 'error' and stream_msg_id > 0:
         failure = normalize_chat_handler_result(response)
         notice = '\n'.join(filter(None, failure.replies)) or failure.error_message or '回复生成中断，请重试。'
-        partial = ''.join(sent_parts) + ''.join(content_collect)
+        partial = ''.join(stream_turn_texts)
         reply_ext['ai'].update(result='error', error_code=failure.error_code or 'stream_error', error_message=notice)
         finish_im_stream_message(config, stream_msg_id, partial + '\n\n' + notice, reply_ext,
                                  prompt.oper_msg_config, stream_msg_last_send_time)
         response['msg_list'] = []
+    if client_reply_sent and stream_msg_id and not (response.get('reply') or '').strip():
+        response['reply'] = ''.join(stream_turn_texts)
     return ToolRunResult(
         response, reply_ext, stream_msg_id, is_stream,
-        stream_msg_last_send_time, function_messages, subsequent_messages)
+        stream_msg_last_send_time, function_messages, subsequent_messages, client_reply_sent)
 
 def finish_im_stream_message(config, stream_msg_id, content, reply_ext, oper_msg_config, last_send_time):
     reply_ext['ai']['seq'] += 1
@@ -1780,6 +1785,7 @@ def build_reply_result(config, vendor, model, tool_result):
         config, vendor, model, tool_result,
         lanying_vendor.async_send_message_with_filter,
         add_debug_message,
+        lanying_config.get_message_404,
     )
 
 
@@ -1861,10 +1867,14 @@ def resume_client_tool_request(request_info, execution_result):
             return
         reply_result = build_reply_result(config, vendor, model, tool_result)
         reply = reply_result.reply
-        if reply:
+        notice = reply_result.empty_notice
+        if (notice and request_info.get('risk') in ('write', 'execute', 'destructive')
+                and execution_result.get('result') == 'ok'):
+            notice = f"{request_info['tool_name']}已完成。"
+        if reply or notice or reply_result.audio_reply:
             reply_result.reply_ext['ai']['stream'] = False
             reply_result.reply_ext['ai']['finish'] = True
-            replyMessageAsync(config, reply, reply_result.reply_ext)
+            send_final_im_reply(config, reply or notice, reply_result.audio_reply, reply_result.reply_ext)
 
         original_function_messages = [response_message, function_message]
         original_function_messages.extend(reply_result.function_messages)
@@ -2472,7 +2482,8 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
             for doc_id, reference in reference_list:
                 reference_doc_id_list.append(doc_id)
             reply_ext['reference'] = reference_doc_id_list
-    if len(reply) > 0:
+    reply = reply or reply_result.empty_notice
+    if reply or audio_reply:
         if stream_msg_id > 0:
             finish_im_stream_message(config, stream_msg_id, reply, reply_ext, oper_msg_config, stream_msg_last_send_time)
         else:
@@ -2481,15 +2492,18 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
                 reply_ext['ai']['finish'] = True
             else:
                 reply_ext['ai']['stream'] = False
-            if audio_reply:
-                audio_data = base64.b64decode(audio_reply['data'])
-                audio_filename = f"/tmp/audio_{int(time.time())}_{uuid.uuid4()}.mp3"
-                with open(audio_filename, 'wb') as f:
-                    f.write(audio_data)
-                replyAudioMessageAsync(config, reply, audio_filename, reply_ext)
-            else:
-                replyMessageAsync(config, reply, reply_ext)
+            send_final_im_reply(config, reply, audio_reply, reply_ext)
     return ''
+
+def send_final_im_reply(config, reply, audio_reply, reply_ext):
+    if audio_reply:
+        audio_data = base64.b64decode(audio_reply['data'])
+        audio_filename = f"/tmp/audio_{int(time.time())}_{uuid.uuid4()}.mp3"
+        with open(audio_filename, 'wb') as f:
+            f.write(audio_data)
+        replyAudioMessageAsync(config, reply, audio_filename, reply_ext)
+    else:
+        replyMessageAsync(config, reply, reply_ext)
 
 def is_link_need_ignore(link):
     if link.startswith("ai_plugin_") or link.startswith("dummy_filename_"):
@@ -2564,7 +2578,8 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                     auth_opts = HTTPDigestAuth(auth_username, auth_password)
                 else:
                     auth_opts = None
-                if is_lanying_send_msg_url(url):
+                is_im_send = is_lanying_send_msg_url(url, app_id)
+                if is_im_send:
                     if 'content' in body:
                         try:
                             send_message_content = str(body['content'])
@@ -2606,6 +2621,18 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                     function_response = requests.request(method, url, params=params, headers=headers, json = body, auth = auth_opts, timeout = (plugin_request_connect_timeout, plugin_request_read_timeout))
                 function_content = function_response.text
                 maybe_update_plugin_error_msg(reply_ext, function_response)
+                client_reply_sent = False
+                if is_im_send and isinstance(body, dict) and function_response.ok and is_visible_im_message(body):
+                    target_type = 1 if config.get('reply_msg_type') == 'CHAT' else 2
+                    targets = body.get('targets') or []
+                    receipt = lanying_utils.safe_json_loads(function_content, {})
+                    client_reply_sent = (isinstance(receipt, dict) and receipt.get('code') == 200
+                                         and receipt.get('data') is True
+                                         and function_response.request.headers.get('app_id') == app_id
+                                         and str(body.get('from_user_id')) == str(config.get('reply_from'))
+                                         and str(body.get('type')) == str(target_type)
+                                         and isinstance(targets, list)
+                                         and str(config.get('reply_to')) in [str(target) for target in targets])
                 if 'send_image_to_client' in response_rules or 'image_edit' in response_rules:
                     image_reply_ext = copy.deepcopy(reply_ext)
                     image_reply_ext['ai']['stream'] = False
@@ -2614,6 +2641,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                     image_reply_ext['ai']['msg_client_id'] = client_msg_id
                     result = send_image_to_client(config, image_reply_ext, function_response)
                     if result['result'] == 'success':
+                        client_reply_sent = True
                         reply_ext['ai']['is_image_description'] = True
                         if should_add_image_subsequent_message(config):
                             subsequent_message_metadata = make_metadata_for_image_from_client_msg_id(client_msg_id)
@@ -2658,7 +2686,8 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                     function_messages.append(response_message)
                     response = {
                         'result': 'ok',
-                        'reply': ''
+                        'reply': '',
+                        '_client_reply_sent': result['result'] == 'success'
                     }
                     logging.info(f"send_audio_to_client is set, so skip ai reply message")
                     return response
@@ -2671,8 +2700,11 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                         preset_maybe_vision = maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset)
                         response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision)
                         logging.info(f"vendor function response | vendor:{vendor}, result:{response.get('result')}")
-                        return response
-                    return {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
+                    else:
+                        response = {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
+                    if client_reply_sent:
+                        response['_client_reply_sent'] = True
+                    return response
         elif function_call_type == 'client':
             tool_id = lanying_agent_tools.resolve_tool_id(function_config)
             registry_tool = lanying_agent_tools.tool_definition(tool_id)
@@ -2889,11 +2921,22 @@ def handle_system_function(config, function_name, function_args):
     #         pass
     return {'result': 'failed'}
 
-def is_lanying_send_msg_url(url):
+def is_visible_im_message(body):
+    content_type = str(body.get('content_type'))
+    if content_type == '0':
+        if body.get('content') is not None and str(body['content']).strip():
+            return True
+        return bool(get_message_card_parts(dict(body, ctype='TEXT')))
+    # Image, audio, video, file, location and forwarded messages create chat entries.
+    return content_type in ('1', '2', '3', '4', '5', '7')
+
+def is_lanying_send_msg_url(url, app_id):
     parsed = urlparse(url)
-    if (parsed.path == '/message/send' or parsed.path == '//message/send') and 'api.maximtop' in parsed.netloc:
-        return True
-    return False
+    if not parsed.path.endswith('/message/send'):
+        return False
+    endpoint = urlparse(lanying_config.get_lanying_api_endpoint(app_id))
+    return (parsed.scheme == endpoint.scheme and parsed.netloc.lower() == endpoint.netloc.lower()
+            and parsed.path.replace('//', '/') == endpoint.path.rstrip('/') + '/message/send')
 
 def ensure_value_is_string(obj):
     ret = {}

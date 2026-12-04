@@ -82,8 +82,12 @@ def get_lanying_connector_service(appId):
 
 def get_message_404(appId):
     if mode == 'etcd':
-        return get_config_field(appId, 'lanying_connector', 'lanying_connector_message_404', "抱歉，因为某些无法说明的原因，我暂时无法回答你的问题。")
-    return os.getenv('LANYING_CONNECTOR_MESSAGE_404')
+        message = get_config_field(appId, 'lanying_connector', 'lanying_connector_message_404', None)
+    else:
+        message = os.getenv('LANYING_CONNECTOR_MESSAGE_404')
+    if isinstance(message, str) and message.strip():
+        return message
+    return "抱歉，因为某些无法说明的原因，我暂时无法回答你的问题。"
 
 def get_message_no_quota(appId):
     if mode == 'etcd':

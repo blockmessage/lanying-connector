@@ -520,6 +520,12 @@ def prepare_chat(auth_info, preset):
         'api_endpoint_server_location': auth_info.get('api_endpoint_server_location', 'overseas')
     }
 
+def record_reasoning_usage(result, usage):
+    details = usage.get('completion_tokens_details') if isinstance(usage, dict) else None
+    if isinstance(details, dict) and type(details.get('reasoning_tokens')) is int:
+        result['_reasoning_tokens'] = details['reasoning_tokens']
+
+
 def chat(prepare_info, preset, model_config):
     api_base, headers = get_api_base_and_headers(prepare_info)
     url = api_base + '/chat/completions'
@@ -537,12 +543,13 @@ def chat(prepare_info, preset, model_config):
                     for delta in lanying_openai_compat.iter_chat_sse_deltas(response):
                         if 'usage' in delta:
                             got_stream_usage = True
+                            record_reasoning_usage(result, delta['usage'])
                         yield delta
                     if got_stream_usage:
                         logging.info(f"openai stream usage chunk received | model:{final_preset.get('model', '')}")
                     else:
                         logging.info(f"openai stream usage chunk missing | model:{final_preset.get('model', '')}")
-                return {
+                result = {
                     'result': 'ok',
                     'reply' : '',
                     'reply_generator': generator(),
@@ -552,6 +559,7 @@ def chat(prepare_info, preset, model_config):
                         'total_tokens': 0
                     }
                 }
+                return result
             else:
                 logging.warning("chat stream request failed | status:%s", response.status_code)
                 response_json = {}
@@ -572,7 +580,7 @@ def chat(prepare_info, preset, model_config):
                 res = response.json()
                 usage = res.get('usage',{})
                 response_message = res['choices'][0]['message']
-                reply = response_message.get('content', "")
+                reply = response_message.get('content', '')
                 if reply:
                     reply = reply.strip()
                 else:
@@ -599,6 +607,7 @@ def chat(prepare_info, preset, model_config):
                 }
                 if len(res['choices']) > 1 or response_message.get('refusal'):
                     result['choices'] = res['choices']
+                record_reasoning_usage(result, usage)
                 return result
             else:
                 response_json = {}

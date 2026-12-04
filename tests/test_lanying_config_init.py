@@ -69,6 +69,18 @@ class LanyingConfigInitTests(unittest.TestCase):
 
         self.assertIs(working_client, lanying_config.etcd)
 
+    def test_generic_error_message_uses_configured_text_or_existing_default(self):
+        default = '抱歉，因为某些无法说明的原因，我暂时无法回答你的问题。'
+        with mock.patch.dict('os.environ', {}, clear=True):
+            self.assertEqual(default, lanying_config.get_message_404('app-1'))
+            for value in ('自定义异常回复', '  '):
+                with mock.patch.dict('os.environ', {'LANYING_CONNECTOR_MESSAGE_404': value}):
+                    self.assertEqual(value if value.strip() else default, lanying_config.get_message_404('app-1'))
+        lanying_config.mode = 'etcd'
+        lanying_config.configs['/apps/app-1.lanying_connector'] = {'lanying_connector_message_404': '当前应用的回复'}
+        self.assertEqual('当前应用的回复', lanying_config.get_message_404('app-1'))
+        self.assertEqual(default, lanying_config.get_message_404('app-2'))
+
 
 if __name__ == '__main__':
     unittest.main()
