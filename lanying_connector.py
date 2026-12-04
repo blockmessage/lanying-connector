@@ -517,15 +517,20 @@ def get_message_limit_state(service):
     return resp
 
 
-def openai_stream_response(upstream, generate):
+def rewritten_openai_headers(upstream):
     headers = Headers(getattr(upstream, 'headers', {}).items())
-    # The connector emits a new SSE body. Keep upstream request IDs and rate limits.
+    # The connector emits a new response body. Keep upstream request IDs and rate limits.
     connection_headers = headers.get('Connection', '').split(',')
     remove_hop_by_hop_headers(headers)
     body_headers = ['Content-Length', 'Content-Encoding', 'Content-Range', 'ETag', 'Content-MD5',
                     'Last-Modified', 'Digest', 'Content-Digest', 'Repr-Digest']
     for name in connection_headers + body_headers:
         headers.remove(name.strip())
+    return headers
+
+
+def openai_stream_response(upstream, generate):
+    headers = rewritten_openai_headers(upstream)
     headers['Cache-Control'] = 'no-cache'
     return Response(generate(), status=getattr(upstream, 'status_code', 200), headers=headers,
                     content_type='text/event-stream; charset=utf-8')
@@ -550,6 +555,9 @@ def openai_request():
         else:
             response = res['response']
             iter = res.get('iter')
+            if 'json_body' in res:
+                return Response(res['json_body'], status=response.status_code, headers=rewritten_openai_headers(response),
+                                content_type='application/json; charset=utf-8')
             if iter:
                 return openai_stream_response(response, iter)
             else:

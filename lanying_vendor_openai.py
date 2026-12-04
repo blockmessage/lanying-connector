@@ -589,7 +589,7 @@ def chat(prepare_info, preset, model_config):
                     finish_reason = res['choices'][0]['finish_reason']
                 except Exception as e:
                     pass
-                return {
+                result = {
                     'result': 'ok',
                     'reply' : reply,
                     'audio': audio,
@@ -597,6 +597,9 @@ def chat(prepare_info, preset, model_config):
                     'tool_calls': tool_calls,
                     'usage': lanying_openai_compat.normalize_usage(usage)
                 }
+                if len(res['choices']) > 1:
+                    result['choices'] = res['choices']
+                return result
             else:
                 response_json = {}
                 try:

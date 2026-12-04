@@ -1,5 +1,6 @@
 import importlib
 import json
+import logging
 import sys
 import threading
 import time
@@ -2257,6 +2258,85 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 count.assert_called_once()
                 output.assert_not_called()
 
+    def _mock_api_chat_access(self, stack, m, vendor):
+        cfg = {'vendor': vendor, 'type': 'chat', 'quota': 1, 'api_key_type': 'share'}
+        stack.enter_context(mock.patch.object(m, 'check_authorization',
+            return_value={'result': 'ok', 'app_id': 'app', 'config': {'product_id': 1}}))
+        for name in ('check_message_rate', 'check_message_deduct_failed', 'check_message_limit'):
+            stack.enter_context(mock.patch.object(m, name, return_value={'result': 'ok', 'api_key_type': 'share'}))
+        stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=cfg, create=True))
+        stack.enter_context(mock.patch.object(m, 'get_preset_auth_info', return_value={'api_key': 'offline'}))
+
+    def _nonstream_chat_client(self, m):
+        from flask import Response, request
+        from werkzeug.datastructures import Headers
+        from werkzeug.http import remove_hop_by_hop_headers
+        from test_embedding_submission import load_functions
+
+        app = Flask(__name__)
+        ns = dict(app=app, Response=Response, request=request, Headers=Headers, json=json, logging=logging,
+                  remove_hop_by_hop_headers=remove_hop_by_hop_headers, get_service_module=lambda _: m)
+        load_functions('lanying_connector.py', {'rewritten_openai_headers', 'openai_request'}, ns)
+        app.add_url_rule('/v1/chat/completions', view_func=ns['openai_request'], methods=['POST'])
+        return app.test_client()
+
+    def test_nonstream_returned_usage_matches_ledger_for_all_choices(self):
+        from requests import Response as UpstreamResponse
+
+        m = importlib.import_module('openai_service')
+        client = self._nonstream_chat_client(m)
+        choices = [{'index': i, 'message': {'role': 'assistant', 'content': content}, 'finish_reason': 'stop'}
+                   for i, content in enumerate(('a', 'b' * 4000))]
+        for vendor in ('azure', 'openai'):
+            for reported in (None, {'prompt_tokens': 3200}, {'completion_tokens': 4001},
+                             {'prompt_tokens': 3200, 'completion_tokens': 4001, 'total_tokens': 7201}):
+                with self.subTest(vendor=vendor, reported=reported), ExitStack() as stack:
+                    self._mock_api_chat_access(stack, m, vendor)
+                    upstream = UpstreamResponse()
+                    upstream.status_code = 200
+                    upstream.headers.update({'X-Request-ID': 'offline', 'Content-Type': 'application/json'})
+                    rewritten = vendor == 'openai' and (reported is None or len(reported) < 3)
+                    if rewritten:
+                        upstream.headers.update({'Content-Encoding': 'gzip', 'ETag': 'original', 'Content-Length': '1'})
+                    payload = {'choices': choices}
+                    if reported is not None:
+                        payload['usage'] = reported
+                    upstream._content = json.dumps(payload).encode()
+                    if vendor == 'azure':
+                        adapter = importlib.import_module('lanying_vendor_azure')
+                        post = stack.enter_context(mock.patch.object(adapter.requests, 'request', return_value=upstream))
+                        stack.enter_context(mock.patch.object(m.lanying_vendor, 'prepare_chat',
+                            return_value={'api_key': 'offline'}, create=True))
+                        stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
+                            side_effect=lambda app, vendor, prep, preset: adapter.chat(prep, preset, {'url': 'offline'})))
+                    else:
+                        post = stack.enter_context(mock.patch.object(m.requests, 'post', return_value=upstream))
+                    inputs = stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=3200))
+                    outputs = stack.enter_context(mock.patch.object(m, 'calcMessageTokens',
+                        side_effect=lambda app, msg, *_: len(msg['content'])))
+                    stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection',
+                                                          return_value=mock.Mock(), create=True))
+                    ledger = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=False))
+                    res = client.post('/v1/chat/completions', headers={'vendor': vendor},
+                                                 json={'model': 'model', 'messages': [], 'n': 2})
+                    self.assertEqual(200, res.status_code)
+                    if vendor == 'openai':
+                        self.assertEqual('offline', res.headers['X-Request-ID'])
+                    if rewritten:
+                        self.assertNotIn('Content-Encoding', res.headers)
+                        self.assertNotIn('ETag', res.headers)
+                        self.assertEqual(len(res.data), res.content_length)
+                    post.assert_called_once()
+                    self.assertEqual(choices, res.json['choices'])
+                    self.assertEqual({'prompt_tokens': 3200, 'completion_tokens': 4001, 'total_tokens': 7201},
+                                     res.json['usage'])
+                    ledger.assert_called_once()
+                    self.assertEqual(res.json['usage'], ledger.call_args.args[6]['usage'])
+                    self.assertEqual(7201, ledger.call_args.args[5]['total_tokens'])
+                    self.assertEqual(4001, ledger.call_args.args[5]['text_size'])
+                    self.assertEqual(0 if reported and 'prompt_tokens' in reported else 1, inputs.call_count)
+                    self.assertEqual(0 if reported and 'completion_tokens' in reported else 2, outputs.call_count)
+
     def _api_stream(self, stack, vendor, chunks, include_usage, done=True, n=1, wire_chunks=None):
         m = importlib.import_module('openai_service')
         request = mock.Mock(path='/v1/chat/completions', headers={'vendor': vendor})
@@ -2266,13 +2346,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         if include_usage is not None:
             preset['stream_options'] = {'include_usage': include_usage}
         request.get_data.return_value = json.dumps(preset)
-        cfg = {'vendor': vendor, 'type': 'chat', 'quota': 1, 'api_key_type': 'share'}
-        stack.enter_context(mock.patch.object(m, 'check_authorization',
-            return_value={'result': 'ok', 'app_id': 'app', 'config': {'product_id': 1}}))
-        for name in ('check_message_rate', 'check_message_deduct_failed', 'check_message_limit'):
-            stack.enter_context(mock.patch.object(m, name, return_value={'result': 'ok', 'api_key_type': 'share'}))
-        stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=cfg, create=True))
-        stack.enter_context(mock.patch.object(m, 'get_preset_auth_info', return_value={'api_key': 'offline'}))
+        self._mock_api_chat_access(stack, m, vendor)
         from requests import Response
         response = Response()
         response.status_code = 200
@@ -2863,7 +2937,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         app = Flask(__name__)
         ns = dict(app=app, Response=Response, request=request, Headers=Headers,
                   remove_hop_by_hop_headers=remove_hop_by_hop_headers, get_service_module=lambda _: service)
-        load_functions('lanying_connector.py', {'openai_stream_response', 'openai_request', 'openai_form_request'}, ns)
+        load_functions('lanying_connector.py', {'rewritten_openai_headers', 'openai_stream_response', 'openai_request', 'openai_form_request'}, ns)
         for path, handler in (('/v1/chat/completions', 'openai_request'), ('/v1/images/edits', 'openai_form_request')):
             app.add_url_rule(path, handler, ns[handler], methods=['POST'])
         upstream = UpstreamResponse()

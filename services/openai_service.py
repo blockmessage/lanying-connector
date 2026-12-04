@@ -563,6 +563,12 @@ def handle_request(request, request_type):
                 else:
                     logging.info(f"forward request: not stream response | status_code: {response.status_code}, response_content:{response.content}")
                     response_content = json.loads(response.content)
+                if (path == '/v1/chat/completions' and
+                        complete_chat_usage(app_id, preset, response_content, model_config)):
+                    # Serialize before accounting adds its internal settlement metadata.
+                    body = json.dumps(response_content, ensure_ascii=False).encode('utf-8')
+                    add_message_statistic(app_id, config, preset, response_content, model_config)
+                    return {'result': 'ok', 'response': response, 'json_body': body}
                 add_message_statistic(app_id, config, preset, response_content, model_config)
         else:
             logging.info(f"forward request: bad response | status_code: {response.status_code}, response_content:{response.content}")
@@ -632,34 +638,26 @@ def handle_request(request, request_type):
                 yield 'data: [DONE]\n\n'
             return {'result':'ok', 'response':response, 'iter': generate_response}
         else:
-            message_content = response.get('reply', '')
-            finish_reason = response.get('finish_reason', 'stop')
-            if not isinstance(finish_reason, str) or len(finish_reason) == 0:
-                finish_reason = 'stop'
+            choices = response.get('choices')
+            if not choices:
+                content = response.get('reply', '')
+                message = {'role': 'assistant', 'content': content}
+                finish_reason = response.get('finish_reason') or 'stop'
+                tool_calls = response.get('tool_calls')
+                if tool_calls:
+                    message.update(content=content or None, tool_calls=tool_calls)
+                    finish_reason = 'tool_calls'
+                choices = [{'index': 0, 'message': message, 'finish_reason': finish_reason}]
             response_body = {
                 'id': f'chatcmpl-{int(time.time()*1000000)}{random.randint(1,100000000)}',
                 'object': 'chat.completion',
                 'created': int(time.time()),
                 'model': model,
-                'choices': [
-                    {
-                        'index': 0,
-                        'message':{
-                            'role': 'assistant',
-                            'content': message_content
-                        },
-                        'finish_reason': finish_reason
-                    }
-                ]
+                'choices': choices,
             }
+            complete_chat_usage(app_id, preset, response, model_config)
             if 'usage' in response:
-                response_body['usage'] = response.get('usage')
-            tool_calls = response.get('tool_calls', [])
-            if isinstance(tool_calls, list) and len(tool_calls) > 0:
-                if message_content == '':
-                    response_body['choices'][0]['message']['content'] = None
-                response_body['choices'][0]['message']['tool_calls'] = tool_calls
-                response_body['choices'][0]['finish_reason'] = 'tool_calls'
+                response_body['usage'] = response['usage']
             add_message_statistic(app_id, config, preset, response, model_config)
             return {'result':'ok', 'response':response_body}
 
@@ -3724,6 +3722,19 @@ def estimate_output_usage(app_id, messages, model, vendor, usage, minimum=0):
     usage['completion_tokens'] = min(count, usage['total_tokens']) if 'total_tokens' in usage else count
 
 
+def complete_chat_usage(app_id, preset, response, model_config, estimated_prompt_tokens=None):
+    if response.get('result') == 'error' or 'no_cost' in response:
+        return False
+    reported = response.get('usage') or {}
+    if all(reported.get(key) is not None for key in ('prompt_tokens', 'completion_tokens', 'total_tokens')):
+        return False
+    counts = build_fallback_usage_for_stat(app_id, preset, response, model_config, estimated_prompt_tokens)
+    if counts is None:
+        return False
+    response['usage'] = dict(reported, **counts)
+    return True
+
+
 def build_fallback_usage_for_stat(app_id, preset, response, model_config, estimated_prompt_tokens=None):
     usage = lanying_openai_compat.normalize_usage(response.get('usage')) or {}
     model_type = model_config.get('type')
@@ -4335,14 +4346,11 @@ def calc_used_text_size(preset, response, model_config):
                                 text_size += text_byte_size(message_field['text'])
                 elif isinstance(content, str):
                     text_size += text_byte_size(content)
-            if 'reply' in response:
-                reply = response['reply']
+            if response.get('choices'):
+                text_size += sum(text_byte_size(choice['message'].get('content') or '')
+                                 for choice in response['choices'])
             else:
-                try:
-                    reply = response['choices'][0]['message']['content'].strip()
-                except Exception as e:
-                    reply = ''
-            text_size += text_byte_size(reply)
+                text_size += text_byte_size(response.get('reply') or '')
         elif model_config['type'] == "embedding":
             inputs = preset['input']
             texts = inputs if isinstance(inputs, list) else [inputs]
@@ -7304,14 +7312,8 @@ def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset):
         # Reuse this request's input estimate if the stream omits usage. Tool
         # continuations have a different prompt from the initial model call.
         response['_estimated_prompt_tokens'] = input_tokens
-    if (response.get('result') != 'error' and 'no_cost' not in response
-            and 'reply_generator' not in response and len(response.get('usage') or {}) < 3):
-        # This preset is the actual request, including expanded card images
-        # and tool continuations. The history preset still contains references.
-        response['usage'] = build_fallback_usage_for_stat(
-            app_id, preset, response, model_config, input_tokens)
-        logging.info("chat usage estimated | app_id:%s, vendor:%s, model:%s",
-                     app_id, vendor, model)
+    elif complete_chat_usage(app_id, preset, response, model_config, input_tokens):
+        logging.info("chat usage estimated | app_id:%s, vendor:%s, model:%s", app_id, vendor, model)
     return response
 
 def add_quota_used_statistic(app_id, quota):
