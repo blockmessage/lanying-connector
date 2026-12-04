@@ -344,6 +344,255 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         if service_dir not in sys.path:
             sys.path.insert(0, service_dir)
 
+    def card_message(self, msg_type='CHAT'):
+        return {
+            'msgId': 'card-1', 'appId': 'app', 'type': msg_type, 'ctype': 'TEXT',
+            'from': {'uid': '100'}, 'to': {'uid': '200'},
+            'content': '[无法展示的消息，请升级到最新版本]', 'attachment': '',
+            'ext': json.dumps({'bmx_card_v1': [
+                {'type': 'image', 'url': 'https://example.com/one.jpg'},
+                {'type': 'image', 'url': 'https://example.com/two.jpg'},
+                {'type': 'text', 'text': '今天下雨了'},
+            ]}, ensure_ascii=False),
+        }
+
+    def card_config(self, msg_type='CHAT', vision='on'):
+        return {'send_from': '100', 'send_to': '200', 'reply_msg_type': msg_type,
+                'chatbot': {'image_vision': vision}}
+
+    def test_card_normalization_keeps_original_message_and_ext(self):
+        m = importlib.import_module('openai_service')
+        msg = self.card_message()
+        normalized = m.normalize_card_message(msg)
+        self.assertEqual('[图片][image_id:card-1] [图片]\n[图片]\n今天下雨了',
+                         normalized['content'])
+        self.assertEqual(msg['ext'], normalized['ext'])
+        self.assertIn('请升级', msg['content'])
+        self.assertEqual(normalized, m.normalize_card_message(normalized))
+        for raw in ({'bmx_card_v1': [{'type': 'text', 'text': '你好'}]},
+                    json.dumps({'bmx_card_v1': [{'type': 'text', 'text': '你好'}]})):
+            self.assertEqual('你好', m.normalize_card_message(dict(msg, ext=raw))['content'])
+
+    def test_card_malformed_fields_do_not_become_images(self):
+        m = importlib.import_module('openai_service')
+        msg = self.card_message()
+        for ext in ('bad json', '[]', '{"bmx_card_v1":{}}', '{"bmx_card_v1":[]}'):
+            original = dict(msg, ext=ext)
+            self.assertIs(original, m.normalize_card_message(original))
+        msg['ext'] = {'bmx_card_v1': [None, {'type': 'image', 'url': 'file:///tmp/a'},
+                                     {'type': 'text', 'text': {}}, {'type': 'video'},
+                                     {'type': 'text', 'text': '仍可读取'}]}
+        normalized = m.normalize_card_message(msg)
+        self.assertNotIn('image_id', normalized['content'])
+        self.assertTrue(normalized['content'].endswith('仍可读取'))
+        self.assertIn('不支持的卡片内容', normalized['content'])
+
+    def test_card_ingress_normalizes_before_history_and_reply_for_chat_and_group(self):
+        m = importlib.import_module('openai_service')
+        for msg_type in ('CHAT', 'GROUPCHAT'):
+            with self.subTest(msg_type=msg_type), ExitStack() as stack:
+                for name in ('maybe_sync_to_openclaw', 'init_chatbot_config',
+                             'maybe_reply_message_read_ack', 'maybe_transcription_audio_msg',
+                             'emit_chat_handler_result'):
+                    stack.enter_context(mock.patch.object(m, name))
+                stack.enter_context(mock.patch.object(m, 'is_system_msg', return_value=False))
+                stack.enter_context(mock.patch.object(m, 'route_group_openclaw_context', return_value=False))
+                saved = stack.enter_context(mock.patch.object(m, 'save_im_message'))
+                history = stack.enter_context(mock.patch.object(m, 'maybe_add_history'))
+                reply = stack.enter_context(mock.patch.object(m, 'handle_chat_message_try', return_value='ok'))
+                original = self.card_message(msg_type)
+                m.handle_chat_message(self.card_config(msg_type), original, chatbot_user_id='200')
+                saved.assert_called_once()
+                self.assertEqual(saved.call_args.args[0], history.call_args.args[1])
+                self.assertEqual(saved.call_args.args[0], reply.call_args.args[1])
+                self.assertNotIn('请升级', reply.call_args.args[1]['content'])
+                self.assertIn('请升级', original['content'])
+
+    def test_card_images_follow_image_vision_setting(self):
+        m = importlib.import_module('openai_service')
+        for msg_type in ('CHAT', 'GROUPCHAT'):
+            config = dict(self.card_config(msg_type, 'off'), from_user_id='100', to_user_id='200')
+            with self.subTest(msg_type=msg_type), ExitStack() as stack:
+                stack.enter_context(mock.patch.object(m, 'check_message_need_reply',
+                    return_value={'result': 'ok', 'chatbot_user_id': '200'}))
+                for name in ('check_message_deduct_failed', 'check_product_id'):
+                    stack.enter_context(mock.patch.object(m, name, return_value={'result': 'ok'}))
+                stack.enter_context(mock.patch.object(m, 'add_debug_message'))
+                stack.enter_context(mock.patch.object(m.lanying_chatbot, 'is_chatbot_mode',
+                                                     return_value=True, create=True))
+                invoke = stack.enter_context(mock.patch.object(m, 'handle_chat_message_with_config'))
+                result = m.handle_chat_message_try(config, self.card_message(msg_type), 3)
+                self.assertEqual('对不起，我无法处理图片消息。', result)
+                invoke.assert_not_called()
+
+    def test_card_vision_expands_all_parts_in_order_in_both_paths(self):
+        m = importlib.import_module('openai_service')
+        for msg_type in ('CHAT', 'GROUPCHAT'):
+            msg = self.card_message(msg_type)
+            parts = json.loads(msg['ext'])['bmx_card_v1']
+            parts.insert(1, {'type': 'text', 'text': '中间的说明'})
+            msg['ext'] = {'bmx_card_v1': parts}
+            content = m.normalize_card_message(msg)['content']
+            preset = {'messages': [{'role': 'user', 'content': content}]}
+            config = self.card_config(msg_type)
+            with mock.patch.object(m, 'get_im_message', return_value=msg), \
+                    mock.patch.object(m.lanying_im_api, 'get_card_image_download_url',
+                                      side_effect=lambda _c, _a, _u, url: url + '?resolved',
+                                      create=True) as resolve:
+                expected = [
+                    {'type': 'image_url', 'image_url': {'url': 'https://example.com/one.jpg?resolved'}},
+                    {'type': 'text', 'text': '中间的说明'},
+                    {'type': 'image_url', 'image_url': {'url': 'https://example.com/two.jpg?resolved'}},
+                    {'type': 'text', 'text': '今天下雨了'},
+                ]
+                result = m.maybe_transform_preset_to_vision_preset(config, 'app', {'support_vision': True}, preset)
+                self.assertEqual(expected, result['messages'][0]['content'])
+                result = m.transform_to_vision_messages(config, 'app', preset, ['card-1'])
+                self.assertEqual(expected, result[0]['content'])
+                self.assertEqual(4, resolve.call_count)
+                self.assertEqual((config, 'app', '100', 'https://example.com/one.jpg'),
+                                 resolve.call_args_list[0].args)
+                self.assertEqual(content, preset['messages'][0]['content'])
+
+    def test_card_fallback_preserves_text_without_fetching_images(self):
+        m = importlib.import_module('openai_service')
+        msg = self.card_message()
+        preset = {'messages': [{'role': 'user', 'content': m.normalize_card_message(msg)['content']}]}
+        with mock.patch.object(m, 'get_im_message', return_value=msg) as get_message, \
+                mock.patch.object(m.lanying_im_api, 'get_card_image_download_url',
+                                  create=True) as resolve:
+            result = m.maybe_transform_preset_to_vision_preset(self.card_config(), 'app', {}, preset)
+            self.assertIn('今天下雨了', result['messages'][0]['content'])
+            get_message.assert_not_called()
+            result = m.maybe_transform_preset_to_vision_preset(self.card_config(vision='off'), 'app',
+                                                             {'support_vision': True}, preset)
+            self.assertEqual('[图片]\n[图片]\n今天下雨了', result['messages'][0]['content'])
+            get_message.return_value = None
+            result = m.maybe_transform_preset_to_vision_preset(self.card_config(), 'app',
+                                                             {'support_vision': True}, preset)
+            self.assertIn('今天下雨了', result['messages'][0]['content'])
+            self.assertNotIn('image_id:', result['messages'][0]['content'])
+            resolve.assert_not_called()
+
+    def test_card_vision_keeps_surrounding_text_and_multiple_cards_in_merged_history(self):
+        m = importlib.import_module('openai_service')
+        first = self.card_message()
+        second = dict(first, msgId='card-2', ext={'bmx_card_v1': [
+            {'type': 'text', 'text': '第二张卡片'},
+            {'type': 'image', 'url': 'https://example.com/three.jpg'}]})
+        content = '\n'.join(['之前的问题', m.normalize_card_message(first)['content'],
+                             m.normalize_card_message(second)['content'], '请对比'])
+        with mock.patch.object(m, 'get_im_message', side_effect={'card-1': first, 'card-2': second}.get), \
+                mock.patch.object(m.lanying_im_api, 'get_card_image_download_url',
+                                  side_effect=lambda _c, _a, _u, url: url, create=True):
+            parts = m.transform_image_references(self.card_config(), 'app', content)
+            self.assertEqual(3, sum(part['type'] == 'image_url' for part in parts))
+            texts = ''.join(part['text'] for part in parts if part['type'] == 'text')
+            self.assertEqual('之前的问题\n今天下雨了\n第二张卡片\n请对比', texts)
+            selected = m.transform_image_references(self.card_config(), 'app', content, ['card-2'])
+            self.assertEqual(1, sum(part['type'] == 'image_url' for part in selected))
+            self.assertIn('今天下雨了', ''.join(part['text'] for part in selected if part['type'] == 'text'))
+
+    def test_card_vision_rejects_other_app_or_conversation(self):
+        m = importlib.import_module('openai_service')
+        msg = self.card_message()
+        with mock.patch.object(m.lanying_im_api, 'get_card_image_download_url',
+                               create=True) as resolve:
+            for other in (dict(msg, appId='other'), dict(msg, to={'uid': '300'}),
+                          dict(msg, type='GROUPCHAT')):
+                self.assertIsNone(m.get_im_vision_content(self.card_config(), 'app', other))
+            resolve.assert_not_called()
+
+    def test_card_history_round_trip_keeps_reference_and_text(self):
+        m = importlib.import_module('openai_service')
+        for msg_type in ('CHAT', 'GROUPCHAT'):
+            msg = m.normalize_card_message(self.card_message(msg_type))
+            redis = mock.Mock()
+            redis.rpush.return_value = 1
+            if msg_type == 'CHAT':
+                history = {'user': msg['content'], 'assistant': '收到', 'time': int(time.time())}
+                m.add_user_history_metadata(history, m.make_metadata_from_msg(msg), m.make_metadata_for_text())
+            else:
+                history = {'content': msg['content'], 'from': '100', 'type': 'group',
+                           'time': int(time.time())}
+                m.add_group_history_metadata(history, m.make_metadata_from_msg(msg))
+            m.addHistory(redis, 'history-key', history)
+            stored = json.loads(redis.rpush.call_args.args[1])
+            self.assertEqual(msg['content'], stored['user' if msg_type == 'CHAT' else 'content'])
+            generator = 'reversed_history_generator' if msg_type == 'CHAT' else 'reversed_group_history_generator'
+            loader = m.loadHistory if msg_type == 'CHAT' else m.loadGroupHistory
+            with mock.patch.object(m, generator, return_value=iter([stored])), \
+                    mock.patch.object(m, 'calcMessagesTokens', return_value=10), \
+                    mock.patch.object(m, 'calcMessageTokens', return_value=10):
+                result = loader(dict(self.card_config(msg_type), reply_from='200'), 'app', redis,
+                                'history-key', '继续', [], int(time.time()),
+                                {'model': 'model', 'max_tokens': 100}, {}, {'token_limit': 4000}, 'vendor')
+                self.assertEqual(msg['content'], list(result['data'])[0]['content'])
+
+    def test_ordinary_text_and_image_messages_keep_existing_behavior(self):
+        m = importlib.import_module('openai_service')
+        msg = dict(self.card_message(), ext='')
+        self.assertIs(msg, m.normalize_card_message(msg))
+        image_msg = dict(msg, ctype='IMAGE', attachment='{"url":"https://example.com/single.jpg"}')
+        self.assertIs(image_msg, m.normalize_card_message(image_msg))
+        with mock.patch.object(m.lanying_im_api, 'get_attachment_real_download_url_with_cache',
+                               return_value='https://example.com/resolved.jpg', create=True):
+            self.assertEqual([{'type': 'image_url', 'image_url': {'url': 'https://example.com/resolved.jpg'}}],
+                             m.get_im_vision_content(self.card_config(), 'app', image_msg))
+
+    def test_card_security_boundary_reaches_token_estimator_without_untrusted_fetches(self):
+        from test_card_image_security import CardImageSecurityTests, load_real_module
+        from test_lanying_im_api import _load_lanying_im_api
+        import requests
+
+        m = importlib.import_module('openai_service')
+        api = _load_lanying_im_api()
+        api.lanying_utils = load_real_module('pipeline_security_utils', 'lanying_utils.py')
+        api.requests.RequestException = requests.RequestException
+        images = load_real_module('pipeline_security_image', 'lanying_image.py')
+        redis = mock.Mock()
+        api.lanying_redis.get_redis_connection = lambda: redis
+        response = mock.MagicMock(status_code=302, headers={'Location': 'https://storage.example.test/image'})
+        response.__enter__.return_value = response
+        encoding = mock.Mock()
+        encoding.encode.side_effect = lambda text, **_kwargs: list(text)
+        config = dict(self.card_config(), lanying_admin_token='offline-token')
+        signed_url = 'https://app-s-1-3-api.maximtop.cn:443/file/download/chat?file_sign=test-sign'
+        for url, expected_images in [('http://127.0.0.1/image', 0),
+                                     ('https://external.example/image', 0), (signed_url, 1)]:
+            with self.subTest(url=url), ExitStack() as stack:
+                msg = dict(self.card_message(), ext={'bmx_card_v1': [
+                    {'type': 'image', 'url': url}, {'type': 'text', 'text': '请解释图片'}]})
+                stack.enter_context(mock.patch.object(m, 'get_im_message', return_value=msg))
+                stack.enter_context(mock.patch.object(m, 'lanying_im_api', api))
+                stack.enter_context(mock.patch.object(m, 'lanying_image', images))
+                stack.enter_context(mock.patch.object(images.lanying_redis, 'get_redis_connection',
+                                                     return_value=redis, create=True))
+                stack.enter_context(mock.patch.object(images.lanying_redis, 'redis_get',
+                                                     return_value=None, create=True))
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'encoding_for_model',
+                                                     return_value=encoding, create=True))
+                stack.enter_context(mock.patch.object(api.lanying_webpage.socket, 'getaddrinfo',
+                    return_value=CardImageSecurityTests.dns('93.184.215.14')))
+                get = stack.enter_context(mock.patch.object(api.requests, 'get', return_value=response))
+                pool = mock.Mock()
+                pool.urlopen.return_value.status = 302
+                pool.urlopen.return_value.headers = {'Location': 'http://169.254.169.254/private'}
+                connect = stack.enter_context(mock.patch.object(api.lanying_webpage, '_pool', return_value=pool))
+                normalized = m.normalize_card_message(msg)
+                preset = {'messages': [{'role': 'user', 'content': normalized['content']}]}
+                transformed = m.maybe_transform_preset_to_vision_preset(config, 'app', {'support_vision': True}, preset)
+                count = m.calcMessagesTokens('app', transformed['messages'], 'model', 'vendor')
+                self.assertGreater(count, 0)
+                self.assertEqual(expected_images, connect.call_count)
+                self.assertEqual(expected_images, get.call_count)
+                if expected_images:
+                    self.assertTrue(get.call_args.args[0].startswith('https://api.example.com/file/download/chat?'))
+                    self.assertEqual('93.184.215.14', connect.call_args.args[3])
+                    self.assertFalse(pool.urlopen.call_args.kwargs['redirect'])
+                else:
+                    self.assertEqual('[图片不可用]请解释图片', transformed['messages'][0]['content'])
+
     def test_webpage_endpoint_authenticates_and_only_accepts_url(self):
         m = importlib.import_module('openai_service')
         app = Flask(__name__)

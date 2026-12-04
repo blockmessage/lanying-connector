@@ -1093,6 +1093,39 @@ def get_message_ext(msg):
         pass
     return {}
 
+def get_message_card_parts(msg):
+    if msg.get('ctype') != 'TEXT':
+        return []
+    card = get_message_ext(msg).get('bmx_card_v1')
+    if not isinstance(card, list):
+        return []
+    parts = []
+    for item in card:
+        if isinstance(item, dict):
+            if item.get('type') == 'text' and isinstance(item.get('text'), str):
+                parts.append({'type': 'text', 'text': item['text']})
+                continue
+            url = item.get('url')
+            if (item.get('type') == 'image' and isinstance(url, str)
+                    and url.startswith(('https://', 'http://'))):
+                parts.append({'type': 'image', 'url': url})
+                continue
+        parts.append({'type': 'text', 'text': '[不支持的卡片内容]'})
+    return parts
+
+def normalize_card_message(msg):
+    parts = get_message_card_parts(msg)
+    if not parts:
+        return msg
+    content = '\n'.join(
+        part['text'] if part['type'] == 'text' else '[图片]'
+        for part in parts)
+    if any(part['type'] == 'image' for part in parts) and msg.get('msgId'):
+        # Reuse the existing image reference and raw IM message cache. Keep a
+        # readable fallback for text-only models and expired cached messages.
+        content = f"[图片][image_id:{msg['msgId']}] " + content
+    return dict(msg, content=content)
+
 def maybe_sync_to_openclaw(msg):
     try:
         if is_openclaw_delivery_no_reentry_msg(msg):
@@ -1361,6 +1394,7 @@ def handle_chat_message(config, msg, chatbot_user_id=None, skip_openclaw_sync=Fa
         logging.info(f"skip process for system message | msgId: {msg_id}")
         return ''
     try:
+        msg = normalize_card_message(msg)
         if msg.get('ctype') == 'FILE':
             import lanying_seenical_materials
             if lanying_seenical_materials.ingest_message(msg):
@@ -1451,6 +1485,9 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
     content = msg.get('content','')
     command_ext = {}
     is_openclaw_redirect = 'openclaw_node_info' in config
+    if (any(part['type'] == 'image' for part in get_message_card_parts(msg))
+            and config.get('chatbot', {}).get('image_vision') != 'on'):
+        return '对不起，我无法处理图片消息。'
     if msg_type == 'CHAT':
         if ctype == 'TEXT':
             if content.startswith("/"):
@@ -5076,6 +5113,9 @@ def stream_lines_to_response(app_id, preset, reply, vendor, usage, stream_tool_c
     return response
 
 def maybe_save_image_msg(config, msg):
+    if any(part['type'] == 'image' for part in get_message_card_parts(msg)):
+        save_im_message(msg)
+        return
     ctype = msg.get('ctype', 'TEXT')
     if ctype == 'IMAGE':
         ext = lanying_utils.safe_json_loads(msg.get('ext', ''))
@@ -6959,107 +6999,107 @@ def save_im_message_client_id(client_id, server_id):
 def im_message_client_id_key(client_id):
     return f"lanying-connector:im:msg_client_id:{client_id}"
 
-def maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset):
-    support_vision = model_config.get('support_vision', False)
-    logging.info(f"maybe_transform_preset_to_vision_preset start | support_vision:{support_vision}")
-    if support_vision == True:
-        new_preset = copy.deepcopy(preset)
-        messages = new_preset.get('messages', [])
-        new_messages = []
-        for message in messages:
-            content = message.get('content', '')
-            if isinstance(content, str) and content.startswith('[图片][image_id:'):
-                fields = re.split('[\[\]:]',content)
-                if len(fields) >= 5:
-                    msg_id = fields[4]
-                    is_bad_msg = True
-                    logging.info(f"transform_preset_to_vision_preset found msg_id:{msg_id}")
-                    im_message = get_im_message(msg_id)
-                    if im_message:
-                        message_send_from = im_message['from']['uid']
-                        message_send_to = im_message['to']['uid']
-                        send_from = config['send_from']
-                        send_to = config['send_to']
-                        logging.info(f"transform_preset_to_vision_preset check sender | message_send_from:{message_send_from}, message_send_to:{message_send_to}, send_from:{send_from}, send_to:{send_to}")
-                        if message_send_from == send_from or message_send_from == send_to or message_send_to == send_from or message_send_to == send_to:
-                            attachment = lanying_utils.safe_json_loads(im_message.get('attachment', ''))
-                            if 'url' in attachment:
-                                attachment_url = attachment['url']
-                                extra = {'image_type': "1"}
-                                image_url = lanying_im_api.get_attachment_real_download_url_with_cache(config, app_id, send_from, attachment_url, extra)
-                                new_content = [
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": image_url
-                                        }
-                                    }
-                                ]
-                                logging.info(f"transform_preset_to_vision_preset add image message | old_content:{content}, new_content:{new_content}")
-                                message['content'] = new_content
-                                is_bad_msg = False
-                            else:
-                                logging.info(f"transform_to_vision_messages skip url not found")
-                        else:
-                            logging.info(f"transform_to_vision_messages check sender failed | message_send_from:{message_send_from}, message_send_to:{message_send_to}, send_from:{send_from}, send_to:{send_to}")
-                    else:
-                        logging.info(f"transform_to_vision_messages skip not_found msg body | msg_id:{msg_id}")
-                    if is_bad_msg:
-                        message['content'] = '[图片]'
-            new_messages.append(message)
-        new_preset['messages'] = new_messages
-        return new_preset
+def get_im_vision_content(config, app_id, im_message):
+    parts = get_message_card_parts(im_message)
+    is_card = bool(parts)
+    if parts:
+        # Card references must belong to this app and conversation, including
+        # history sent by other participants in the same group.
+        if str(im_message.get('appId')) != str(app_id):
+            return None
+        if im_message.get('type') != config.get('reply_msg_type'):
+            return None
+        sender = str(im_message['from']['uid'])
+        recipient = str(im_message['to']['uid'])
+        send_from, send_to = str(config['send_from']), str(config['send_to'])
+        if im_message.get('type') == 'GROUPCHAT':
+            if recipient != send_to:
+                return None
+        elif {sender, recipient} != {send_from, send_to}:
+            return None
+        image_vision = config.get('chatbot', {}).get('image_vision') == 'on'
+        if not image_vision:
+            return [{'type': 'text', 'text': '\n'.join(
+                part['text'] if part['type'] == 'text' else '[图片]'
+                for part in parts)}]
     else:
+        attachment = lanying_utils.safe_json_loads(im_message.get('attachment', ''))
+        if not isinstance(attachment, dict) or 'url' not in attachment:
+            return None
+        parts = [{'type': 'image', 'url': attachment['url']}]
+    content = []
+    for part in parts:
+        if part['type'] == 'text':
+            content.append(dict(part))
+        else:
+            if is_card:
+                url = lanying_im_api.get_card_image_download_url(
+                    config, app_id, config['send_from'], part['url'])
+            else:
+                url = lanying_im_api.get_attachment_real_download_url_with_cache(
+                    config, app_id, config['send_from'], part['url'], {'image_type': '1'})
+            if url:
+                content.append({'type': 'image_url', 'image_url': {'url': url}})
+            else:
+                content.append({'type': 'text', 'text': '[图片不可用]'})
+    return content
+
+def transform_image_references(config, app_id, content, image_ids=None):
+    if not isinstance(content, str):
+        return content
+    pattern = re.compile(r'\[图片\]\[image_id:([^\]\r\n]+)\] ?')
+    parts = []
+    offset = 0
+    while True:
+        match = pattern.search(content, offset)
+        if match is None:
+            break
+        if match.start() > offset:
+            parts.append({'type': 'text', 'text': content[offset:match.start()]})
+        msg_id = match.group(1)
+        im_message = get_im_message(msg_id) if image_ids is None or msg_id in image_ids else None
+        image_content = None
+        end = match.end()
+        if im_message:
+            sender = str(im_message['from']['uid'])
+            recipient = str(im_message['to']['uid'])
+            participants = {str(config['send_from']), str(config['send_to'])}
+            if sender in participants or recipient in participants:
+                image_content = get_im_vision_content(config, app_id, im_message)
+                if image_content is not None and get_message_card_parts(im_message):
+                    # A merged history entry can contain earlier/later text or
+                    # multiple cards. Replace only this card's fallback text.
+                    fallback = normalize_card_message(im_message)['content']
+                    if content.startswith(fallback, match.start()):
+                        end = match.start() + len(fallback)
+        if image_content is None:
+            parts.append({'type': 'text', 'text': '[图片]'})
+        else:
+            parts.extend(image_content)
+        offset = end
+    if not parts:
+        return content
+    if offset < len(content):
+        parts.append({'type': 'text', 'text': content[offset:]})
+    if all(part['type'] == 'text' for part in parts):
+        return ''.join(part['text'] for part in parts)
+    return parts
+
+def maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset):
+    if model_config.get('support_vision', False) != True:
         return preset
+    new_preset = copy.deepcopy(preset)
+    for message in new_preset.get('messages', []):
+        message['content'] = transform_image_references(
+            config, app_id, message.get('content', ''))
+    return new_preset
 
 def transform_to_vision_messages(config, app_id, preset, image_ids):
     messages = copy.deepcopy(preset.get('messages', []))
-    result = []
     for message in messages:
-        content = message.get('content', '')
-        if isinstance(content, str) and content.startswith('[图片][image_id:'):
-            fields = re.split('[\[\]:]',content)
-            if len(fields) >= 5:
-                msg_id = fields[4]
-                is_bad_msg = True
-                logging.info(f"transform_to_vision_messages found msg_id:{msg_id}, msg_ids:{image_ids}")
-                if msg_id in image_ids:
-                    im_message = get_im_message(msg_id)
-                    if im_message:
-                        message_send_from = im_message['from']['uid']
-                        message_send_to = im_message['to']['uid']
-                        send_from = config['send_from']
-                        send_to = config['send_to']
-                        logging.info(f"transform_to_vision_messages check sender | message_send_from:{message_send_from}, message_send_to:{message_send_to}, send_from:{send_from}, send_to:{send_to}")
-                        if message_send_from == send_from or message_send_from == send_to or message_send_to == send_from or message_send_to == send_to:
-                            attachment = lanying_utils.safe_json_loads(im_message.get('attachment', ''))
-                            if 'url' in attachment:
-                                attachment_url = attachment['url']
-                                extra = {'image_type': "1"}
-                                image_url = lanying_im_api.get_attachment_real_download_url_with_cache(config, app_id, send_from, attachment_url, extra)
-                                new_content = [
-                                    {
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": image_url
-                                        }
-                                    }
-                                ]
-                                logging.info(f"transform_to_vision_messages add image message | old_content:{content}, new_content:{new_content}")
-                                message['content'] = new_content
-                                is_bad_msg = False
-                            else:
-                                logging.info(f"transform_to_vision_messages skip url not found")
-                        else:
-                            logging.info(f"transform_to_vision_messages check sender failed | message_send_from:{message_send_from}, message_send_to:{message_send_to}, send_from:{send_from}, send_to:{send_to}")
-                    else:
-                        logging.info(f"transform_to_vision_messages skip not_found msg body | msg_id:{msg_id}")
-                else:
-                    logging.info(f"transform_to_vision_messages skip msg_id | msg_id:{msg_id}, msg_ids:{image_ids}")
-                if is_bad_msg:
-                    message['content'] = '[图片]'
-        result.append(message)
-    return result
+        message['content'] = transform_image_references(
+            config, app_id, message.get('content', ''), image_ids)
+    return messages
 
 def image_edit_check_image_and_mask(config, app_id, function_args):
     image_id = function_args.get('image_id')

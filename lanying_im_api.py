@@ -9,6 +9,9 @@ import uuid
 import os
 import lanying_utils
 import lanying_redis
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import lanying_webpage
 
 
 def summarize_conversation_result_for_log(result):
@@ -329,6 +332,55 @@ def get_attachment_real_download_url_with_cache(config, app_id, user_id, attachm
         redis.setex(cache_key, 25 * 60, result)
         return result
     return info
+
+def get_card_image_download_url(config, app_id, user_id, attachment_url):
+    """Resolve signed IM attachments through the configured API, never the input host."""
+    try:
+        endpoint = lanying_config.get_lanying_api_endpoint(app_id).rstrip('/')
+        if (not isinstance(attachment_url, str)
+                or any(ord(char) <= 32 or ord(char) == 127 for char in attachment_url)
+                or '\\' in attachment_url):
+            raise ValueError('invalid attachment URL')
+        parsed = urlsplit(attachment_url)
+        api = urlsplit(endpoint)
+        same_origin = (parsed.scheme, parsed.hostname, parsed.port or
+                       (443 if parsed.scheme == 'https' else 80)) == (
+                           api.scheme, api.hostname, api.port or
+                           (443 if api.scheme == 'https' else 80))
+        if (parsed.username is not None or parsed.password is not None or parsed.fragment
+                or parsed.path != api.path + '/file/download/chat'
+                or not (same_origin or lanying_utils.is_lanying_url(attachment_url))):
+            raise ValueError('not an IM attachment')
+        signatures = parse_qs(parsed.query).get('file_sign', [])
+        if len(signatures) != 1 or not signatures[0]:
+            raise ValueError('missing or ambiguous file signature')
+        # Discard the supplied host and all other query parameters. The IM API
+        # verifies the signature and attachment access before issuing a URL.
+        url = endpoint + '/file/download/chat?' + urlencode({'file_sign': signatures[0]})
+        redis = lanying_redis.get_redis_connection()
+        key = f"get_attachment_real_download_url_with_cache:{app_id}:{user_id}:{url}"
+        download_url = lanying_redis.redis_get(redis, key)
+        # The older resolver cached the input URL when authentication failed.
+        if download_url == url:
+            download_url = None
+        if download_url is None:
+            with requests.get(
+                    url, headers={'app_id': app_id, 'access-token': config['lanying_admin_token'],
+                                  'user_id': str(user_id)},
+                    params={'image_type': '1'}, allow_redirects=False, timeout=(3, 5)) as response:
+                if response.status_code != 302:
+                    raise ValueError('attachment resolution failed')
+                download_url = response.headers.get('Location')
+            # Check the destination before caching; cache hits are checked below too.
+            lanying_webpage._target(download_url)
+            if redis:
+                redis.setex(key, 25 * 60, download_url)
+        else:
+            lanying_webpage._target(download_url)
+        return download_url
+    except (ValueError, OSError, requests.RequestException, lanying_webpage.WebpageError) as error:
+        logging.warning("Card image unavailable | app_id:%s, error_type:%s", app_id, type(error).__name__)
+        return None
 
 def set_group_name(app_id, group_id, name):
     config = lanying_config.get_lanying_connector(app_id)
