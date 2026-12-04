@@ -185,7 +185,7 @@ def chat(prepare_info, preset, model_config):
                 'tool_calls': tool_calls,
                 'usage': lanying_openai_compat.normalize_usage(usage)
             }
-            if len(res['choices']) > 1:
+            if len(res['choices']) > 1 or response_message.get('refusal'):
                 result['choices'] = res['choices']
             return result
     except Exception as e:

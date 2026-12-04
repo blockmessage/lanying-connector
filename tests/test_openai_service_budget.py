@@ -2591,6 +2591,34 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 ledger.assert_called_once()
                 self.assertEqual(1600, ledger.call_args.args[6]['usage']['prompt_tokens'])
 
+    def test_nonstream_refusal_is_visible_and_counted_for_openai_and_azure(self):
+        m = importlib.import_module('openai_service')
+        texts = ['无法提供这项信息。', '无法回答。']
+        for vendor in ('openai', 'azure'):
+            adapter = importlib.import_module('lanying_vendor_' + vendor)
+            model_config = {'type': 'chat', 'vendor': vendor, 'api_type': 'openai'}
+            preset = {'model': 'model', 'messages': []}
+            for count in (1, 2):
+                with self.subTest(vendor=vendor, count=count), ExitStack() as stack:
+                    choices = [{'index': i, 'finish_reason': 'stop', 'message': {
+                        'role': 'assistant', 'content': None, 'refusal': text}} for i, text in enumerate(texts[:count])]
+                    upstream = stack.enter_context(mock.patch.object(adapter.requests, 'request')).return_value
+                    upstream.status_code = 200
+                    upstream.json.return_value = {'choices': choices, 'usage': {'prompt_tokens': 100}}
+                    response = adapter.chat({'api_key': 'offline'}, dict(preset, n=count), model_config)
+                    encoder = types.SimpleNamespace(encode=lambda value, **kw: list(value))
+                    stack.enter_context(mock.patch.object(m, 'message_encoding', return_value=encoder))
+                    expected_tokens = sum(m.calcMessageTokens('app', {'role': 'assistant', 'content': t}, 'model', vendor)
+                                          for t in texts[:count])
+                    self.assertTrue(m.complete_chat_usage('app', preset, response, model_config))
+                    self.assertEqual({'prompt_tokens': 100, 'completion_tokens': expected_tokens,
+                                      'total_tokens': 100 + expected_tokens}, response['usage'])
+                    self.assertEqual(sum(len(t.encode()) for t in texts[:count]), m.calc_used_text_size(preset, response, model_config))
+                    stack.enter_context(mock.patch.object(m, 'add_message_statistic'))
+                    result = m.run_chat_tools('app', {}, vendor, {}, model_config, m.Prompt(preset, False, {}),
+                                              m.ModelResponse(response, preset, None), {}, {}, 'share', {}, {})
+                    self.assertEqual(texts[0], result.response['reply'])
+
     def test_im_multi_choice_stream_counts_all_text_and_sends_only_primary(self):
         m = importlib.import_module('openai_service')
         primary, other = '今天出门记得带上一把伞', 'second candidate'

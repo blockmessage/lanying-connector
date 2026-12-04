@@ -1639,7 +1639,7 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                     delta = next((part for index, part in choices if index == 0), None)
                     if delta is None:
                         continue
-                    delta_content = delta.get('content') or ''
+                    delta_content = delta.get('content') or delta.get('refusal') or ''
                     delta_reasoning_content = delta.get('reasoning_content') or ''
                     if delta.get('finish_reason'):
                         stream_finish_reason = delta['finish_reason']
@@ -1703,6 +1703,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                     stream_failed = True
                 if not stream_failed:
                     response['tool_calls'] = stream_response['tool_calls']
+        elif not response.get('reply') and response.get('choices'):
+            response['reply'] = response['choices'][0]['message'].get('refusal') or ''
         add_message_statistic(
             app_id, config, prompt.preset, response, model_config)
         if is_stream:
@@ -4358,7 +4360,7 @@ def calc_used_text_size(preset, response, model_config):
                 elif isinstance(content, str):
                     text_size += text_byte_size(content)
             if response.get('choices'):
-                text_size += sum(text_byte_size(choice['message'].get('content') or '')
+                text_size += sum(text_byte_size(choice['message'].get('content') or choice['message'].get('refusal') or '')
                                  for choice in response['choices'])
             else:
                 text_size += text_byte_size(response.get('reply') or '')
