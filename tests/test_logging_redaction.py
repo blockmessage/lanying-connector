@@ -41,6 +41,29 @@ class LoggingRedactionTests(unittest.TestCase):
             self.assertNotIn('private-image', lanying_logging.format_log_value(
                 {'url': 'https://example.test/img?' + key + '=private-image'}))
 
+    def test_skipped_wechat_cards_do_not_log_ext(self):
+        from test_embedding_submission import load_functions
+
+        chatbot = mock.Mock()
+        chatbot.get_chatbot.return_value = {'user_id': 101, 'wechat_chatbot_id': 'bound'}
+        wechat = mock.Mock()
+        wechat.get_wechat_chatbot.return_value = {'deduct_failed': 'no', 'soft_status': 'enabled', 'status': 'online'}
+        for service in ('wechat', 'wechat_official_account'):
+            ns = dict(json=json, logging=logging, lanying_chatbot=chatbot, lanying_wechat_chatbot=wechat)
+            load_functions('services/' + service + '_service.py', {'check_message_need_send'}, ns)
+            for kind, stream in (('CHAT', True), ('REPLACE', False), ('APPEND', False)):
+                ext = {'bmx_card_v1': [{'type': 'image', 'url': 'https://example.test/img?custom=offline-secret'}],
+                       'ai': {'stream': stream, 'finish': False}}
+                msg = {'appId': 'app', 'from': {'uid': '101'}, 'to': {'uid': '102'}, 'type': kind,
+                       'ctype': 'TEXT', 'msgId': 'test-card', 'ext': json.dumps(ext)}
+                with self.subTest(service=service, kind=kind), self.assertLogs(level='INFO') as logs:
+                    result = ns['check_message_need_send']({'lanying_user_id': 101}, msg)
+                self.assertEqual('error', result['result'])
+                output = '\n'.join(logs.output)
+                self.assertIn('test-card', output)
+                self.assertNotIn('bmx_card_v1', output)
+                self.assertNotIn('offline-secret', output)
+
     def test_inherited_history_bodies_are_not_logged(self):
         app = Flask(__name__)
         lanying_logging.register_http_logging(app)

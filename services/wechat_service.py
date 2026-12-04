@@ -715,11 +715,11 @@ def check_message_need_send(config, message):
             elif (type == 'CHAT' or type == 'GROUPCHAT') and is_finish:
                 pass
             else:
-                logging.info(f"skip chat and stream msg:{my_user_id},from_user_id:{from_user_id},to_user_id:{to_user_id},type:{type},ext:{json_ext}")
+                logging.info(f"skip chat and stream msg:{my_user_id},from_user_id:{from_user_id},to_user_id:{to_user_id},type:{type},msg_id:{message.get('msgId')}")
                 return {'result':'error', 'message':''}
         else:
             if type == 'REPLACE' or type == 'APPEND':
-                logging.info(f"skip EDIT and not stream msg:{my_user_id},from_user_id:{from_user_id},to_user_id:{to_user_id},type:{type},ext:{json_ext}")
+                logging.info(f"skip EDIT and not stream msg:{my_user_id},from_user_id:{from_user_id},to_user_id:{to_user_id},type:{type},msg_id:{message.get('msgId')}")
                 return {'result':'error', 'message':''}
         logging.info(f'check_message_need_send: lanying_user_id:{my_user_id},from_user_id:{from_user_id},to_user_id:{to_user_id},type:{type},result:ok')
         return {'result':'ok', 'wechat_chatbot': wechat_chatbot, 'type': type}
