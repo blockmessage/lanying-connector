@@ -524,7 +524,7 @@ def chat(prepare_info, preset, model_config):
     api_base, headers = get_api_base_and_headers(prepare_info)
     url = api_base + '/chat/completions'
     final_preset = format_preset(preset, model_config)
-    logging.info(f"vendor openai chat request: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+    logging.info("openai chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
     try:
         stream = final_preset.get("stream", False)
         request_timeout = get_request_timeout(prepare_info)
@@ -553,7 +553,7 @@ def chat(prepare_info, preset, model_config):
                     }
                 }
             else:
-                logging.info(f"fail to get stream: response:{response.text}")
+                logging.warning("chat stream request failed | status:%s", response.status_code)
                 response_json = {}
                 try:
                     response_json = response.json()
@@ -567,7 +567,7 @@ def chat(prepare_info, preset, model_config):
                 }
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset, timeout=request_timeout)
-            logging.info(f"openai chat_completion finish | code={response.status_code}, response={response.text}")
+            logging.info(f"openai chat_completion finish | code={response.status_code}")
             if response.status_code == 200:
                 res = response.json()
                 usage = res.get('usage',{})
@@ -613,7 +613,7 @@ def chat(prepare_info, preset, model_config):
                     'response': response_json
                 }
     except Exception as e:
-        logging.exception(e)
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
         return {
             'result': 'error',
             'reason': 'exception'

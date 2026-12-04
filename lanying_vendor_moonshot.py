@@ -58,8 +58,7 @@ def chat(prepare_info, preset, model_config):
     api_key = prepare_info["api_key"]
     headers = {"Content-Type": "application/json", "Authorization": f'Bearer {api_key}'}
     try:
-        logging.info(f"moonshot chat_completion start | preset={preset}, url:{url}")
-        logging.info(f"moonshot chat_completion final_preset: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+        logging.info("moonshot chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
         stream = final_preset.get("stream", False)
         if stream:
             response = requests.request("POST", url, headers=headers, json=final_preset, stream=True,
@@ -77,7 +76,7 @@ def chat(prepare_info, preset, model_config):
                     }
                 }
             else:
-                logging.info(f"fail to get stream: response:{response.text}")
+                logging.warning("chat stream request failed | status:%s", response.status_code)
                 response_json = {}
                 try:
                     response_json = response.json()
@@ -96,7 +95,7 @@ def chat(prepare_info, preset, model_config):
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset,
                                         **lanying_openai_compat.chat_timeout_options(prepare_info))
-            logging.info(f"moonshot chat_completion finish | code={response.status_code}, response={response.text}")
+            logging.info(f"moonshot chat_completion finish | code={response.status_code}")
             res = response.json()
             if response.status_code != 200:
                 return {
@@ -125,7 +124,7 @@ def chat(prepare_info, preset, model_config):
                 'usage': lanying_openai_compat.normalize_usage(usage)
             }
     except Exception as e:
-        logging.exception(e)
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
         return {
             'result': 'error',
             'reason': 'exception'

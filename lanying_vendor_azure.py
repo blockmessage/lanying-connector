@@ -132,8 +132,7 @@ def chat(prepare_info, preset, model_config):
         url = model_config['url']
         headers = {"Content-Type": "application/json", "api-key": prepare_info['api_key']}
     try:
-        logging.info(f"azure chat_completion start | preset={preset}, url:{url}")
-        logging.info(f"azure chat_completion final_preset: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+        logging.info("azure chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
         stream = final_preset.get("stream", False)
         request_timeout = get_request_timeout(prepare_info)
         if stream:
@@ -151,7 +150,7 @@ def chat(prepare_info, preset, model_config):
                     }
                 }
             else:
-                logging.info(f"fail to get stream: response:{response.text}")
+                logging.warning("chat stream request failed | status:%s", response.status_code)
                 response_json = {}
                 try:
                     response_json = response.json()
@@ -164,7 +163,7 @@ def chat(prepare_info, preset, model_config):
                 }
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset, timeout=request_timeout)
-            logging.info(f"azure chat_completion finish | code={response.status_code}, response={response.text}")
+            logging.info(f"azure chat_completion finish | code={response.status_code}")
             res = response.json()
             usage = res.get('usage',{})
             response_message = res['choices'][0]['message']
@@ -190,7 +189,7 @@ def chat(prepare_info, preset, model_config):
                 result['choices'] = res['choices']
             return result
     except Exception as e:
-        logging.exception(e)
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
         return {
             'result': 'error',
             'reason': 'exception'
@@ -274,8 +273,6 @@ def format_preset_for_o1(preset):
                             messages.append(message)
                         elif message['role'] == 'user' or message['role'] == 'assistant':
                             messages.append(message)
-                        else:
-                            logging.info(f"skip message for o1 {message}")
                 ret[key] = messages
             else:
                 ret[key] = preset[key]

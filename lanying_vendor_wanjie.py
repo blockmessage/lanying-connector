@@ -89,8 +89,7 @@ def chat(prepare_info, preset, model_config):
     api_key = prepare_info["api_key"]
     headers = {"Content-Type": "application/json", "Authorization": f'Bearer {api_key}'}
     try:
-        logging.info(f"wanjie chat_completion start | preset={preset}, url:{url}")
-        logging.info(f"wanjie chat_completion final_preset: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+        logging.info("wanjie chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
         stream = final_preset.get("stream", False)
         request_timeout = lanying_vendor_openai.get_request_timeout(prepare_info)
         if stream:
@@ -127,7 +126,7 @@ def chat(prepare_info, preset, model_config):
                 'response': response_json
             }
         response = requests.request("POST", url, headers=headers, json=final_preset, timeout=request_timeout)
-        logging.info(f"wanjie chat_completion finish | code={response.status_code}, response={response.text}")
+        logging.info(f"wanjie chat_completion finish | code={response.status_code}")
         if response.status_code != 200:
             response_json = {}
             try:
@@ -165,7 +164,7 @@ def chat(prepare_info, preset, model_config):
             result['choices'] = res['choices']
         return result
     except Exception as e:
-        logging.exception(e)
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
         return {
             'result': 'error',
             'reason': 'exception'

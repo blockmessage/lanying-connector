@@ -144,7 +144,7 @@ def chat(prepare_info, preset, model_config):
         **lanying_openai_compat.chat_sdk_options(prepare_info))
     final_preset = format_preset(preset, model_config)
     headers = maybe_add_proxy_headers(prepare_info, client)
-    logging.info(f"vendor aws chat request: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+    logging.info("aws chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
     retry_times = 1
     response = None
     task_id = time.time()
@@ -159,13 +159,9 @@ def chat(prepare_info, preset, model_config):
                 raise e
             else:
                 logging.info(f"vendor aws chat complete got exception: task_id:{task_id}, {i}/{retry_times}")
-                logging.exception(e)
-                try:
-                    logging.info(dir(e))
-                except Exception as ee:
-                    pass
+                logging.error("chat adapter error | error_type:%s", type(e).__name__)
                 time.sleep(2)
-    logging.info(f"vendor aws chat response: task_id:{task_id}, {response}")
+    logging.info(f"vendor aws chat response: task_id:{task_id}")
     if isinstance(response, anthropic.Stream):
         return {
             'result': 'ok',
@@ -194,7 +190,7 @@ def chat(prepare_info, preset, model_config):
                         }
                         tool_calls.append(lanying_openai_compat.function_call_to_tool_calls(function_call)[0])
             except Exception as ee:
-                logging.exception(ee)
+                logging.error("chat adapter error | error_type:%s", type(ee).__name__)
                 pass
             if reply:
                 reply = reply.strip()
@@ -223,8 +219,8 @@ def chat(prepare_info, preset, model_config):
                 'response': response 
             }
     except Exception as e:
-        logging.exception(e)
-        logging.info(f"vendor aws fail to transform response:{response}")
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
+
         return {
             'result': 'error',
             'reason': 'unknown',
@@ -304,7 +300,7 @@ def format_preset(preset, model_config):
                                 }
                                 messages.append(function_message)
                     else:
-                        logging.info(f"vendor aws ingore message in preset: {message}")
+                        logging.info("Unsupported message role in chat preset")
                 if len(system_message) > 0:
                     ret['system'] = system_message
                 ret[key] = messages

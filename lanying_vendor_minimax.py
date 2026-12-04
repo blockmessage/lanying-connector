@@ -94,8 +94,7 @@ def chat(prepare_info, preset, model_config):
     url = f"https://api.minimax.chat/v1/text/chatcompletion_pro?GroupId={api_group_id}"
     final_preset = format_preset(prepare_info, preset)
     headers = {"Content-Type": "application/json", "Authorization": api_key}
-    logging.info(f"minimax chat_completion start | preset={preset}, url:{url}")
-    logging.info(f"minimax chat_completion final_preset: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+    logging.info("minimax chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
     try:
         stream = final_preset.get("stream", False)
         if stream:
@@ -141,7 +140,7 @@ def chat(prepare_info, preset, model_config):
                     }
                 }
             else:
-                logging.info(f"fail to get stream: response:{response.text}")
+                logging.warning("chat stream request failed | status:%s", response.status_code)
                 response_json = {}
                 try:
                     response_json = response.json()
@@ -155,7 +154,7 @@ def chat(prepare_info, preset, model_config):
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset,
                                         **lanying_openai_compat.chat_timeout_options(prepare_info))
-            logging.info(f"minimax chat_completion finish | code={response.status_code}, response={response.text}")
+            logging.info(f"minimax chat_completion finish | code={response.status_code}")
             res = response.json()
             base_resp = res.get('base_resp',{})
             status_code = base_resp.get('status_code', 0)
@@ -180,8 +179,8 @@ def chat(prepare_info, preset, model_config):
                     'response': res 
                 }
     except Exception as e:
-        logging.exception(e)
-        logging.info(f"fail to transform response:{response}")
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
+
         return {'result':'error',
                 'reason':str(response.status_code),
                 'response':response}

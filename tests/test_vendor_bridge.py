@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest import mock
 
@@ -235,6 +236,38 @@ class VendorBridgeTests(unittest.TestCase):
         self.assertEqual(out, resp)
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0][1], "ai_chat_resp_failed_openai")
+
+    def test_echoed_image_url_is_kept_out_of_chat_logs_and_retry_alert(self):
+        from lanying_ai_chat_pipeline import Prompt, invoke_chat_model
+        import lanying_vendor_openai as adapter
+
+        url = 'https://storage.example.test/private-photo?custom=offline-image-secret'
+        upstream = mock.Mock(status_code=503)
+        upstream.json.return_value = {'error': {'message': 'Failed to download ' + url}}
+        upstream.text = json.dumps(upstream.json.return_value)
+        auth = {'api_key': 'offline', 'auth_info': {'key_type': 'share', 'app_id': 'app'}}
+        for stream in (False, True):
+            preset = {'model': 'gpt-5-mini', 'stream': stream, 'messages': [{'role': 'user', 'content': [
+                {'type': 'image_url', 'image_url': {'url': url}}]}]}
+            with self.subTest(stream=stream), \
+                    mock.patch.object(lanying_vendor, 'get_chat_model_config', return_value={}), \
+                    mock.patch.object(lanying_vendor, 'get_module', return_value=adapter), \
+                    mock.patch.object(adapter.requests, 'request', return_value=upstream) as post, \
+                    mock.patch.object(lanying_vendor, 'backup_rules', return_value=[]), \
+                    mock.patch.object(lanying_vendor.time, 'sleep'), \
+                    mock.patch.object(lanying_vendor, 'async_send_message_with_filter') as alert, \
+                    self.assertLogs(level='INFO') as captured:
+                result = invoke_chat_model('app', {}, 'openai', auth, {}, Prompt(preset, False, {}),
+                    lambda config, app, model, p: p,
+                    lambda app, cfg, vendor, prepared, p: lanying_vendor.chat(app, vendor, prepared, p),
+                    lanying_vendor.lanying_openai_compat.normalize_vendor_response)
+            self.assertEqual(upstream.json.return_value, result.response['response'])
+            self.assertGreater(post.call_count, 1)
+            alert.assert_called_once()
+            diagnostics = '\n'.join(captured.output) + str(alert.call_args)
+            self.assertIn('503', alert.call_args.args[0])
+            self.assertNotIn('private-photo', diagnostics)
+            self.assertNotIn('offline-image-secret', diagnostics)
 
     def test_embedding_retry_skips_slack_for_custom_vendor(self):
         notices = []

@@ -1295,7 +1295,7 @@ def chat(app_id, vendor, prepare_info, preset):
             return resp
         return chat_retry(vendor, prepare_info, vendor_preset, resp)
     except Exception as e:
-        logging.error(e)
+        logging.error("vendor chat failed | vendor:%s error_type:%s", vendor, type(e).__name__)
         error_message = 'exception'
         try:
             error_message = str(e)
@@ -1333,7 +1333,7 @@ def chat_with_same_model_retry(module, vendor, prepare_info, preset, model_confi
             if 'result' in resp and resp['result'] == 'ok':
                 return resp
         except Exception as e:
-            logging.error(e)
+            logging.error("vendor chat failed | vendor:%s error_type:%s", vendor, type(e).__name__)
             error_message = 'exception'
             try:
                 error_message = str(e)
@@ -1369,23 +1369,23 @@ def chat_with_same_model_retry(module, vendor, prepare_info, preset, model_confi
                             sleep_time = rule.get('sleep_time', sleep_time)
                             break
                     except Exception as e:
-                        logging.exception(e)
+                        logging.warning("invalid retry status | vendor:%s error_type:%s", vendor, type(e).__name__)
         if need_retry:
             if i >= try_times - 1:
-                logging.info(f"chat_with_same_model_retry no retry times| vendor:{vendor}, resp:{resp}, sleep_time:{sleep_time}, progress: {i}/{try_times}")
+                logging.info(f"chat_with_same_model_retry no retry times| vendor:{vendor}, status:{resp.get('status_code')}, sleep_time:{sleep_time}, progress: {i}/{try_times}")
                 return resp
             else:
-                logging.info(f"chat_with_same_model_retry schedule retry | vendor:{vendor}, resp:{resp}, sleep_time:{sleep_time}, progress: {i}/{try_times}")
+                logging.info(f"chat_with_same_model_retry schedule retry | vendor:{vendor}, status:{resp.get('status_code')}, sleep_time:{sleep_time}, progress: {i}/{try_times}")
                 time.sleep(sleep_time)
         else:
-            logging.info(f"chat_with_same_model_retry no need retry | vendor:{vendor}, resp:{resp}, sleep_time:{sleep_time}, progress: {i}/{try_times}")
+            logging.info(f"chat_with_same_model_retry no need retry | vendor:{vendor}, status:{resp.get('status_code')}, sleep_time:{sleep_time}, progress: {i}/{try_times}")
             return resp
 
 def chat_retry(vendor, prepare_info, preset, resp):
     unique_id = datetime.now().strftime('%Y-%m-%d-%H-%M-%S.%f')
     model = preset['model']
     if should_notify_ai_retry_failure(vendor, prepare_info):
-        async_send_message_with_filter(f'【蓝莺Connector】AI Chat 返回异常, id:{unique_id}, vendor:{vendor}, model:{model}, resp:{resp}', f'ai_chat_resp_failed_{vendor}')
+        async_send_message_with_filter(f'【蓝莺Connector】AI Chat 返回异常, id:{unique_id}, vendor:{vendor}, model:{model}, status:{resp.get("status_code")}', f'ai_chat_resp_failed_{vendor}')
     try:
         new_resp = do_chat_retry(vendor, prepare_info, preset, resp, unique_id)
         new_resp = normalize_chat_response(new_resp)
@@ -1393,7 +1393,7 @@ def chat_retry(vendor, prepare_info, preset, resp):
             return new_resp
         return resp
     except Exception as e:
-        logging.error(e)
+        logging.error("vendor chat failed | vendor:%s error_type:%s", vendor, type(e).__name__)
         return resp
 
 def do_chat_retry(vendor, prepare_info, preset, resp, unique_id):
@@ -1437,7 +1437,7 @@ def do_chat_retry(vendor, prepare_info, preset, resp, unique_id):
                             async_send_message_with_filter(f'【蓝莺Connector】AI Chat 切换厂商，新厂商返回失败, id:{unique_id}, vendor:{vendor}, model:{model}, new_vendor:{new_vendor}, new_model:{new_model}', f'ai_switch_{new_vendor}')
                 except Exception as e:
                     async_send_message_with_filter(f'【蓝莺Connector】AI Chat 切换厂商，新厂商返回失败, id:{unique_id}, vendor:{vendor}, model:{model}, new_vendor:{new_vendor}, new_model:{new_model}', f'ai_switch_{new_vendor}')
-                    logging.error(e)
+                    logging.error("vendor chat failed | vendor:%s error_type:%s", vendor, type(e).__name__)
             logging.info(f"chat backup failed | app_id:{app_id}, vendor:{vendor}, model:{model}")
     return resp
 

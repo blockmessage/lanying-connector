@@ -561,7 +561,7 @@ def handle_request(request, request_type):
                     logging.info(f"forward request: not stream response , got file response| status_code: {response.status_code}")
                     response_content = {}
                 else:
-                    logging.info(f"forward request: not stream response | status_code: {response.status_code}, response_content:{response.content}")
+                    logging.info("forward request completed | status_code:%s", response.status_code)
                     response_content = json.loads(response.content)
                 if (path == '/v1/chat/completions' and
                         complete_chat_usage(app_id, preset, response_content, model_config)):
@@ -571,19 +571,19 @@ def handle_request(request, request_type):
                     return {'result': 'ok', 'response': response, 'json_body': body}
                 add_message_statistic(app_id, config, preset, response_content, model_config)
         else:
-            logging.info(f"forward request: bad response | status_code: {response.status_code}, response_content:{response.content}")
+            logging.info(f"forward request: bad response | status_code: {response.status_code}")
         return {'result':'ok', 'response':response}
     else:
         prepare_info = lanying_vendor.prepare_chat(app_id, vendor, auth_info, preset)
         response = lanying_vendor.chat(app_id, vendor, prepare_info, preset)
         response = lanying_openai_compat.normalize_vendor_response(response)
         stream = 'reply_generator' in response
-        logging.info(f"forward request other vendor: vendor:{vendor}, stream:{stream}, response:{response}")
+        logging.info(f"forward request other vendor: vendor:{vendor}, stream:{stream}, result:{response.get('result')}")
         if response.get('result', '') == 'error':
             reason = response.get('reason', '')
             if reason == '':
                 reason =  response.get('code', '')
-            logging.info(f"forward request reply error: vendor:{vendor}, stream:{stream}, reason:{reason}, response:{response}")
+            logging.info(f"forward request reply error: vendor:{vendor}, stream:{stream}")
             return {'result':'error', 'msg':reason, 'code': reason}
         if stream:
             def generate_response():
@@ -2660,7 +2660,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                     if continue_chat:
                         preset_maybe_vision = maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset)
                         response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision)
-                        logging.info(f"vendor function response | vendor:{vendor}, response:{response}")
+                        logging.info(f"vendor function response | vendor:{vendor}, result:{response.get('result')}")
                         return response
                     return {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
         elif function_call_type == 'client':
@@ -2739,7 +2739,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
             if continue_chat:
                 preset_maybe_vision = maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset)
                 response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision)
-                logging.info(f"vendor function response | vendor:{vendor}, response:{response}")
+                logging.info(f"vendor function response | vendor:{vendor}, result:{response.get('result')}")
                 return response
             return {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
     else:
@@ -2761,7 +2761,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
         if continue_chat:
             preset_maybe_vision = maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset)
             response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision)
-            logging.info(f"vendor function response | vendor:{vendor}, response:{response}")
+            logging.info(f"vendor function response | vendor:{vendor}, result:{response.get('result')}")
             return response
         return {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
     raise Exception('bad_preset_function')
@@ -3780,7 +3780,7 @@ def add_message_statistic(app_id, config, preset, response, model_config):
         model_type = model_config.get('type', '')
         vendor = model_config.get('vendor', '')
         if isinstance(response, dict) and response.get('result') == 'error':
-            logging.info(f"skip message statistic for error response | app_id={app_id}, model_type={model_type}, vendor={vendor}, response={response}")
+            logging.info(f"skip message statistic for error response | app_id={app_id}, model_type={model_type}, vendor={vendor}")
             return
         if model_type == 'image':
             logging.info(f"add_message_statistic {model_type} response: {response}, vendor:{vendor}, model_config: {model_config}")

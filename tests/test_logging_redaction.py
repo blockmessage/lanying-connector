@@ -309,13 +309,14 @@ class LoggingRedactionTests(unittest.TestCase):
         self.assertEqual({'name': 'example'}, response.get_json())
         self.assertIn('multipart request body', '\n'.join(captured.output))
 
-    def test_init_logging_disables_urllib3_debug_request_urls(self):
+    def test_init_logging_disables_http_and_model_sdk_debug_payloads(self):
         root_logger = logging.getLogger()
-        urllib3_logger = logging.getLogger('urllib3.connectionpool')
+        client_loggers = [logging.getLogger(name) for name in ('urllib3.connectionpool', 'anthropic', 'openai')]
         root_level = root_logger.level
-        urllib3_level = urllib3_logger.level
         self.addCleanup(root_logger.setLevel, root_level)
-        self.addCleanup(urllib3_logger.setLevel, urllib3_level)
+        for logger in client_loggers:
+            self.addCleanup(logger.setLevel, logger.level)
+            logger.setLevel(logging.DEBUG)
         with (
             mock.patch.object(lanying_logging.os, 'makedirs'),
             mock.patch.object(
@@ -338,7 +339,8 @@ class LoggingRedactionTests(unittest.TestCase):
             logging.DEBUG)
         stream_handler_class.return_value.setLevel.assert_called_once_with(
             logging.DEBUG)
-        self.assertGreaterEqual(urllib3_logger.level, logging.INFO)
+        for logger in client_loggers:
+            self.assertFalse(logger.isEnabledFor(logging.DEBUG))
 
     def test_formatter_redacts_third_party_log_messages(self):
         formatter = lanying_logging.RedactingFormatter('%(message)s')

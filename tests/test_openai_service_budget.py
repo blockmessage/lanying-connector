@@ -577,7 +577,8 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                   'lanying_admin_token': 'offline-admin-token'}
         model_config = next(item for item in vendor.model_configs() if item['model'] == 'gpt-5-mini')
         self.assertTrue(model_config['support_vision'])
-        image_urls = ['https://storage.example.test/first.jpg', 'https://storage.example.test/second.jpg']
+        image_urls = ['https://storage.example.test/first.jpg?sig=offline-image-secret',
+                      'https://storage.example.test/second.jpg?ceph_sign=offline-image-secret']
         fixed_api_urls = [
             'https://api.example.com/file/download/chat?file_sign=regression-image-1',
             'https://api.example.com/file/download/chat?file_sign=regression-image-2',
@@ -600,6 +601,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             b'data: [DONE]\n\n',
         ]
         with ExitStack() as stack:
+            captured_logs = stack.enter_context(self.assertLogs(level='INFO'))
             stack.enter_context(mock.patch.object(socket.socket, 'connect', side_effect=AssertionError('network forbidden')))
             stack.enter_context(mock.patch.dict(vendor.os.environ, {'LANYING_CONNECTOR_OPENAI_PROXY_API_BASE': ''}))
             stack.enter_context(mock.patch.object(m, 'lanying_im_api', api))
@@ -642,6 +644,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     estimated_prompt_tokens=result.response.get('_estimated_prompt_tokens')))
 
         self.assertIsNone(result.error)
+        self.assertNotIn('offline-image-secret', '\n'.join(captured_logs.output))
         dispatch.assert_called_once()
         self.assertEqual((app_id, 'openai'), dispatch.call_args.args[:2])
         self.assertEqual([mock.call(url, headers={'app_id': app_id, 'access-token': 'offline-admin-token',

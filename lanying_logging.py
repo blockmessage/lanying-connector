@@ -305,7 +305,9 @@ def init_logging():
     logger.addHandler(fh)
     # urllib3 includes full request URLs in DEBUG logs. Some vendor APIs carry
     # credentials in their query string, so those lines must never be emitted.
-    logging.getLogger('urllib3.connectionpool').setLevel(logging.INFO)
+    # Model SDK debug traces can also contain complete request and response data.
+    for name in ('urllib3.connectionpool', 'anthropic', 'openai'):
+        logging.getLogger(name).setLevel(logging.INFO)
 
 def debug():
     logger = logging.getLogger()

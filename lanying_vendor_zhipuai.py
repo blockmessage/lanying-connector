@@ -87,8 +87,7 @@ def chat(prepare_info, preset, model_config):
     final_preset = format_preset(preset)
     response = None
     try:
-        logging.info(f"zhipuai chat_completion start | preset={preset}")
-        logging.info(f"zhipuai chat_completion final_preset: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+        logging.info("zhipuai chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
         stream = final_preset.get("stream", False)
         if stream:
             response = client.chat.completions.create(**final_preset)
@@ -133,7 +132,7 @@ def chat(prepare_info, preset, model_config):
             }
         else:
             response = client.chat.completions.create(**final_preset)
-            logging.info(f"zhipuai chat_completion finish | response={response}")
+            logging.info("zhipuai chat completed")
             usage = response.usage
             message = response.choices[0].message
             if message.content:
@@ -171,8 +170,8 @@ def chat(prepare_info, preset, model_config):
     except APIRequestFailedError as e:
         pass
     except Exception as e:
-        logging.exception(e)
-        logging.info(f"fail to transform response:{response}")
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
+
         return {
             'result': 'error',
             'reason': 'unknown'

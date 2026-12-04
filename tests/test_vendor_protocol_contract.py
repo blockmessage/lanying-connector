@@ -191,6 +191,27 @@ class VendorProtocolContractTests(unittest.TestCase):
         _install_fake_zhipuai_if_needed()
         _install_fake_etcd3_if_needed()
 
+    def test_http_chat_adapters_omit_echoed_image_errors_from_logs(self):
+        url = 'https://storage.example.test/photo?custom=private-image-signature'
+        error = {'message': url, 'code': 400, 'error': {'message': url}, 'error_code': 400, 'error_msg': url,
+                 'base_resp': {'status_code': 400, 'status_msg': url}}
+        for vendor in ('openai', 'azure', 'aliyun', 'wanjie', 'siliconflow', 'moonshot',
+                       'ppinfra', 'volcengine', 'deepseek', 'minimax', 'baidu'):
+            m = importlib.import_module('lanying_vendor_' + vendor)
+            for stream in (True, False):
+                with self.subTest(vendor=vendor, stream=stream), ExitStack() as stack:
+                    post = stack.enter_context(mock.patch.object(m.requests, 'request', return_value=_FakeResponse(400, error)))
+                    if vendor == 'baidu':
+                        stack.enter_context(mock.patch.object(m, 'get_access_token', return_value='offline'))
+                    with self.assertLogs(level='INFO') as logs:
+                        result = m.chat({'api_key': 'offline', 'secret_key': 'offline', 'api_group_id': 'group',
+                                         'bot_name': 'bot', 'user_name': 'user'},
+                                        {'model': 'gpt-5-mini', 'messages': [], 'stream': stream},
+                                        {'url': 'https://example.test/model', 'api_type': 'openai', 'function_call': True})
+                    post.assert_called_once()
+                    self.assertEqual('error', result['result'])
+                    self.assertNotIn('private-image-signature', '\n'.join(logs.output))
+
     def test_chat_adapters_preserve_missing_usage_and_reported_counts(self):
         vendors = ('openai', 'azure', 'aliyun', 'wanjie', 'siliconflow', 'moonshot',
                    'ppinfra', 'volcengine', 'deepseek', 'minimax', 'baidu')

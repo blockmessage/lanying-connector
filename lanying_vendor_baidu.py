@@ -259,8 +259,7 @@ def chat(prepare_info, preset, model_config):
     final_preset = format_preset(prepare_info, preset)
     headers = {"Content-Type": "application/json"}
     try:
-        logging.info(f"baidu chat_completion start | model_url={model_url},preset={preset}, access_token_len={len(access_token)}")
-        logging.info(f"baidu chat_completion final_preset: \n{json.dumps(final_preset, ensure_ascii=False, indent = 2)}")
+        logging.info("baidu chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
         stream = final_preset.get("stream", False)
         if stream:
             response = requests.request("POST", url, headers=headers, json=final_preset, stream=True,
@@ -303,7 +302,7 @@ def chat(prepare_info, preset, model_config):
                     }
                 }
             else:
-                logging.info(f"fail to get stream: response:{response.text}")
+                logging.warning("chat stream request failed | status:%s", response.status_code)
                 response_json = {}
                 try:
                     response_json = response.json()
@@ -317,7 +316,7 @@ def chat(prepare_info, preset, model_config):
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset,
                                         **lanying_openai_compat.chat_timeout_options(prepare_info))
-            logging.info(f"baidu chat_completion finish | code={response.status_code}, response={response.text}")
+            logging.info(f"baidu chat_completion finish | code={response.status_code}")
             res = response.json()
             error_code = res.get('error_code')
             error_msg = res.get('error_msg')
@@ -342,8 +341,8 @@ def chat(prepare_info, preset, model_config):
                 'usage': lanying_openai_compat.normalize_usage(usage)
             }
     except Exception as e:
-        logging.exception(e)
-        logging.info(f"fail to transform response:{response}")
+        logging.error("chat adapter error | error_type:%s", type(e).__name__)
+
         return {'result':'error',
                 'reason':str(response.status_code),
                 'response':response}
@@ -442,8 +441,6 @@ def format_preset(prepare_info, preset):
                                         messages.append({'role':'assistant', 'content':content, 'function_call': legacy_function_call})
                                     else:
                                         messages.append({'role':'assistant', 'content':content})
-                                else:
-                                    logging.info(f"dropping a assistant message: {message}")
                             elif role == 'tool':
                                 function_message = {
                                     'role': 'function',
