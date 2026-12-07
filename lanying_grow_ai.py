@@ -1,6 +1,7 @@
 import lanying_redis
 import lanying_site_languages as site_languages
 import logging
+from contextlib import nullcontext
 import time
 import lanying_chatbot
 from datetime import datetime
@@ -5040,9 +5041,20 @@ def check_deploy(deploy_code, release_size):
     product_id = service_status['product_id']
     approved = {'success': True}
     name = site.get('site_name', '')
-    if (name and code_info.get('site_name') == name and re.fullmatch(r'[a-z]{6}', name)
-            and is_standard_hosted_site(site)):
-        approved['mirror_path'] = '/' + name
+    if code_info.get('site_name') and name and code_info['site_name'] != name:
+        reason = 'Site repository has changed.'
+        record_deployment_result(code_info, 'failed', failure_reason=reason)
+        return {'result': 'error', 'message': reason}
+    if name and code_info.get('site_name') == name:
+        try:
+            urls = site_refresh_urls(site)
+        except ValueError as error:
+            record_deployment_result(code_info, 'failed', failure_reason=str(error))
+            return {'result': 'error', 'message': str(error)}
+        approved['cdn_urls'] = urls
+        approved['refresh_domains_after_upload'] = True
+        if re.fullmatch(r'[a-z]{6}', name) and is_standard_hosted_site(site):
+            approved['mirror_path'] = '/' + name
     if product_id == 9805:
         update_site_storage(app_id, site_id, release_size)
         return {'result': 'ok', 'data': approved}
@@ -5061,6 +5073,29 @@ def check_deploy(deploy_code, release_size):
     else:
         update_site_storage(app_id, site_id, release_size)
         return {'result': 'ok', 'data': approved}
+
+def check_deploy_refresh_targets(deploy_code, failed_url=None):
+    """Read current targets or confirm removal without repeating storage preflight."""
+    receipt = get_deploy_code(deploy_code)
+    if not receipt or not receipt.get('site_name'):
+        return {'result': 'error', 'message': 'Deployment not found.'}
+    # get_site() may allocate a directory for a newly changed repository. Only read the saved mapping here.
+    redis = lanying_redis.get_redis_connection()
+    site = lanying_redis.redis_hgetall(redis, get_site_key(receipt['app_id'], receipt['site_id']))
+    repository = parse_github_url(site.get('github_url', ''))
+    if repository['result'] != 'ok' or lanying_redis.redis_get(redis, github_site_key(
+            repository['github_owner'], repository['github_repo'])) != receipt['site_name']:
+        return {'result': 'error', 'message': 'Site repository has changed.'}
+    site = dict(site, site_name=receipt['site_name'], app_id=receipt['app_id'], site_id=receipt['site_id'])
+    if failed_url is None:
+        try:
+            return {'result': 'ok', 'data': {'cdn_urls': site_refresh_urls(site)}}
+        except ValueError as error:
+            return {'result': 'error', 'message': str(error)}
+    removed = failed_url != make_site_full_url(receipt['site_name']) and all(
+        failed_url != f"https://{domain['domain_name']}/" for domain in bound_site_domains(site))
+    return {'result': 'ok', 'data': {'removed': removed}}
+
 
 def update_site_storage(app_id, site_id, website_storage):
     update_site_field(app_id, site_id, 'website_storage', website_storage)
@@ -5477,10 +5512,14 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             del fields[field]
     submitted_language = fields.get('language', site_info.get('language'))
     binding_token = site_setting.github_token
+    bound_domain_error = 'Remove the custom domain bindings before switching the site repository.'
     try:
         if fields['github_hosting'] == 'on' and site_info.get('github_hosting') == 'off':
             if language_settings is not None:
                 return {'result': 'error', 'message': 'Save the hosting change before editing site languages.'}
+            if (site_domain_ids(site_info) and
+                    site_repository_name(site_info.get('github_hosting_url')) != site_repository_name(site_info.get('github_url'))):
+                return {'result': 'error', 'message': bound_domain_error}
             binding_token = get_github_token()
             fields.update(prepare_hosted_repository(site_info))
         elif fields['github_hosting'] == 'off':
@@ -5517,13 +5556,20 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     removed_languages = set()
     confirmed_deletions = set()
 
+    changes_repository = ('github_url' in fields and
+                          parse_github_url(fields['github_url']) != parse_github_url(site_info.get('github_url') or ''))
+
     def persist_settings(upgrade_head=''):
         nonlocal saved_settings
         if upgrade_head:
             fields['language_upgrade_head'] = upgrade_head
             fields['language_upgrade_digest'] = site_languages.upgrade_digest(candidate)
-        with redis.pipeline(transaction=True) as pipe:
+        # Domain creation and repository changes must agree on the directory saved with a binding.
+        lock = custom_domain_lock(redis, app_id) if changes_repository else nullcontext()
+        with lock, redis.pipeline(transaction=True) as pipe:
             pipe.watch(site_key)
+            if changes_repository and site_domain_ids(get_site(app_id, site_id)):
+                raise ValueError(bound_domain_error)
             if int(pipe.hget(site_key, 'agent_tools_revision') or 0) != current_revision:
                 raise WatchError('Site revision changed.')
             if queue_sync and language_settings is not None:
@@ -6044,12 +6090,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                 if parent != original_parent:
                     layout, layout_path, manifest = site_languages.read_site_layout(repository, parent, layout_site)
             deletions = site.get('site_languages_pending_deletions', []) if queued else ()
-            bound_site_urls = []
-            if deletions:
-                for domain_id in site_domain_ids(site):
-                    domain = get_custom_domain_info(site['app_id'], site['site_id'], domain_id)
-                    if domain and domain.get('state') == 'ready' and domain.get('cdn_status', 'online') == 'online':
-                        bound_site_urls.append(f"https://{domain['domain_name']}/")
+            bound_site_urls = ready_custom_domain_urls(site) if deletions else []
             upgrade_url = site_languages.sync(
                 repository, branch, '', parent, layout, site,
                 lambda setting, book, changed=None: transform_site_to_book_json(setting, book, owner, name, branch, changed),
@@ -7163,6 +7204,33 @@ def site_domain_ids(site):
     return [str(site['domain_id'])] if site.get('domain_id') else []
 
 
+def bound_site_domains(site):
+    for domain_id in site_domain_ids(site):
+        domain = get_custom_domain_info(site['app_id'], site['site_id'], domain_id)
+        if domain:
+            yield domain
+
+
+def ready_custom_domain_urls(site, *, verify_origin=False):
+    urls = []
+    for domain in bound_site_domains(site):
+        if domain.get('state') == 'ready' and domain.get('cdn_status', 'online') == 'online':
+            if verify_origin and domain.get('site_name') != site['site_name']:
+                raise ValueError(f"Rebind {domain['domain_name']} to this site before publishing.")
+            urls.append(f"https://{domain['domain_name']}/")
+    return urls
+
+
+def site_refresh_urls(site):
+    urls = [make_site_full_url(site['site_name']), *ready_custom_domain_urls(site, verify_origin=True)]
+    return list(dict.fromkeys(urls))
+
+
+def custom_domain_lock(redis, app_id):
+    return redis.lock(f'lanying-connector:custom-domains-lock:{app_id}',
+                      timeout=1200, blocking_timeout=5, lock_class=SiteRepositoryLock)
+
+
 def custom_domain_operation(function):
     """Serialize quota/membership changes and workers per App, without Redis Lua."""
     from functools import wraps
@@ -7170,8 +7238,7 @@ def custom_domain_operation(function):
     def call(app_id, *args, **kwargs):
         redis = lanying_redis.get_redis_connection()
         try:
-            with redis.lock(f'lanying-connector:custom-domains-lock:{app_id}',
-                            timeout=1200, blocking_timeout=5, lock_class=SiteRepositoryLock):
+            with custom_domain_lock(redis, app_id):
                 return function(app_id, *args, **kwargs)
         except LockError:
             return {'result': 'error', 'message': 'domain_operation_busy', 'retry': True, 'retry_delay_time': 10}

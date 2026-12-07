@@ -588,6 +588,20 @@ def deployment_status(deployment_id):
     return resp
 
 
+@bp.route("/grow_ai/check_deploy", methods=["GET"])
+def check_deploy_refresh_targets():
+    code, url = request.args.get('code'), request.args.get('refresh_url')
+    if not code or not (url or request.args.get('refresh_targets') == '1'):
+        return make_response({'code': 400, 'message': 'Missing deployment code or refresh target query.'}, 400)
+    result = lanying_grow_ai.check_deploy_refresh_targets(code, url)
+    if result['result'] == 'error':
+        resp = make_response({'code': 400, 'message': result['message']}, 400)
+    else:
+        resp = make_response({'code': 200, 'data': result['data']})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
 @bp.route("/grow_ai/check_deploy", methods=["POST"])
 def check_deploy():
     text = request.get_data(as_text=True)

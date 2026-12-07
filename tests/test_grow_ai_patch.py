@@ -869,6 +869,14 @@ class GrowAIPatchTest(unittest.TestCase):
                     check.assert_not_called()
                 else:
                     self.assertEqual('19', check.call_args.args[1]['github_repository_id'])
+            old['domain_ids'] = '["1"]'
+            check.reset_mock()
+            for hosting in ('off', 'on'):
+                settings.to_hmset_fields.return_value = dict(github_url='https://github.com/org/taken',
+                                                            github_hosting=hosting, github_token='',
+                                                            github_base_branch='master', language='en')
+                self.assertIn('Remove the custom domain bindings', grow.configure_site('7', settings)['message'])
+            check.assert_not_called()
         pipe.hmset.assert_called_once()
 
     def test_hosted_template_selection_only_applies_to_new_repositories(self):
@@ -1561,12 +1569,66 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'get_github_org', return_value='org'), \
                 mock.patch.object(grow, 'update_site_storage'), \
                 mock.patch.object(grow, 'get_service_status', return_value={'product_id': 9805, 'website_storage_limit': 10}):
-            self.assertEqual({'success': True, 'mirror_path': '/abcdef'}, grow.check_deploy('code', 10)['data'])
-            for name, hosting in [('abcdeg', 'on'), ('abcdef', 'off'), ('', 'on')]:
+            platform = grow.make_site_full_url('abcdef')
+            self.assertEqual({'success': True, 'cdn_urls': [platform], 'refresh_domains_after_upload': True, 'mirror_path': '/abcdef'},
+                             grow.check_deploy('code', 10)['data'])
+            receipt['site_name'] = 'abcdeg'
+            with mock.patch.object(grow, 'record_deployment_result') as record:
+                self.assertEqual('error', grow.check_deploy('code', 10)['result'])
+                record.assert_called_once()
+            for name, hosting in [('abcdef', 'off'), ('', 'on')]:
                 with self.subTest(name=name, hosting=hosting):
                     receipt['site_name'] = name
                     site['github_hosting'] = hosting
-                    self.assertEqual({'success': True}, grow.check_deploy('code', 10)['data'])
+                    expected = {'success': True}
+                    if name == 'abcdef':
+                        expected.update(cdn_urls=[platform], refresh_domains_after_upload=True)
+                    self.assertEqual(expected, grow.check_deploy('code', 10)['data'])
+
+    def test_storage_preflight_refreshes_current_online_domains_for_this_site(self):
+        grow = self.module
+        site = {'app_id': 'app', 'site_id': '7', 'site_name': 'abcdef', 'domain_id': '1',
+                'domain_ids': json.dumps(['1', '2', '3', '4']), 'custom_site_url': 'https://kb.example.ai/',
+                'github_url': 'https://github.com/org/site'}
+        domains = {
+            '1': {'state': 'ready', 'domain_name': 'kb.example.ai', 'site_name': 'abcdef'},
+            '2': {'state': 'ready', 'cdn_status': 'online', 'domain_name': 'kb.example.cn', 'site_name': 'abcdef'},
+            '3': {'state': 'ready', 'cdn_status': 'offline', 'domain_name': 'offline.example'},
+            '4': {'state': 'wait_cname', 'domain_name': 'pending.example'},
+        }
+        receipt = {'app_id': 'app', 'site_id': '7', 'site_name': 'abcdef', 'cdn_url': site['custom_site_url']}
+        with mock.patch.object(grow, 'get_deploy_code', return_value=receipt), \
+                mock.patch.object(grow, 'get_site', return_value=site), \
+                mock.patch.object(grow.lanying_redis, 'redis_hgetall', create=True, return_value=site), \
+                mock.patch.object(grow.lanying_redis, 'redis_get', create=True, return_value='abcdef'), \
+                mock.patch.object(grow, 'get_custom_domain_info', side_effect=lambda app, sid, did: domains[did]) as read, \
+                mock.patch.object(grow, 'update_site_storage'), \
+                mock.patch.object(grow, 'get_service_status', return_value={'product_id': 9805, 'website_storage_limit': 10}):
+            platform = grow.make_site_full_url('abcdef')
+            self.assertEqual([platform, 'https://kb.example.ai/', 'https://kb.example.cn/'],
+                             grow.check_deploy('code', 10)['data']['cdn_urls'])
+            self.assertEqual([mock.call('app', '7', did) for did in domains], read.call_args_list)
+            site['domain_ids'] = '["2"]'
+            self.assertEqual([platform, 'https://kb.example.cn/'], grow.check_deploy('code', 10)['data']['cdn_urls'])
+            site['domain_ids'] = '["1", "2"]'  # The .ai domain came online during the upload.
+            self.assertEqual([platform, 'https://kb.example.ai/', 'https://kb.example.cn/'],
+                             grow.check_deploy_refresh_targets('code')['data']['cdn_urls'])
+            site['domain_ids'] = '["2"]'
+            self.assertTrue(grow.check_deploy_refresh_targets('code', 'https://kb.example.ai/')['data']['removed'])
+            self.assertFalse(grow.check_deploy_refresh_targets('code', platform)['data']['removed'])
+            domains['2']['cdn_status'] = 'offline'
+            self.assertFalse(grow.check_deploy_refresh_targets('code', 'https://kb.example.cn/')['data']['removed'])
+            receipt['site_name'] = 'changed'
+            self.assertEqual('error', grow.check_deploy_refresh_targets('code', 'https://kb.example.ai/')['result'])
+            receipt['site_name'] = 'abcdef'
+            del site['domain_ids']  # Legacy sites store their binding in domain_id.
+            self.assertEqual([platform, 'https://kb.example.ai/'], grow.check_deploy('code', 10)['data']['cdn_urls'])
+            domains['1']['site_name'] = 'old123'
+            with mock.patch.object(grow, 'record_deployment_result') as record:
+                rejected = grow.check_deploy('code', 10)
+                self.assertEqual('error', rejected['result'])
+                self.assertIn('Rebind kb.example.ai', rejected['message'])
+                record.assert_called_once_with(receipt, 'failed', failure_reason=rejected['message'])
 
     def test_confirmed_language_deletion_promotes_localized_fields_and_queues_once(self):
         grow = self.module
