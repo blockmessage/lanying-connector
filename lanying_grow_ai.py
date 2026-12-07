@@ -4458,7 +4458,7 @@ def dispatch_site_queue_head(deployment_id):
     data = {
         'ref': 'master', 'return_run_details': True,
         'inputs': {
-            'book_url': f"https://github.com/{repository}/releases/download/{receipt['release']}/book.tar.gz",
+            'book_url': f"https://github.com/{repository}/releases/download/{quote(receipt['release'], safe='')}/book.tar.gz",
             'dispatch_ref': receipt['dispatch_ref'],
             'oss_path': '/' + receipt['site_name'],
             'cdn_url': receipt['cdn_url'],
