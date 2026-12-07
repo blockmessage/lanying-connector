@@ -2,6 +2,8 @@
 import base64
 import copy
 import hashlib
+import hmac
+import re
 import io
 import json
 import logging
@@ -47,6 +49,8 @@ def service_config(app_id):
     import lanying_config
     import lanying_stripe_entitlements
     from services import openai_service as ai
+    if lanying_config.message_plan_closed(app_id):
+        raise AssistError(11027, '智能消息服务已停用')
     config = copy.deepcopy(lanying_config.get_lanying_connector(app_id) or {})
     config['app_id'] = app_id
     check_result(ai.check_product_id(app_id, config))
@@ -237,6 +241,7 @@ def execute(data):
     config = service_config(app)
     tool = data['tool']
     if tool == 'check':
+        check_result(ai.check_message_deduct_failed(app, config))
         return {'version': configuration_version(), 'languages': LANGUAGES}
     metadata = usage_metadata(data)
     timeout = max(1, min(60, int(data.get('timeout_seconds', 60))))
@@ -310,18 +315,133 @@ def execute(data):
     return parse_result(response, data)
 
 
+PRIVATE_FIELDS = {
+    'check': (), 'languages': (),
+    'translate': ('text', 'target_language', 'context'),
+    'reply': ('target_language', 'context', 'instruction', 'reply_user_id'),
+    'summarize_unread': ('messages', 'target_language', 'total_unread_count'),
+    'analyze_image': ('media_base64', 'media_hash', 'target_language', 'instruction'),
+    'transcribe': ('media_base64', 'media_hash', 'source_language'),
+    'synthesize': ('text', 'language'),
+}
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
+
+
+def authenticate_app(data, header):
+    import lanying_config
+    app = data.get('app_id') if isinstance(data, dict) else None
+    match = re.fullmatch(r'Bearer ([A-Za-z0-9_-]{43})', header)
+    if match and isinstance(app, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', app) and lanying_config.mode == 'etcd':
+        digest = hashlib.sha256(match[1].encode('ascii')).hexdigest()
+        expected = lanying_config.get_config(app, lanying_config.AI_ASSIST_AUTH, None)
+        if isinstance(expected, str) and re.fullmatch('[a-f0-9]{64}', expected) and hmac.compare_digest(digest, expected):
+            return app
+    raise AssistError(401, 'bad authorization')
+
+
+def validate_private_input(data):
+    def invalid():
+        raise AssistError(10002, '请求参数无效')
+
+    def text_length(value, limit):
+        if not isinstance(value, str):
+            invalid()
+        length = len(value.encode('utf-16-le')) // 2
+        if length > limit:
+            raise AssistError(413, 'Content Too Large')
+        return length
+
+    tool = data.get('tool')
+    if not isinstance(tool, str) or tool not in PRIVATE_FIELDS:
+        invalid()
+    common = {'tool', 'app_id', 'user_id', 'timeout_seconds', 'usage_context', 'call_id'}
+    if data.keys() - common - set(PRIVATE_FIELDS[tool]):
+        invalid()
+    if not isinstance(data.get('user_id'), str) or not re.fullmatch(r'[0-9]{1,19}', data['user_id']):
+        invalid()
+    timeout = data.get('timeout_seconds', 60)
+    if type(timeout) is not int or not 1 <= timeout <= 60:
+        invalid()
+    if tool in ('transcribe', 'analyze_image'):
+        media = data.get('media_base64')
+        if not isinstance(media, str) or not media:
+            invalid()
+        if len(media) > ((MAX_MEDIA_BYTES + 2) // 3) * 4:
+            raise AssistError(413, 'Content Too Large')
+    # Bound all non-media fields together, including any optional message metadata.
+    metadata = {k: v for k, v in data.items() if k != 'media_base64'}
+    # Ratel's 256 KiB public input gains attribution and derived fields in transit.
+    if len(json.dumps(metadata, ensure_ascii=False).encode()) > 512 * 1024:
+        raise AssistError(413, 'Content Too Large')
+    for field in ('call_id', 'reply_user_id', 'media_hash'):
+        if field in data:
+            text_length(data[field], 64)
+    usage = data.get('usage_context', {})
+    if not isinstance(usage, dict) or usage.keys() - {'source', 'request_id', 'request_tool', 'convid', 'message_id'}:
+        invalid()
+    for value in usage.values():
+        text_length(value, 64)
+    if tool in ('translate', 'synthesize'):
+        if not text_length(data.get('text'), 4000 if tool == 'synthesize' else 12000):
+            invalid()
+    if 'instruction' in data:
+        text_length(data['instruction'], 2000)
+    if tool == 'transcribe' and data.get('source_language', 'auto') not in ['auto', *LANGUAGES]:
+        invalid()
+    if tool == 'summarize_unread' and type(data.get('total_unread_count')) is not int:
+        invalid()
+    for field in ('target_language', 'language'):
+        if field in PRIVATE_FIELDS[tool] and data.get(field) not in LANGUAGES:
+            invalid()
+    for field, limit in (('context', 20), ('messages', 100)):
+        items = data.get(field, [])
+        if not isinstance(items, list) or (not items and tool in ('reply', 'summarize_unread') and field in PRIVATE_FIELDS[tool]):
+            invalid()
+        if len(items) > limit:
+            raise AssistError(413, 'Content Too Large')
+        total = 0
+        for item in items:
+            if not isinstance(item, dict) or item.keys() - {'message_id', 'sender_id', 'type', 'text', 'name', 'latitude', 'longitude', 'body_unparsed'}:
+                invalid()
+            for key in ('message_id', 'sender_id', 'type'):
+                if not text_length(item.get(key), 64):
+                    invalid()
+            total += text_length(item.get('text', ''), 12000)
+            text_length(item.get('name', ''), 512)
+            for key in ('latitude', 'longitude'):
+                if key in item and type(item[key]) not in (float, int):
+                    invalid()
+            if 'body_unparsed' in item and type(item['body_unparsed']) is not bool:
+                invalid()
+        if total > 40000:
+            raise AssistError(413, 'Content Too Large')
+
+
 def handle(request):
     from flask import make_response
     from services import openai_service as ai
-    if not ai.check_access_token_valid():
+    private = 'Authorization' in request.headers
+    if (private and 'access-token' in request.headers) or (not private and not ai.check_access_token_valid()):
         return make_response({'code': 401, 'message': 'bad authorization'})
-    if request.content_length and request.content_length > 16 * 1024 * 1024:
+    if request.content_length and request.content_length > MAX_REQUEST_BYTES:
         return make_response({'code': 413, 'message': 'Content Too Large'})
     try:
-        data = request.get_json()
+        if private:
+            raw = request.stream.read(MAX_REQUEST_BYTES + 1)
+            if len(raw) > MAX_REQUEST_BYTES:
+                raise AssistError(413, 'Content Too Large')
+            data = json.loads(raw)
+            app = authenticate_app(data, request.headers['Authorization'])
+            if ai.check_message_rate(app, 'message_assist')['result'] != 'ok':
+                raise AssistError(429, '请求过于频繁')
+            validate_private_input(data)
+        else:
+            data = request.get_json()
         return make_response({'code': 200, 'data': execute(data)})
     except AssistError as error:
         return make_response({'code': error.code, 'message': error.message})
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        return make_response({'code': 10002, 'message': '请求参数无效'})
     except Exception as error:
         logging.warning('Message assistance failed | error_type:%s', type(error).__name__)
         return make_response({'code': 10027, 'message': 'AI 处理失败或超时'})

@@ -157,10 +157,10 @@ def _install_fake_etcd3_if_needed():
     _Events.DeleteEvent = DeleteEvent
 
     class _FakeClient:
-        def get_prefix(self, _prefix):
-            return []
+        def get_prefix_response(self, _prefix):
+            return types.SimpleNamespace(header=types.SimpleNamespace(revision=1), kvs=[])
 
-        def add_watch_prefix_callback(self, _prefix, _callback):
+        def add_watch_prefix_callback(self, _prefix, _callback, start_revision):
             return None
 
     def client(*args, **kwargs):

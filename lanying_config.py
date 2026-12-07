@@ -2,37 +2,63 @@ import etcd3
 import logging
 import json
 import os
+import threading
+import time
 import lanying_redis
 
 prefix = os.getenv('LANYING_CONNECTOR_APP_CONFIG_PREFIX')
+AI_ASSIST_AUTH = 'lanying_connector.ai_assist_auth'
+MESSAGE_PLAN_ENABLED = 'lanying_connector.enable_ai_assist'
 configs = {}
 mode = 'env'
 etcd = None
 
-def key_changed(watch_response):
-    for event in watch_response.events:
-        if isinstance(event, etcd3.events.PutEvent):
-            configs[event.key.decode("utf-8") ] = parse_value(event.value)
-        elif isinstance(event, etcd3.events.DeleteEvent):
-            configs.pop(event.key.decode("utf-8"))
+# Each snapshot has its own loss signal, so a late callback cannot revalidate stale keys.
+_watch_lost = threading.Event()
+
+def _load_watch(client):
+    global configs, _watch_lost
+    snapshot = client.get_prefix_response(prefix)
+    values = {kv.key.decode(): parse_value(kv.value) for kv in snapshot.kvs}
+    lost = threading.Event()
+
+    def on_change(response):
+        if isinstance(response, Exception):
+            lost.set()
+            return
+        for event in response.events:
+            key = event.key.decode()
+            if isinstance(event, etcd3.events.PutEvent):
+                values[key] = parse_value(event.value)
+            elif isinstance(event, etcd3.events.DeleteEvent):
+                values.pop(key, None)
+
+    client.add_watch_prefix_callback(prefix, on_change, start_revision=snapshot.header.revision + 1)
+    configs = values
+    _watch_lost = lost
+    return lost
+
+def _recover_watch(client, lost):
+    while lost.wait():
+        logging.warning('Connector config watch interrupted; reloading snapshot')
+        try:
+            lost = _load_watch(client)
+        except Exception as error:
+            logging.warning('Connector config reload failed | error_type:%s', type(error).__name__)
+            time.sleep(3)
 
 def init():
-    etcdServer = os.getenv('LANYING_CONNECTOR_ETCD_SERVER')
-    etcdPort = os.getenv('LANYING_CONNECTOR_ETCD_PORT')
-    if etcdServer != None and etcdPort != None:
-        global mode
-        global etcd
-        if etcd is None:
-            if not prefix:
-                raise ValueError('LANYING_CONNECTOR_APP_CONFIG_PREFIX is required')
-            client = etcd3.client(host=etcdServer, port=etcdPort)
-            loaded_configs = {}
-            for (value, meta) in client.get_prefix(prefix):
-                loaded_configs[meta.key.decode("utf-8")] = parse_value(value)
-            client.add_watch_prefix_callback(prefix, key_changed)
-            configs.update(loaded_configs)
-            etcd = client
-            mode = 'etcd'
+    global mode, etcd
+    host = os.getenv('LANYING_CONNECTOR_ETCD_SERVER')
+    port = os.getenv('LANYING_CONNECTOR_ETCD_PORT')
+    if host is not None and port is not None and etcd is None:
+        if not prefix:
+            raise ValueError('LANYING_CONNECTOR_APP_CONFIG_PREFIX is required')
+        client = etcd3.client(host=host, port=port, timeout=5)
+        lost = _load_watch(client)
+        etcd = client
+        mode = 'etcd'
+        threading.Thread(target=_recover_watch, args=(client, lost), daemon=True).start()
 
 def parse_value(value):
     try:
@@ -41,11 +67,15 @@ def parse_value(value):
         return None
 
 def get_config(appId, key, default):
+    if key == AI_ASSIST_AUTH and _watch_lost.is_set():
+        return default
     return configs.get(prefix + appId + '.'+key, default)
 
 def save_config(appId, key, value):
     global etcd
-    if etcd:
+    if key in (AI_ASSIST_AUTH, MESSAGE_PLAN_ENABLED) and etcd is None:
+        raise RuntimeError('Connector etcd is unavailable')
+    if etcd is not None:
         etcd.put(prefix + appId + '.'+key, value)
 
 def get_config_field(appId, key, field, default):
@@ -157,9 +187,14 @@ def get_lanying_connector_function_num_limit(appId):
         return get_config("global", 'lanying_connector.function_num', 0)
     return int(os.getenv('LANYING_CONNECTOR_AI_PLUGIN_FUNCTION_NUM_LIMIT', "10"))
 
+def message_plan_closed(app_id):
+    return mode == 'etcd' and get_config(app_id, MESSAGE_PLAN_ENABLED, True) is False
+
 def get_lanying_connector_deduct_failed(appId):
     if mode == 'etcd':
-        return get_config(appId, 'lanying_connector.deduct_failed', False) or get_config(appId, 'lanying_connector.new_deduct_failed', False)
+        # Legacy paid routes share this guard. Closing a plan leaves both debt flags intact.
+        return (message_plan_closed(appId) or get_config(appId, 'lanying_connector.deduct_failed', False)
+                or get_config(appId, 'lanying_connector.new_deduct_failed', False))
     return False
 
 def get_lanying_connector_daily_quota_fuse_percent(appId):

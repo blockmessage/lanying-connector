@@ -42,6 +42,10 @@ def protect_internal_material_library():
     # whole-App store. Download is separately authorized/ticketed by Butler.
     if not request.path.startswith('/service/') or '/agent_tools/' in request.path:
         return None
+    # Message assist has no knowledge-library input. Its own handler bounds the body
+    # before parsing it or looking up the App credential.
+    if request.path == '/service/ai/message/assist':
+        return None
     if request.path.endswith(('/download_embedding_doc', '/prepare_embedding_doc_download')):
         return None
     def contains_internal(value, embedding_reference=False):
@@ -303,6 +307,8 @@ def saveConfig():
         if key.startswith('lanying_connector'):
             logging.info(f"update config:appId:{appId}, key:{key}")
             lanying_config.save_config(appId, key, value)
+            if key in (lanying_config.AI_ASSIST_AUTH, lanying_config.MESSAGE_PLAN_ENABLED):
+                return app.make_response('success')
             lanying_embedding.save_app_config(appId, key, value)
             maybeSyncConfig(appId, key, value, accessToken, data.get('sync_all', False))
             resp = app.make_response('success')
@@ -319,6 +325,8 @@ def maybeSyncConfig(appId, key, value, accessToken, syncAll):
         if syncAll:
             for k,v in lanying_config.get_all_config().items():
                 now_app_id,now_key = lanying_config.parse_key(k)
+                if now_key == lanying_config.AI_ASSIST_AUTH:
+                    continue
                 now_value = json.dumps(v, ensure_ascii=False)
                 syncConfig(server, now_app_id, now_key, now_value, accessToken)
         syncConfig(server, appId, key, value, accessToken)
