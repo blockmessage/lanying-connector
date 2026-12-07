@@ -3604,7 +3604,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
     def test_ai_usage_attribution_reaches_existing_mysql_log_for_each_model_type(self):
         m = importlib.import_module('openai_service')
         attribution = {'feature': 'message_assist', 'call_id': 'call-1', 'user_id': '16',
-                       'source': 'app', 'request_id': 'r1', 'request_scene': 'transcribe', 'scene': 'translate'}
+                       'source': 'app', 'request_id': 'r1', 'request_tool': 'transcribe', 'tool': 'translate'}
         for kind in ('chat', 'speech_to_text', 'text_to_speech', 'image'):
             with self.subTest(kind=kind), ExitStack() as stack:
                 stack.enter_context(mock.patch.object(m, 'executor', None))
@@ -3655,7 +3655,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage'):
                 stack.enter_context(mock.patch.object(m, name))
             saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage, 'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
-            result = assist.execute({'scene': 'transcribe', 'app_id': 'app', 'user_id': '16',
+            result = assist.execute({'tool': 'transcribe', 'app_id': 'app', 'user_id': '16',
                                      'call_id': 'call-1', 'media_base64': base64.b64encode(b'input audio').decode()})
             self.assertEqual('private-transcription', result['text'])
             recorded.assert_called_once(); saved.assert_called_once()
@@ -3672,14 +3672,14 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             logging.info('after-real-statistics')
             self.assertIn('after-real-statistics', output.getvalue())
 
-    def test_message_assist_chat_scenes_record_actual_pricing_and_rounding(self):
+    def test_message_assist_chat_tools_record_actual_pricing_and_rounding(self):
         import lanying_message_assist as assist
         m = importlib.import_module('openai_service')
         package = types.ModuleType('services'); package.openai_service = m
         cases = [('translate', 40, 'off', 1, 0.75), ('reply', 3072, 'on', 2, 2.25),
                  ('summarize_unread', 5120, 'off', 2, 0.75), ('analyze_image', 7168, 'on', 4, 2.25)]
-        for scene, tokens, security, units, price in cases:
-            with self.subTest(scene=scene), ExitStack() as stack:
+        for tool, tokens, security, units, price in cases:
+            with self.subTest(tool=tool), ExitStack() as stack:
                 model = {'vendor': 'openai', 'model': 'model', 'api_key_type': 'share',
                          'type': 'chat', 'quota': 2.25, 'quota_without_content_security': 0.75}
                 vendor = types.ModuleType('lanying_vendor')
@@ -3700,14 +3700,14 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(m, name))
                 saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage,
                     'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
-                result = assist.execute({'scene': scene, 'app_id': 'app', 'user_id': '16', 'call_id': 'call-1',
+                result = assist.execute({'tool': tool, 'app_id': 'app', 'user_id': '16', 'call_id': 'call-1',
                                          'text': 'hello', 'target_language': 'en', 'messages': []})
                 self.assertNotIn('billing', result)
                 vendor.chat.assert_called_once(); recorded.assert_called_once(); saved.assert_called_once()
                 entry = saved.call_args.args[0]
                 self.assertEqual(units * price, entry['quota'])
                 self.assertEqual(entry['quota'], recorded.call_args.args[3])
-                self.assertEqual(scene, entry['extra_metadata']['scene'])
+                self.assertEqual(tool, entry['extra_metadata']['tool'])
                 self.assertEqual({'unit': 'tokens', 'quantity': tokens, 'unit_size': 2048,
                     'unit_quota': price, 'rounding': 'half_even', 'minimum_units': 1, 'billed_units': units},
                     entry['extra_metadata']['billing'])
@@ -3736,7 +3736,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(m, name))
                 saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage,
                     'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
-                result = assist.execute({'scene': 'synthesize', 'app_id': 'app', 'user_id': '16',
+                result = assist.execute({'tool': 'synthesize', 'app_id': 'app', 'user_id': '16',
                                          'call_id': 'call-1', 'text': text, 'language': 'en'})
                 self.assertNotIn('billing', result)
                 called.assert_called_once(); recorded.assert_called_once(); saved.assert_called_once()

@@ -14,18 +14,18 @@ class MessageAssistTest(unittest.TestCase):
     def test_language_configuration_is_available_without_active_product_or_model(self):
         with patch.object(assist, 'service_config', side_effect=AssertionError('must not check product')), \
              patch.object(assist, 'get_model', side_effect=AssertionError('must not invoke model')):
-            result = assist.execute({'scene': 'languages', 'app_id': 'app', 'user_id': '16'})
+            result = assist.execute({'tool': 'languages', 'app_id': 'app', 'user_id': '16'})
         self.assertEqual(assist.LANGUAGES, result['languages'])
 
 
     def test_no_prompt_identity_in_shared_translation_but_reply_has_user(self):
-        data = {'scene': 'translate', 'text': 'hi', 'target_language': 'en'}
+        data = {'tool': 'translate', 'text': 'hi', 'target_language': 'en'}
         self.assertEqual(assist.prompt(data, '16'), assist.prompt(data, '32'))
-        data['scene'] = 'reply'
+        data['tool'] = 'reply'
         self.assertNotEqual(assist.prompt(data, '16'), assist.prompt(data, '32'))
 
     def test_summary_rejects_fabricated_message_references(self):
-        data = {'scene': 'summarize_unread', 'messages': [{'message_id': '1'}]}
+        data = {'tool': 'summarize_unread', 'messages': [{'message_id': '1'}]}
         response = {'reply': json.dumps({'summary': 's', 'key_points': [], 'todos': [{'text': 't', 'message_ids': ['2']}]})}
         with self.assertRaises(assist.AssistError) as e:
             assist.parse_result(response, data)
@@ -33,7 +33,7 @@ class MessageAssistTest(unittest.TestCase):
 
     def test_existing_vendor_reply_shape_and_unknown_source_language(self):
         result = assist.parse_result({'reply': '{"text":"hello","source_language":null}'},
-                                     {'scene': 'translate', 'target_language': 'en'})
+                                     {'tool': 'translate', 'target_language': 'en'})
         self.assertEqual('hello', result['text'])
         self.assertIsNone(result['source_language'])
 
@@ -75,13 +75,13 @@ class MessageAssistTest(unittest.TestCase):
         package = types.ModuleType('services'); package.openai_service = ai
         with patch.dict(sys.modules, {'services': package, 'services.openai_service': ai, 'lanying_vendor': vendor}), \
              patch.object(assist, 'service_config', return_value={'app_id': 'app', 'product_id': 1}):
-            result = assist.execute({'app_id': 'app', 'user_id': '16', 'scene': 'translate', 'text': '你好', 'target_language': 'en',
-                                     'call_id': 'call-1', 'usage_context': {'source': 'app', 'request_id': 'request-1', 'request_scene': 'transcribe', 'convid': '32', 'message_id': '99'}})
+            result = assist.execute({'app_id': 'app', 'user_id': '16', 'tool': 'translate', 'text': '你好', 'target_language': 'en',
+                                     'call_id': 'call-1', 'usage_context': {'source': 'app', 'request_id': 'request-1', 'request_tool': 'transcribe', 'convid': '32', 'message_id': '99'}})
         self.assertEqual('hello', result['text'])
         ai.add_message_statistic.assert_called_once()
-        self.assertEqual({'feature': 'message_assist', 'scene': 'translate', 'user_id': '16',
+        self.assertEqual({'feature': 'message_assist', 'tool': 'translate', 'user_id': '16',
                           'call_id': 'call-1', 'source': 'app', 'request_id': 'request-1',
-                          'request_scene': 'transcribe', 'convid': '32', 'message_id': '99'},
+                          'request_tool': 'transcribe', 'convid': '32', 'message_id': '99'},
                          ai.add_message_statistic.call_args.kwargs['usage_metadata'])
         self.assertNotIn('call-1', json.dumps(vendor.chat.call_args[0][3]))
         auth = vendor.prepare_chat.call_args[0][2]
@@ -93,9 +93,9 @@ class MessageAssistTest(unittest.TestCase):
         self.assertFalse(preset['stream'])
 
     def test_usage_metadata_does_not_copy_content_or_credentials(self):
-        metadata = assist.usage_metadata({'user_id': '16', 'scene': 'translate', 'text': 'private',
+        metadata = assist.usage_metadata({'user_id': '16', 'tool': 'translate', 'text': 'private',
             'usage_context': {'source': 'push', 'request_id': 'r', 'text': 'private', 'url': 'signed-url', 'access_token': 'secret'}})
-        self.assertEqual({'feature', 'scene', 'user_id', 'call_id', 'source', 'request_id'}, set(metadata))
+        self.assertEqual({'feature', 'tool', 'user_id', 'call_id', 'source', 'request_id'}, set(metadata))
         self.assertEqual('push', metadata['source'])
         self.assertTrue(metadata['call_id'])
 
@@ -133,7 +133,7 @@ class MessageAssistLoggingTest(unittest.TestCase):
              patch.object(assist, 'authorize_model', return_value={'api_key': 'private-key', 'single_attempt': True}), \
              patch.object(openai, 'get_api_base_and_headers', return_value=('https://unused.example/v1', {})), \
              patch.object(openai.requests, 'request', return_value=response) as sent:
-            value = assist.execute({'app_id': 'app', 'user_id': '16', 'scene': 'analyze_image',
+            value = assist.execute({'app_id': 'app', 'user_id': '16', 'tool': 'analyze_image',
                                     'target_language': 'en', 'media_base64': media, 'instruction': 'private-instruction'})
         self.assertEqual('private-model-result', value['text'])
         sent.assert_called_once(); ai.add_message_statistic.assert_called_once()
@@ -157,7 +157,7 @@ class MessageAssistLoggingTest(unittest.TestCase):
                                      'lanying_vendor': types.ModuleType('lanying_vendor')}), \
              patch.object(assist, 'service_config', side_effect=failure):
             with self.assertRaises(RuntimeError):
-                assist.execute({'scene': 'translate', 'app_id': 'app', 'user_id': '16'})
+                assist.execute({'tool': 'translate', 'app_id': 'app', 'user_id': '16'})
         self.assertNotIn('private-', self.output.getvalue())
         self.assertIn('model request content omitted', self.output.getvalue())
         logging.info('after-failed-assist')
