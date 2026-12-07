@@ -3684,7 +3684,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                          'type': 'chat', 'quota': 2.25, 'quota_without_content_security': 0.75}
                 vendor = types.ModuleType('lanying_vendor')
                 vendor.prepare_chat = mock.Mock(return_value={})
-                vendor.chat = mock.Mock(return_value={'usage': {'total_tokens': tokens},
+                vendor.chat = mock.Mock(return_value={'usage': {'prompt_tokens': tokens - 10, 'completion_tokens': 10, 'total_tokens': tokens},
                     'reply': json.dumps({'text': 'answer', 'summary': 'summary', 'key_points': [], 'todos': []})})
                 stack.enter_context(mock.patch.dict(sys.modules, {'services': package, 'services.openai_service': m,
                                                                   'lanying_vendor': vendor}))
