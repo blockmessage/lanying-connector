@@ -248,6 +248,8 @@ def execute(data):
     for key in ('target_language', 'source_language'):
         if key in data and data[key] != 'auto' and data[key] not in LANGUAGES:
             raise AssistError(10002, '不支持该语言')
+    if tool == 'synthesize' and data.get('language') not in LANGUAGES:
+        raise AssistError(10002, '不支持该语言')
     kind = tool if tool in ('transcribe', 'synthesize') else ('vision' if tool == 'analyze_image' else 'chat')
     vendor, model, model_config = get_model(app, kind)
     if kind in ('transcribe', 'synthesize') and vendor != 'openai':
@@ -305,7 +307,7 @@ def execute(data):
             with open(path, 'wb') as f: f.write(raw)
             duration = audio_duration(path, max_seconds=3600)
         return {'audio_base64': base64.b64encode(raw).decode(), 'mime_type': 'audio/mpeg',
-                'size_bytes': len(raw), 'duration_ms': round(duration * 1000)}
+                'size_bytes': len(raw), 'duration_ms': round(duration * 1000), 'language': data['language']}
     auth = authorize_model(app, config, model_config, remaining(deadline))
     preset = {'model': model, 'messages': prompt(data, user), 'stream': False, 'max_tokens': 4096}
     prepare = lanying_vendor.prepare_chat(app, vendor, auth, preset)
@@ -322,7 +324,7 @@ PRIVATE_FIELDS = {
     'summarize_unread': ('messages', 'target_language', 'total_unread_count'),
     'analyze_image': ('media_base64', 'media_hash', 'target_language', 'instruction'),
     'transcribe': ('media_base64', 'media_hash', 'source_language'),
-    'synthesize': ('text',),
+    'synthesize': ('text', 'language'),
 }
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 
@@ -390,8 +392,9 @@ def validate_private_input(data):
         invalid()
     if tool == 'summarize_unread' and type(data.get('total_unread_count')) is not int:
         invalid()
-    if 'target_language' in PRIVATE_FIELDS[tool] and data.get('target_language') not in LANGUAGES:
-        invalid()
+    for field in ('target_language', 'language'):
+        if field in PRIVATE_FIELDS[tool] and data.get(field) not in LANGUAGES:
+            invalid()
     for field, limit in (('context', 20), ('messages', 100)):
         items = data.get(field, [])
         if not isinstance(items, list) or (not items and tool in ('reply', 'summarize_unread') and field in PRIVATE_FIELDS[tool]):

@@ -37,11 +37,13 @@ class PrivateAssistTest(unittest.TestCase):
         with self.app.test_request_context('/', method='POST', json=dict(self.data, **changes), headers=headers):
             return assist.handle(request).json['code']
 
-    def test_synthesize_accepts_original_text_only(self):
+    def test_synthesize_requires_supported_language(self):
         request = {'tool': 'synthesize', 'app_id': 'app', 'user_id': '16', 'text': '你好'}
-        assist.validate_private_input(request)
-        with self.assertRaises(assist.AssistError):
-            assist.validate_private_input(dict(request, language='en'))
+        assist.validate_private_input(dict(request, language='en'))
+        for invalid in (request, dict(request, language='auto')):
+            with self.assertRaises(assist.AssistError) as error:
+                assist.validate_private_input(invalid)
+            self.assertEqual(10002, error.exception.code)
 
     def test_tenant_authentication_precedes_rate_and_execution(self):
         for headers, changes in [({}, {}), (self.header, {'app_id': 'app-B'}),
