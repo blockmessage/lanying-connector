@@ -21,8 +21,8 @@ PROMPT_VERSION = 'message-assist-v1'
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 LANGUAGES = os.getenv('LANYING_AI_ASSIST_LANGUAGES', 'zh-CN,zh-TW,en,ja,ko,fr,de,es,pt,it,ru,ar,hi,id,th,vi').split(',')
 MODELS = {
-    'chat': os.getenv('LANYING_AI_ASSIST_CHAT_MODEL', 'gpt-4o-mini'),
-    'vision': os.getenv('LANYING_AI_ASSIST_VISION_MODEL', 'gpt-4o-mini'),
+    'chat': os.getenv('LANYING_AI_ASSIST_CHAT_MODEL', 'gpt-5-mini'),
+    'vision': os.getenv('LANYING_AI_ASSIST_VISION_MODEL', 'gpt-5-mini'),
     'transcribe': os.getenv('LANYING_AI_ASSIST_TRANSCRIBE_MODEL', 'whisper-1'),
     'synthesize': os.getenv('LANYING_AI_ASSIST_SYNTHESIZE_MODEL', 'tts-1'),
 }
