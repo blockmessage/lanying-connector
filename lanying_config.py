@@ -101,7 +101,8 @@ def update_message_assist_models(app_id, changes):
             models[kind] = choice
     revision = metadata.mod_revision if metadata is not None else 0
     saved, _ = etcd.transaction(compare=[etcd.transactions.mod(key) == revision],
-                                success=[etcd.transactions.put(key, json.dumps(models))])
+                                success=[etcd.transactions.put(key, json.dumps(models))],
+                                failure=[])
     return models if saved else None
 
 

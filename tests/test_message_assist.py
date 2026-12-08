@@ -152,18 +152,22 @@ class MessageAssistTest(unittest.TestCase):
 
     @patch.dict(sys.modules)
     def test_model_patches_preserve_other_fields_and_compare_the_read_revision(self):
-        from etcd3 import transactions
+        import etcd3
+        from etcd3 import etcdrpc
         import lanying_config
 
+        key = b'/apps/app.lanying_connector.ai_assist_models'
         model = {'vendor': 'openai', 'model': 'gpt-5-mini'}
         changes = {'chat': model, 'synthesize': None}
         stored = {'vision': model, 'synthesize': {'vendor': 'openai', 'model': 'tts-1'}}
-        etcd = MagicMock()
-        etcd.transactions = types.SimpleNamespace(mod=transactions.Mod, put=transactions.Put)
-        existing = (json.dumps(stored).encode(), types.SimpleNamespace(mod_revision=8))
-        etcd.get.side_effect = [existing, existing, (None, None)]
-        etcd.transaction.side_effect = [(True, []), (False, []), (True, [])]
-        with patch.object(lanying_config, 'etcd', etcd), patch.object(lanying_config, 'prefix', '/apps/'):
+        stored_value = {'key': key, 'value': json.dumps(stored).encode(), 'mod_revision': 8}
+        reads = [etcdrpc.RangeResponse(count=1, kvs=[stored_value]) for _ in range(2)] + [etcdrpc.RangeResponse()]
+        transactions = [etcdrpc.TxnResponse(succeeded=saved) for saved in (True, False, True)]
+        with etcd3.client() as client, \
+             patch.object(client.kvstub, 'Range', side_effect=reads) as read, \
+             patch.object(client.kvstub, 'Txn', side_effect=transactions) as transact, \
+             patch.object(client.kvstub, 'Put') as put, \
+             patch.object(lanying_config, 'etcd', client), patch.object(lanying_config, 'prefix', '/apps/'):
             updated = assist.save_model_overrides('app', changes, partial=True)
             self.assertEqual({'chat': model, 'vision': model}, updated)
             with self.assertRaises(assist.AssistError) as conflict:
@@ -172,12 +176,18 @@ class MessageAssistTest(unittest.TestCase):
             self.assertEqual({'chat': model}, created)
         self.assertEqual(409, conflict.exception.code)
         self.assertEqual('模型设置已更新，请重试', conflict.exception.message)
-        for request, revision, models in zip(etcd.transaction.call_args_list, (8, 8, 0), (updated, updated, created)):
-            compare = request.kwargs['compare'][0].build_message()
-            self.assertEqual(b'/apps/app.lanying_connector.ai_assist_models', compare.key)
+        self.assertEqual([key] * 3, [call.args[0].key for call in read.call_args_list])
+        self.assertEqual(3, transact.call_count)
+        for call, revision, models in zip(transact.call_args_list, (8, 8, 0), (updated, updated, created)):
+            request = call.args[0]
+            compare, = request.compare
+            self.assertEqual(key, compare.key)
             self.assertEqual(revision, compare.mod_revision)
-            self.assertEqual(models, json.loads(request.kwargs['success'][0].value))
-        etcd.put.assert_not_called()
+            operation, = request.success
+            self.assertEqual(key, operation.request_put.key)
+            self.assertEqual(models, json.loads(operation.request_put.value))
+            self.assertFalse(request.failure)
+        put.assert_not_called()
 
     @patch.dict(sys.modules)
     def test_custom_model_input_controls_catalog_and_execution_vision_support(self):
