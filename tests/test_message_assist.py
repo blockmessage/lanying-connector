@@ -18,6 +18,346 @@ class MessageAssistTest(unittest.TestCase):
         self.assertEqual(assist.LANGUAGES, result['languages'])
 
 
+    def test_model_overrides_are_app_scoped_and_support_slashes_in_model_names(self):
+        import lanying_config
+        vendor = types.ModuleType('lanying_vendor')
+        model = {'support_vision': True, 'vendor': 'openai', 'type': 'chat'}
+        vendor.get_chat_model_config = MagicMock(return_value=model)
+        vendor.get_speech_to_text_model_config = vendor.get_text_to_speech_model_config = vendor.get_chat_model_config
+        vendor.get_vendor = MagicMock(return_value={'vendor_type': 'openai'})
+        vendor.get_vendor_handler_vendor = lambda info: info['vendor_type']
+        vendor.get_model_config = MagicMock(return_value=dict(model, vendor='custom_vendor_a'))
+        custom = {'vendor': 'custom_vendor_a', 'model': 'family/vision-model'}
+        models = {'vision': custom}
+        with patch.dict(sys.modules, {'lanying_vendor': vendor}), \
+             patch.object(lanying_config, 'save_config') as save:
+            self.assertEqual(models, assist.save_model_overrides('app-A', models))
+            save.assert_called_once_with('app-A', lanying_config.MESSAGE_ASSIST_MODELS, json.dumps(models))
+            vendor.get_vendor.assert_called_once_with('app-A', 'custom_vendor_a')
+            vendor.get_model_config.assert_called_once_with('app-A', 'custom_vendor_a', 'family/vision-model',
+                                                            'chat', vendor.get_vendor.return_value)
+            self.assertEqual(tuple(assist.MODELS['vision'].split('/', 1)) if '/' in assist.MODELS['vision']
+                             else ('openai', assist.MODELS['vision']), assist.get_model('app-B', 'vision', {})[:2])
+
+    def test_invalid_capabilities_and_removed_models_do_not_fall_back(self):
+        import lanying_config
+        vendor = types.ModuleType('lanying_vendor')
+        vendor.get_vendor = MagicMock(return_value={'vendor_type': 'openai'})
+        vendor.get_vendor_handler_vendor = lambda info: info['vendor_type']
+        vendor.get_model_config = MagicMock(return_value={'type': 'chat', 'support_vision': False})
+        custom = {'vendor': 'custom_vendor_a', 'model': 'model'}
+        with patch.dict(sys.modules, {'lanying_vendor': vendor}), \
+             patch.object(lanying_config, 'save_config') as save:
+            for kind in ('vision', 'transcribe', 'synthesize'):
+                with self.assertRaises(assist.AssistError):
+                    assist.save_model_overrides('app-A', {kind: custom})
+            save.assert_not_called()
+            vendor.get_vendor.return_value = None
+            with self.assertRaises(assist.AssistError):
+                assist.get_model('app-A', 'chat', {'chat': custom})
+
+    def test_provider_changes_and_removal_change_the_content_cache_version(self):
+        vendor = types.ModuleType('lanying_vendor')
+        vendor.get_vendor = MagicMock(side_effect=[{'update_time': 1}, {'update_time': 2}, None])
+        vendor.hide_secret_info = lambda info: info
+        settings = {'chat': {'vendor': 'custom_vendor_a', 'model': 'model'}}
+        with patch.dict(sys.modules, {'lanying_vendor': vendor}):
+            versions = {assist.configuration_version(settings, assist.load_custom_providers('app-A', settings))
+                        for _ in range(3)}
+        self.assertEqual(3, len(versions))
+        self.assertNotIn(assist.configuration_version(), versions)
+
+    @patch.dict(sys.modules)
+    def test_credential_updates_in_the_same_second_change_the_cache_version(self):
+        import lanying_vendor as vendor
+
+        provider_id = 'custom_vendor_review'
+        stored = {'vendor_id': provider_id, 'create_time': 1}
+        redis = MagicMock()
+        redis.hmset.side_effect = lambda _, fields: stored.update(fields)
+        settings = {'chat': {'vendor': provider_id, 'model': 'gpt-5-mini'}}
+        versions = []
+        with patch.object(vendor.time, 'time', return_value=100.4), \
+             patch.object(vendor, 'get_vendor', side_effect=lambda *_: stored.copy()), \
+             patch.object(vendor, 'check_vendor_valid', return_value={'result': 'ok'}), \
+             patch.object(vendor.lanying_redis, 'get_redis_connection', return_value=redis), \
+             patch.object(vendor.lanying_redis, 'redis_lrange', return_value=[provider_id]):
+            for api_key in ('test-first', 'test-second'):
+                request = vendor.VendorSetting('app', 'tenant', 'openai', 'Example', api_key, '', '',
+                                               'https://example.test/v1', [], config_version=2)
+                self.assertEqual('ok', vendor.configure_vendor(provider_id, request)['result'])
+                self.assertEqual(100, stored['update_time'])
+                versions.append(assist.configuration_version(settings, assist.load_custom_providers('app', settings)))
+            listing = vendor.get_vendor_list('app')['data']['list']
+        self.assertNotEqual(*versions)
+        self.assertIn('config_revision', stored)
+        self.assertNotIn('config_revision', listing[0])
+
+    @patch.dict(sys.modules)
+    def test_baidu_connection_validation_uses_the_catalog_url(self):
+        import lanying_vendor as vendor
+        import lanying_vendor_baidu as baidu
+
+        entry = {'service': 'ernie', 'model': 'ERNIE-3.5-128K', 'source': 'catalog', 'enabled': True}
+        settings = vendor.VendorSetting('app', 'tenant', 'baidu', 'Baidu', 'key', 'secret', '', '',
+                                        [entry], config_version=2)
+        reply = MagicMock(status_code=200)
+        reply.json.return_value = {'result': 'hello'}
+        with patch.object(baidu, 'get_access_token', return_value='test-token'), \
+             patch.object(baidu.requests, 'request', return_value=reply) as sent:
+            self.assertEqual({'result': 'ok'}, vendor.check_vendor_valid(settings))
+        sent.assert_called_once()
+        self.assertTrue(sent.call_args.args[1].endswith('/ernie-3.5-128k?access_token=test-token'))
+
+    @patch.dict(sys.modules)
+    def test_secret_only_update_checks_credentials_before_saving(self):
+        import lanying_vendor as vendor
+
+        settings = vendor.VendorSetting('app', 'tenant', 'baidu', 'Baidu', 'key', 'first', '', '', [], config_version=2)
+        previous = settings.to_hmset_fields()
+        settings.secret_key = 'second'
+        rejected = {'result': 'error', 'message': 'vendor_connection_test_failed'}
+        with patch.object(vendor, 'get_vendor', return_value=previous), \
+             patch.object(vendor, 'test_vendor_connection', return_value=rejected) as validate, \
+             patch.object(vendor.lanying_redis, 'get_redis_connection') as redis:
+            result = vendor.configure_vendor('custom_vendor_baidu_test', settings)
+        self.assertEqual(rejected, result)
+        validate.assert_called_once_with(settings)
+        redis.assert_not_called()
+
+    @patch.dict(sys.modules)
+    def test_baidu_token_and_model_share_the_request_deadline(self):
+        import lanying_vendor_baidu as baidu
+
+        model = 'ERNIE-3.5-128K'
+        prepare = {'api_key': 'key', 'secret_key': 'secret', 'auth_info': {'request_timeout_seconds': 3}}
+        preset = {'model': model, 'messages': [{'role': 'user', 'content': 'hello'}]}
+        config = {'model': model, 'is_custom_vendor': True}
+        response = MagicMock(status_code=200)
+        response.json.return_value = {'result': 'hello'}
+        for after_token in (101.5, 103.0):
+            with self.subTest(after_token=after_token), \
+                 patch.object(baidu.time, 'monotonic', side_effect=[100.0, after_token]), \
+                 patch.object(baidu, 'get_access_token', return_value='test-token') as token, \
+                 patch.object(baidu.requests, 'request', return_value=response) as sent:
+                result = baidu.chat(prepare, preset, config)
+            token.assert_called_once_with('key', 'secret', timeout=3)
+            if after_token < 103:
+                self.assertEqual('ok', result['result'])
+                sent.assert_called_once()
+                self.assertEqual(1.5, sent.call_args.kwargs['timeout'])
+            else:
+                self.assertEqual({'result': 'error', 'reason': 'request_timeout'}, result)
+                sent.assert_not_called()
+
+    @patch.dict(sys.modules)
+    def test_model_patches_preserve_other_fields_and_compare_the_read_revision(self):
+        from etcd3 import transactions
+        import lanying_config
+
+        model = {'vendor': 'openai', 'model': 'gpt-5-mini'}
+        changes = {'chat': model, 'synthesize': None}
+        stored = {'vision': model, 'synthesize': {'vendor': 'openai', 'model': 'tts-1'}}
+        etcd = MagicMock()
+        etcd.transactions = types.SimpleNamespace(mod=transactions.Mod, put=transactions.Put)
+        existing = (json.dumps(stored).encode(), types.SimpleNamespace(mod_revision=8))
+        etcd.get.side_effect = [existing, existing, (None, None)]
+        etcd.transaction.side_effect = [(True, []), (False, []), (True, [])]
+        with patch.object(lanying_config, 'etcd', etcd), patch.object(lanying_config, 'prefix', '/apps/'):
+            updated = assist.save_model_overrides('app', changes, partial=True)
+            self.assertEqual({'chat': model, 'vision': model}, updated)
+            with self.assertRaises(assist.AssistError) as conflict:
+                assist.save_model_overrides('app', changes, partial=True)
+            created = assist.save_model_overrides('app', changes, partial=True)
+            self.assertEqual({'chat': model}, created)
+        self.assertEqual(409, conflict.exception.code)
+        self.assertEqual('模型设置已更新，请重试', conflict.exception.message)
+        for request, revision, models in zip(etcd.transaction.call_args_list, (8, 8, 0), (updated, updated, created)):
+            compare = request.kwargs['compare'][0].build_message()
+            self.assertEqual(b'/apps/app.lanying_connector.ai_assist_models', compare.key)
+            self.assertEqual(revision, compare.mod_revision)
+            self.assertEqual(models, json.loads(request.kwargs['success'][0].value))
+        etcd.put.assert_not_called()
+
+    @patch.dict(sys.modules)
+    def test_custom_model_input_controls_catalog_and_execution_vision_support(self):
+        import lanying_vendor as vendor
+        provider_id = 'custom_vendor_test'
+        for model_name, inputs, supported in (
+            ('gpt-5-mini', ['text'], False),
+            ('custom-text', '["text"]', False),
+            ('custom-vision', ['text', 'image'], True),
+            ('custom-unknown', None, False),
+        ):
+            with self.subTest(model=model_name):
+                entry = {'service': 'chatgpt', 'model': model_name, 'source': 'custom', 'enabled': True}
+                if inputs is not None:
+                    entry['extra_params'] = [{'key': 'input', 'value': inputs}]
+                profile = {'vendor_type': 'openai', 'name': 'Example', 'config_version': 2, 'model_config': [entry]}
+                rows = []
+                vendor._append_v2_chat_models(rows, profile, provider_id)
+                self.assertEqual(1, len(rows))
+                self.assertIs(supported, bool(rows[0].get('support_vision')))
+                overrides = {'vision': {'vendor': provider_id, 'model': model_name}}
+                if supported:
+                    self.assertEqual(model_name, assist.get_model('app-A', 'vision', overrides, {provider_id: profile})[1])
+                else:
+                    with self.assertRaises(assist.AssistError):
+                        assist.get_model('app-A', 'vision', overrides, {provider_id: profile})
+
+    @patch.dict(sys.modules)
+    def test_model_options_and_saved_choices_enforce_the_same_input_and_handler_rules(self):
+        import lanying_config
+        import lanying_vendor as vendor
+
+        cases = [
+            ('openai', 'chatgpt', ['text', 'image'], None, ('chat', 'vision')),
+            ('openai', 'chatgpt', ['audio'], None, ()),
+            ('openai', 'chatgpt', ['image'], None, ()),
+            ('azure', 'chatgpt', ['text', 'image'], None, ()),
+            ('azure', 'chatgpt', ['text', 'image'], 'azure', ()),
+            ('azure', 'chatgpt', ['text', 'image'], 'openai', ('chat', 'vision')),
+            ('claude', 'claude', ['text', 'image'], None, ('chat',)),
+            ('aws', 'claude', ['text', 'image'], None, ('chat',)),
+            ('baidu', 'ernie', ['text', 'image'], None, ()),
+            ('minimax', 'minimax', ['text', 'image'], None, ('chat',)),
+        ]
+        profiles = {}
+        for index, (handler, service, inputs, api_type, _) in enumerate(cases):
+            provider_id = f'custom_vendor_{index}'
+            entry = {'service': service, 'model': 'custom-model', 'source': 'custom', 'enabled': True,
+                     'extra_params': [{'key': 'input', 'value': inputs}]}
+            if api_type:
+                entry.update(api_type=api_type, deployment='test-deployment')
+            profiles[provider_id] = {'vendor_id': provider_id, 'vendor_type': handler, 'name': handler,
+                                     'config_version': 2, 'model_config': [entry]}
+        for api_type in ('azure', 'openai'):
+            provider_id = 'custom_vendor_legacy_' + api_type
+            profiles[provider_id] = {'vendor_id': provider_id, 'vendor_type': 'azure', 'name': 'Azure',
+                                     'model_config': [{'model': 'gpt-4', 'api_type': api_type,
+                                                       'deployment': 'test-deployment'}]}
+
+        with patch.object(vendor, 'get_vendor_list', return_value={'data': {'list': list(profiles.values())}}), \
+             patch.object(vendor, 'get_vendor', side_effect=lambda app, name: profiles[name]), \
+             patch.object(lanying_config, 'save_config') as save:
+            options = assist.list_model_options('app-A')
+            expected = [(f'custom_vendor_{index}', 'custom-model', kinds)
+                        for index, (*_, kinds) in enumerate(cases)]
+            expected.extend([('custom_vendor_legacy_azure', 'gpt-4', ()),
+                             ('custom_vendor_legacy_openai', 'gpt-4', ('chat',))])
+            for provider_id, model, kinds in expected:
+                for kind in ('chat', 'vision'):
+                    with self.subTest(provider=provider_id, kind=kind):
+                        choice = {kind: {'vendor': provider_id, 'model': model}}
+                        listed = {(row['vendor'], row['model']) for row in options[kind]}
+                        self.assertEqual(kind in kinds, (provider_id, model) in listed)
+                        save.reset_mock()
+                        if kind in kinds:
+                            self.assertEqual(model, assist.get_model('app-A', kind, choice, profiles)[1])
+                            self.assertEqual(choice, assist.save_model_overrides('app-A', choice))
+                            save.assert_called_once()
+                        else:
+                            with self.assertRaises(assist.AssistError):
+                                assist.get_model('app-A', kind, choice, profiles)
+                            with self.assertRaises(assist.AssistError):
+                                assist.save_model_overrides('app-A', choice)
+                            save.assert_not_called()
+
+    @patch.dict(sys.modules)
+    def test_configured_baidu_model_sends_text_to_its_catalog_endpoint(self):
+        import lanying_config
+        import lanying_vendor as vendor
+        import lanying_vendor_baidu as baidu
+
+        provider_id = 'custom_vendor_baidu_test'
+        model = 'ERNIE-3.5-128K'
+        profiles = {
+            1: {'name': 'Baidu', 'vendor_id': provider_id, 'vendor_type': 'baidu', 'model_config': []},
+            2: {'name': 'Baidu', 'vendor_id': provider_id, 'vendor_type': 'baidu', 'config_version': 2,
+                'model_config': [{'service': 'ernie', 'model': model, 'source': 'catalog', 'enabled': True}]},
+        }
+        choice = {'chat': {'vendor': provider_id, 'model': model}}
+        ai = MagicMock()
+        ai.check_message_deduct_failed.return_value = {'result': 'ok'}
+        ai.check_message_limit.return_value = {'result': 'ok'}
+        ai.get_preset_auth_info.return_value = {'api_key': 'test', 'secret_key': 'test'}
+        package = types.ModuleType('services')
+        package.openai_service = ai
+        response = MagicMock(status_code=200)
+        response.json.return_value = {'result': '{"text":"hello"}'}
+
+        for version, profile in profiles.items():
+            with self.subTest(config_version=version), \
+                 patch.dict(sys.modules, {'services': package, 'services.openai_service': ai}), \
+                 patch.object(vendor, 'get_vendor_list', return_value={'data': {'list': [profile]}}), \
+                 patch.object(vendor, 'get_vendor', return_value=profile), \
+                 patch.object(lanying_config, 'save_config'), \
+                 patch.object(lanying_config, 'get_message_assist_models', return_value=choice), \
+                 patch.object(assist, 'service_config', return_value={'app_id': 'app-A'}), \
+                 patch.object(baidu, 'get_access_token', return_value='test-token'), \
+                 patch.object(baidu.requests, 'request', return_value=response) as sent:
+                options = assist.list_model_options('app-A')
+                custom = next(option for option in options['chat'] if option['vendor'] == provider_id and option['model'] == model)
+                self.assertNotIn('url', custom)
+                self.assertEqual(choice, assist.save_model_overrides('app-A', choice))
+                result = assist.execute({'tool': 'translate', 'app_id': 'app-A', 'user_id': '16',
+                                         'text': '你好', 'target_language': 'en'})
+                self.assertEqual('hello', result['text'])
+                sent.assert_called_once()
+                self.assertTrue(sent.call_args.args[1].endswith('/ernie-3.5-128k?access_token=test-token'))
+
+    @patch.dict(sys.modules)
+    def test_vision_adapters_preserve_the_image_in_the_request(self):
+        import lanying_vendor as vendor
+
+        image_url = 'data:image/png;base64,dGVzdA=='
+        for handler in sorted(assist.VISION_HANDLERS):
+            with self.subTest(handler=handler):
+                adapter = vendor.vendor_to_module[handler]
+                preset = {'model': 'gpt-5-mini' if handler == 'openai' else 'test-model', 'messages': [{'role': 'user', 'content': [
+                    {'type': 'text', 'text': 'describe'}, {'type': 'image_url', 'image_url': {'url': image_url}},
+                ]}]}
+                vendor.prepare_chat('app-A', handler, {'api_key': 'test'}, preset, module=adapter)
+                if handler in ('azure', 'aliyun', 'zhipuai'):
+                    outgoing = adapter.format_preset(preset)
+                else:
+                    outgoing = adapter.format_preset(preset, {'function_call': False})
+                self.assertIn(image_url, json.dumps(outgoing))
+
+    @patch.dict(sys.modules)
+    def test_execution_uses_the_same_custom_provider_snapshot_as_the_version(self):
+        import lanying_config
+        import lanying_vendor as vendor
+        provider_id = 'custom_vendor_test'
+        original = {'vendor_type': 'openai', 'name': 'Example', 'config_version': 2, 'update_time': 1,
+                    'api_key': 'test-key', 'api_endpoint': 'https://old.example',
+                    'model_config': [{'service': 'chatgpt', 'model': 'custom-text', 'source': 'custom', 'enabled': True}]}
+        changed = dict(original, update_time=2, api_endpoint='https://new.example')
+        choice = {'vendor': provider_id, 'model': 'custom-text'}
+        overrides = {'chat': choice, 'vision': choice}
+        expected_version = assist.configuration_version(overrides, {provider_id: original})
+        ai = MagicMock()
+        ai.check_message_deduct_failed.return_value = {'result': 'ok'}
+        ai.check_message_limit.return_value = {'result': 'ok'}
+        ai.get_preset_auth_info.side_effect = lambda config, vendor_id, model, vendor_info: dict(vendor_info)
+        package = types.ModuleType('services')
+        package.openai_service = ai
+        module = vendor.vendor_to_module['openai']
+        with patch.dict(sys.modules, {'services': package, 'services.openai_service': ai}), \
+             patch.object(lanying_config, 'get_message_assist_models', return_value=overrides), \
+             patch.object(assist, 'service_config', return_value={'app_id': 'app-A'}), \
+             patch.object(vendor, 'get_vendor', side_effect=[original, changed]) as lookup, \
+             patch.object(module, 'prepare_chat', return_value={}) as prepare, \
+             patch.object(module, 'chat', return_value={'result': 'ok', 'reply': '{"text":"done"}'}) as chat:
+            result = assist.execute({'tool': 'translate', 'app_id': 'app-A', 'user_id': '16',
+                                     'text': '你好', 'target_language': 'en'}, expected_version)
+        lookup.assert_called_once_with('app-A', provider_id)
+        self.assertEqual('https://old.example', prepare.call_args.args[0]['api_endpoint'])
+        self.assertEqual('custom-text', chat.call_args.args[2]['model'])
+        self.assertIs(chat.call_args.args[2], ai.add_message_statistic.call_args.args[4])
+        self.assertIs(module, ai.add_message_statistic.call_args.kwargs['provider_module'])
+        self.assertEqual('done', result['text'])
+
     def test_no_prompt_identity_in_shared_translation_but_reply_has_user(self):
         data = {'tool': 'translate', 'text': 'hi', 'target_language': 'en'}
         self.assertEqual(assist.prompt(data, '16'), assist.prompt(data, '32'))
@@ -70,7 +410,7 @@ class MessageAssistTest(unittest.TestCase):
         vendor = types.ModuleType('lanying_vendor')
         vendor.get_chat_model_config = lambda *a: {'vendor': 'test', 'type': 'chat', 'quota': 1, 'api_key_type': 'self'}
         vendor.get_speech_to_text_model_config = vendor.get_text_to_speech_model_config = vendor.get_chat_model_config
-        vendor.prepare_chat = MagicMock(side_effect=lambda app, v, auth, preset: {'auth_info': auth})
+        vendor.prepare_chat = MagicMock(side_effect=lambda app, v, auth, preset, **opts: {'auth_info': auth})
         vendor.chat = MagicMock(return_value={'result': 'ok', 'reply': '{"text":"hello","source_language":null}', 'usage': {'total_tokens': 4}})
         package = types.ModuleType('services'); package.openai_service = ai
         with patch.dict(sys.modules, {'services': package, 'services.openai_service': ai, 'lanying_vendor': vendor}), \
@@ -121,10 +461,10 @@ class MessageAssistLoggingTest(unittest.TestCase):
         package = types.ModuleType('services'); package.openai_service = ai
         vendor = types.ModuleType('lanying_vendor')
         model = {'vendor': 'openai', 'model': 'gpt-4o-mini', 'type': 'chat', 'max_output_tokens': 4096}
-        def prepare(app, v, auth, preset):
+        def prepare(app, v, auth, preset, **opts):
             result = openai.prepare_chat(auth, preset); result['auth_info'] = auth; return result
         vendor.prepare_chat = prepare
-        vendor.chat = lambda app, v, prepared, preset: openai.chat(prepared, preset, model)
+        vendor.chat = lambda app, v, prepared, preset, **opts: openai.chat(prepared, preset, model)
         result = {'choices': [{'message': {'content': '{"text":"private-model-result"}'}}], 'usage': {'total_tokens': 4}}
         response = MagicMock(status_code=200, text=json.dumps(result)); response.json.return_value = result
         with patch.dict(sys.modules, {'services': package, 'services.openai_service': ai, 'lanying_vendor': vendor}), \

@@ -22,6 +22,7 @@ import lanying_utils
 import json
 import lanying_redis
 import re
+import uuid
 import lanying_openai_compat
 from urllib.parse import urlparse, urlunparse
 
@@ -537,10 +538,10 @@ def embedding_backup_rules():
         },
     ]
 
-def get_module(app_id, vendor):
+def get_module(app_id, vendor, vendor_info=None):
     if vendor in vendor_to_module:
         return vendor_to_module.get(vendor)
-    custom_vendor_info = get_vendor(app_id, vendor)
+    custom_vendor_info = vendor_info if vendor_info is not None else get_vendor(app_id, vendor)
     if custom_vendor_info:
         handler_vendor = get_vendor_handler_vendor(custom_vendor_info)
         if handler_vendor in vendor_to_module:
@@ -956,6 +957,7 @@ def _resolve_v2_chat_model_template(vendor_info, model_entry):
         template = _service_default_template(service)
         if template:
             template['model'] = model
+            template.pop('support_vision', None)
             return template, False
     return None, False
 
@@ -1035,6 +1037,8 @@ def _apply_model_entry_fields(config, model_entry, vendor_info):
         key = item['key']
         input_type = extra_param_defs.get(key, {}).get('input_type', 'text')
         config[key] = _cast_extra_param_value(item.get('value', ''), input_type)
+    if isinstance(config.get('input'), list):
+        config['support_vision'] = 'image' in config['input']
     return config
 
 
@@ -1087,7 +1091,7 @@ def _get_legacy_handler_models(handler_vendor):
         return copy.deepcopy(configs)
     return _sort_model_configs_for_display(configs)
 
-def list_models(app_id):
+def list_models(app_id, *, custom_vendors=None):
     models = []
     for vendor,module in vendor_to_module.items():
         module_configs = module.model_configs()
@@ -1106,8 +1110,9 @@ def list_models(app_id):
             else:
                 new_config['quota_without_content_security'] = new_config['quota']
             models.append(new_config)
-    custom_vendor_list = get_vendor_list(app_id)['data']['list']
-    for vendor_info in custom_vendor_list:
+    if custom_vendors is None:
+        custom_vendors = get_vendor_list(app_id)['data']['list']
+    for vendor_info in custom_vendors:
         vendor_id = vendor_info['vendor_id']
         if is_v2_custom_vendor(vendor_info):
             _append_v2_chat_models(models, vendor_info, vendor_id)
@@ -1153,7 +1158,7 @@ def get_vendor_by_model(model):
                return vendor
     return None
 
-def get_model_config(app_id, vendor, model, type):
+def get_model_config(app_id, vendor, model, type, vendor_info=None):
     if vendor is None:
         vendor = get_vendor_by_model(model)
     if vendor in vendor_to_module:
@@ -1173,7 +1178,7 @@ def get_model_config(app_id, vendor, model, type):
                         else:
                             new_config['quota_without_content_security'] = new_config['quota']
                         return new_config
-    custom_vendor_info = get_vendor(app_id, vendor)
+    custom_vendor_info = vendor_info if vendor_info is not None else get_vendor(app_id, vendor)
     if custom_vendor_info:
         if is_v2_custom_vendor(custom_vendor_info):
             if type == 'chat':
@@ -1215,7 +1220,9 @@ def maybe_update_custom_vendor_model_config(config, custom_vendor_info, model):
             for field in fields:
                 if field in vmc:
                     if field == 'deployment':
-                        url = config['url']
+                        url = config.get('url')
+                        if url is None:
+                            continue
                         api_endpoint = custom_vendor_info['api_endpoint']
                         api_endpoint = api_endpoint.strip('/') + '/'
                         url = url.replace('https://xiaolanai-eastus.openai.azure.com/', api_endpoint)
@@ -1266,8 +1273,9 @@ def get_embedding_model_config(app_id, vendor, model):
         model = get_embedding_model(app_id, vendor)
     return get_model_config(app_id, vendor, model, 'embedding')
 
-def prepare_chat(app_id, vendor, auth_info, preset):
-    module = get_module(app_id, vendor)
+def prepare_chat(app_id, vendor, auth_info, preset, module=None):
+    if module is None:
+        module = get_module(app_id, vendor)
     use_native_tools = getattr(module, 'SUPPORT_NATIVE_TOOLS', False)
     if use_native_tools:
         vendor_preset = preset
@@ -1278,9 +1286,11 @@ def prepare_chat(app_id, vendor, auth_info, preset):
         result['auth_info'] = auth_info
     return result
 
-def chat(app_id, vendor, prepare_info, preset):
-    module = get_module(app_id, vendor)
-    model_config = get_chat_model_config(app_id, vendor, preset['model'])
+def chat(app_id, vendor, prepare_info, preset, module=None, model_config=None):
+    if module is None:
+        module = get_module(app_id, vendor)
+    if model_config is None:
+        model_config = get_chat_model_config(app_id, vendor, preset['model'])
     use_native_tools = getattr(module, 'SUPPORT_NATIVE_TOOLS', False)
     if use_native_tools:
         vendor_preset = preset
@@ -1350,18 +1360,18 @@ def chat_with_same_model_retry(module, vendor, prepare_info, preset, model_confi
         sleep_time = 3
         for rule in rules:
             if vendor == rule['vendor']:
-                type = rule.get('type')
-                if type == 'code':
+                rule_type = rule.get('type')
+                if rule_type == 'code':
                     if str(resp.get('code', '')) == rule['code']:
                         need_retry = True
                         sleep_time = rule.get('sleep_time', sleep_time)
                         break
-                elif type =='status_code':
+                elif rule_type == 'status_code':
                     if str(resp.get('status_code', '')) == rule['status_code']:
                         need_retry = True
                         sleep_time = rule.get('sleep_time', sleep_time)
                         break
-                elif type == 'status_code_min':
+                elif rule_type == 'status_code_min':
                     try:
                         status_code = resp.get('status_code', 0)
                         if status_code >= rule['status_code_min']:
@@ -1631,6 +1641,7 @@ def configure_vendor(vendor_id, vendor_setting: VendorSetting):
     fields = vendor_setting.to_hmset_fields()
     fields['update_time'] = now
     logging.info(f"configure vendor start | app_id:{app_id}, vendor_info:{hide_secret_info(fields)}")
+    fields['config_revision'] = uuid.uuid4().hex
     redis.hmset(get_vendor_key(app_id, vendor_id), fields)
     return {
         'result': 'ok',
@@ -1642,13 +1653,13 @@ def configure_vendor(vendor_id, vendor_setting: VendorSetting):
 def _should_test_vendor_connection(vendor_setting: VendorSetting, old_vendor_info=None):
     if old_vendor_info is None:
         return True
-    old_api_key = str(old_vendor_info.get('api_key', '') or '').strip()
-    old_api_endpoint = str(old_vendor_info.get('api_endpoint', '') or '').strip()
-    old_api_endpoint_server_location = str(old_vendor_info.get('api_endpoint_server_location', 'overseas') or 'overseas').strip()
-    new_api_key = str(vendor_setting.api_key or '').strip()
-    new_api_endpoint = str(vendor_setting.api_endpoint or '').strip()
-    new_api_endpoint_server_location = str(vendor_setting.api_endpoint_server_location or 'overseas').strip()
-    return old_api_key != new_api_key or old_api_endpoint != new_api_endpoint or old_api_endpoint_server_location != new_api_endpoint_server_location
+    for field in ('api_key', 'secret_key', 'api_endpoint', 'api_endpoint_server_location'):
+        default = 'overseas' if field == 'api_endpoint_server_location' else ''
+        old_value = str(old_vendor_info.get(field) or default).strip()
+        new_value = str(getattr(vendor_setting, field) or default).strip()
+        if old_value != new_value:
+            return True
+    return False
 
 
 def check_vendor_valid(vendor_setting: VendorSetting, old_vendor_info=None):
@@ -1719,6 +1730,7 @@ def get_vendor_list(app_id):
     for vendor_id in vendor_ids:
         vendor_info = get_vendor(app_id, vendor_id)
         if vendor_info:
+            vendor_info.pop('config_revision', None)
             vendor_list.append(vendor_info)
     return {
         'result': 'ok',

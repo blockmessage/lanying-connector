@@ -89,6 +89,13 @@ class PrivateAssistTest(unittest.TestCase):
         with patch.object(config, 'etcd', None), self.assertRaises(RuntimeError):
             config.save_config('app-A', config.MESSAGE_PLAN_ENABLED, 'false')
 
+    def test_changed_configuration_is_rejected_before_model_execution(self):
+        self.execute.side_effect = self.real_execute
+        with patch.object(assist, 'service_config', return_value={'product_id': 7001}), \
+             patch.object(assist, 'get_model') as model:
+            self.assertEqual(10027, self.call(dict(self.header, **{'X-Lanying-AI-Config-Version': 'stale'})))
+        model.assert_not_called()
+
     def test_delinquent_app_cannot_reuse_a_cached_result_via_check(self):
         self.ai.check_message_deduct_failed.return_value = {'result': 'error', 'code': 'deduct_failed'}
         self.data = {'tool': 'check', 'app_id': 'app-A', 'user_id': '16'}

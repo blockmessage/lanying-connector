@@ -9,6 +9,7 @@ import lanying_redis
 prefix = os.getenv('LANYING_CONNECTOR_APP_CONFIG_PREFIX')
 AI_ASSIST_AUTH = 'lanying_connector.ai_assist_auth'
 MESSAGE_PLAN_ENABLED = 'lanying_connector.enable_ai_assist'
+MESSAGE_ASSIST_MODELS = 'lanying_connector.ai_assist_models'
 configs = {}
 mode = 'env'
 etcd = None
@@ -73,10 +74,36 @@ def get_config(appId, key, default):
 
 def save_config(appId, key, value):
     global etcd
-    if key in (AI_ASSIST_AUTH, MESSAGE_PLAN_ENABLED) and etcd is None:
+    if key in (AI_ASSIST_AUTH, MESSAGE_PLAN_ENABLED, MESSAGE_ASSIST_MODELS) and etcd is None:
         raise RuntimeError('Connector etcd is unavailable')
     if etcd is not None:
         etcd.put(prefix + appId + '.'+key, value)
+
+def get_message_assist_models(app_id, fresh=False):
+    if mode != 'etcd':
+        return {}
+    if fresh or _watch_lost.is_set():
+        raw, _ = etcd.get(prefix + app_id + '.' + MESSAGE_ASSIST_MODELS)
+        return json.loads(raw) if raw is not None else {}
+    return get_config(app_id, MESSAGE_ASSIST_MODELS, {})
+
+
+def update_message_assist_models(app_id, changes):
+    if etcd is None:
+        raise RuntimeError('Connector etcd is unavailable')
+    key = prefix + app_id + '.' + MESSAGE_ASSIST_MODELS
+    raw, metadata = etcd.get(key)
+    models = json.loads(raw) if raw is not None else {}
+    for kind, choice in changes.items():
+        if choice is None:
+            models.pop(kind, None)
+        else:
+            models[kind] = choice
+    revision = metadata.mod_revision if metadata is not None else 0
+    saved, _ = etcd.transaction(compare=[etcd.transactions.mod(key) == revision],
+                                success=[etcd.transactions.put(key, json.dumps(models))])
+    return models if saved else None
+
 
 def get_config_field(appId, key, field, default):
     value = configs.get(prefix + appId + '.'+key)

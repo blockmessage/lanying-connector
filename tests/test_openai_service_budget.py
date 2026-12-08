@@ -268,6 +268,7 @@ def _install_fake_openai_service_local_modules_if_needed():
     sys.modules['lanying_slack'].async_send_grafana_message_with_filter = lambda *args, **kwargs: None
     sys.modules['lanying_config'].get_message_daily_quota_limit_reached = lambda _app_id: 'daily quota limit reached'
     sys.modules['lanying_config'].get_lanying_connector = lambda _app_id: None
+    sys.modules['lanying_config'].get_message_assist_models = lambda _app_id, fresh=False: {}
 
     if 'lanying_tasks' not in sys.modules:
         tasks_mod = types.ModuleType('lanying_tasks')
@@ -3412,6 +3413,23 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual(400, usage['prompt_tokens'])
             self.assertEqual(420, usage['total_tokens'])
 
+    def test_fallback_usage_uses_resolved_provider_tokenizer(self):
+        m = importlib.import_module('openai_service')
+        encoding = types.SimpleNamespace(encode=lambda text, **kwargs: list(text))
+        provider = mock.Mock()
+        provider.encoding_for_model.return_value = encoding
+        preset = {'model': 'model', 'messages': [{'role': 'user', 'content': 'hello'}]}
+        response = {'reply': 'answer'}
+        model_config = {'type': 'chat', 'vendor': 'custom_vendor_1'}
+        with mock.patch.object(m.lanying_vendor, 'encoding_for_model', create=True,
+                               side_effect=AssertionError('provider configuration should not be read again')):
+            usage = m.build_fallback_usage_for_stat('app', preset, response, model_config,
+                                                     provider_module=provider)
+        provider.encoding_for_model.assert_called_once_with('model')
+        self.assertGreater(usage['prompt_tokens'], 0)
+        self.assertGreater(usage['completion_tokens'], 0)
+        self.assertEqual(usage['prompt_tokens'] + usage['completion_tokens'], usage['total_tokens'])
+
     def test_fallback_completion_includes_calls_but_real_usage_wins(self):
         m = importlib.import_module('openai_service')
         calls = [{'id': 'c1', 'type': 'function',
@@ -3625,6 +3643,47 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 if kind == 'speech_to_text': self.assertEqual(7, entry['extra_metadata']['speech_to_text_duration'])
                 if kind == 'chat': self.assertEqual(40, entry['total_tokens'])
         self.assertNotIn('speech_to_text_duration', attribution)
+
+    def test_message_assist_model_settings_read_returns_options_and_save_returns_choices(self):
+        import lanying_message_assist as assist
+        m = importlib.import_module('openai_service')
+        app = Flask(__name__)
+        app.register_blueprint(m.bp)
+        client = app.test_client()
+        path = '/service/ai/message/models'
+        models = {'vision': {'vendor': 'openai', 'model': 'gpt-5-mini'}}
+        options = {'chat': [], 'vision': [models['vision']], 'transcribe': [], 'synthesize': []}
+        with (
+            mock.patch.object(m, 'check_access_token_valid', return_value=True),
+            mock.patch.object(m.lanying_config, 'get_message_assist_models', return_value=models) as read,
+            mock.patch.object(assist, 'list_model_options', return_value=options) as catalog,
+            mock.patch.object(assist, 'save_model_overrides', return_value=models) as save,
+        ):
+            result = client.post(path, json={'app_id': 'app'}).get_json()
+            self.assertEqual({'code': 200, 'data': {'models': models, 'options': options}}, result)
+            result = client.post(path, json={'app_id': 'app', 'models': models}).get_json()
+            self.assertEqual({'code': 200, 'data': {'models': models}}, result)
+            result = client.post(path, json={'app_id': 'app', 'models': {'changes': {'chat': None}}}).get_json()
+            self.assertEqual({'code': 200, 'data': {'models': models}}, result)
+        read.assert_called_once_with('app', fresh=True)
+        catalog.assert_called_once_with('app')
+        self.assertEqual([mock.call('app', models), mock.call('app', {'chat': None}, partial=True)], save.call_args_list)
+
+    def test_message_assist_model_settings_distinguishes_conflicts_from_empty_patches(self):
+        m = importlib.import_module('openai_service')
+        app = Flask(__name__)
+        app.register_blueprint(m.bp)
+        client = app.test_client()
+        path = '/service/ai/message/models'
+        with (
+            mock.patch.object(m, 'check_access_token_valid', return_value=True),
+            mock.patch.object(m.lanying_config, 'update_message_assist_models', return_value=None, create=True) as update,
+        ):
+            empty = client.post(path, json={'app_id': 'app', 'models': {'changes': {}}}).get_json()
+            conflict = client.post(path, json={'app_id': 'app', 'models': {'changes': {'vision': None}}}).get_json()
+        self.assertEqual(10002, empty['code'])
+        self.assertEqual(409, conflict['code'])
+        update.assert_called_once_with('app', {'vision': None})
 
     def test_message_assist_hides_real_transcription_statistics_logs_but_records_usage(self):
         import io

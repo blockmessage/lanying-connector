@@ -18,6 +18,8 @@ import requests
 from lanying_logging import omit_model_log_content
 
 PROMPT_VERSION = 'message-assist-v1'
+# Results cached under earlier eligibility rules may come from an unsupported adapter.
+MODEL_CAPABILITIES_VERSION = 2
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 LANGUAGES = os.getenv('LANYING_AI_ASSIST_LANGUAGES', 'zh-CN,zh-TW,en,ja,ko,fr,de,es,pt,it,ru,ar,hi,id,th,vi').split(',')
 MODELS = {
@@ -26,6 +28,9 @@ MODELS = {
     'transcribe': os.getenv('LANYING_AI_ASSIST_TRANSCRIBE_MODEL', 'whisper-1'),
     'synthesize': os.getenv('LANYING_AI_ASSIST_SYNTHESIZE_MODEL', 'tts-1'),
 }
+# These chat adapters preserve OpenAI-style image parts when sending requests.
+VISION_HANDLERS = frozenset({'openai', 'azure', 'aliyun', 'volcengine', 'moonshot',
+                            'zhipuai', 'siliconflow', 'deepseek', 'wanjie'})
 VOICE = os.getenv('LANYING_AI_ASSIST_VOICE', 'alloy')
 
 
@@ -59,9 +64,93 @@ def service_config(app_id):
     return config
 
 
-def configuration_version():
-    # Model selection and prompt version must participate in every Ratel content cache key.
-    return hashlib.sha256(json.dumps([PROMPT_VERSION, MODELS, VOICE, LANGUAGES], sort_keys=True).encode()).hexdigest()
+def model_choice(kind, overrides):
+    selection = overrides.get(kind)
+    if selection:
+        return selection['vendor'], selection['model']
+    value = MODELS[kind]
+    return tuple(value.split('/', 1)) if '/' in value else ('openai', value)
+
+
+def load_custom_providers(app_id, overrides):
+    import lanying_vendor
+    vendors = {model_choice(kind, overrides)[0] for kind in MODELS}
+    return {vendor: lanying_vendor.get_vendor(app_id, vendor)
+            for vendor in sorted(vendors) if vendor.startswith('custom_vendor_')}
+
+
+def configuration_version(overrides=None, providers=None):
+    parts = [PROMPT_VERSION, MODEL_CAPABILITIES_VERSION, MODELS, VOICE, LANGUAGES]
+    if overrides or providers:
+        import lanying_vendor
+        revisions = {vendor: lanying_vendor.hide_secret_info(info) if info else None
+                     for vendor, info in (providers or {}).items()}
+        parts.extend([overrides or {}, revisions])
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def supports_model(kind, config, handler):
+    if kind in ('transcribe', 'synthesize'):
+        model_type = 'speech_to_text' if kind == 'transcribe' else 'text_to_speech'
+        return config['vendor'] == 'openai' and config['type'] == model_type
+    if config['type'] != 'chat' or (handler == 'azure' and config.get('api_type') != 'openai'):
+        return False
+    inputs = config.get('input')
+    if isinstance(inputs, list) and 'text' not in inputs:
+        return False
+    if handler == 'baidu':
+        from lanying_vendor_baidu import chat_model_url
+        return kind == 'chat' and chat_model_url(config['model']) is not None
+    return kind == 'chat' or (handler in VISION_HANDLERS and config.get('support_vision') is True)
+
+
+def list_model_options(app_id):
+    import lanying_vendor
+    providers = {info['vendor_id']: info for info in lanying_vendor.get_vendor_list(app_id)['data']['list']}
+    options = {kind: [] for kind in MODELS}
+    seen = set()
+    for config in lanying_vendor.list_models(app_id, custom_vendors=providers.values()):
+        vendor = config['vendor']
+        key = (vendor, config['type'], config['model'])
+        if key in seen:
+            continue
+        seen.add(key)
+        provider = providers.get(vendor)
+        handler = lanying_vendor.get_vendor_handler_vendor(provider) if provider else vendor
+        if handler == 'azure' and provider and not lanying_vendor.is_v2_custom_vendor(provider):
+            # Legacy profiles can override the API type on the built-in model.
+            config = lanying_vendor.get_model_config(app_id, vendor, config['model'], config['type'], provider)
+            if not config:
+                continue
+        for kind in options:
+            if supports_model(kind, config, handler):
+                options[kind].append({field: config[field] for field in
+                                      ('vendor', 'model', 'vendor_show_name', 'model_show_name') if field in config})
+    return options
+
+
+def save_model_overrides(app_id, models, *, partial=False):
+    import lanying_config
+    if not isinstance(models, dict) or (partial and not models) or models.keys() - MODELS.keys():
+        raise AssistError(10002, '模型配置无效')
+    for kind, choice in models.items():
+        if partial and choice is None:
+            continue
+        if (not isinstance(choice, dict) or choice.keys() != {'vendor', 'model'}
+                or any(not isinstance(value, str) or not value.strip() or len(value) > 256
+                       for value in choice.values())):
+            raise AssistError(10002, '模型配置无效')
+        try:
+            get_model(app_id, kind, models)
+        except AssistError:
+            raise AssistError(10002, '所选模型不可用')
+    if partial:
+        updated = lanying_config.update_message_assist_models(app_id, models)
+        if updated is None:
+            raise AssistError(409, '模型设置已更新，请重试')
+        return updated
+    lanying_config.save_config(app_id, lanying_config.MESSAGE_ASSIST_MODELS, json.dumps(models))
+    return models
 
 
 def decode_media(data, kind):
@@ -109,23 +198,36 @@ def audio_duration(path, max_seconds=300):
         raise AssistError(10026, '音频格式不支持或内容损坏')
 
 
-def get_model(app_id, kind):
+def get_model(app_id, kind, overrides=None, providers=None):
     import lanying_vendor
-    value = MODELS[kind]
-    vendor, model = value.split('/', 1) if '/' in value else ('openai', value)
-    getter = {'transcribe': lanying_vendor.get_speech_to_text_model_config,
-              'synthesize': lanying_vendor.get_text_to_speech_model_config}.get(kind, lanying_vendor.get_chat_model_config)
-    config = copy.deepcopy(getter(app_id, vendor, model))
-    if not config:
-        raise AssistError(10027, 'AI 模型尚未配置')
-    return vendor, model, config
+    vendor, model = model_choice(kind, overrides or {})
+    if kind in ('transcribe', 'synthesize') and vendor != 'openai':
+        raise AssistError(10027, '音频模型配置不支持')
+    if vendor.startswith('custom_vendor_'):
+        vendor_info = providers.get(vendor) if providers is not None else lanying_vendor.get_vendor(app_id, vendor)
+        if not vendor_info:
+            raise AssistError(10027, 'AI 模型尚未配置或不可用')
+        handler = lanying_vendor.get_vendor_handler_vendor(vendor_info)
+        config = lanying_vendor.get_model_config(app_id, vendor, model, 'chat', vendor_info)
+    else:
+        handler = vendor
+        getter = {'transcribe': lanying_vendor.get_speech_to_text_model_config,
+                  'synthesize': lanying_vendor.get_text_to_speech_model_config}.get(kind, lanying_vendor.get_chat_model_config)
+        config = getter(app_id, vendor, model)
+    if not config or not supports_model(kind, config, handler):
+        raise AssistError(10027, 'AI 模型尚未配置或不可用')
+    return vendor, model, copy.deepcopy(config)
 
 
-def authorize_model(app, config, model_config, timeout):
+def authorize_model(app, config, model_config, timeout, vendor_info=None):
     from services import openai_service as ai
     check_result(ai.check_message_deduct_failed(app, config))
     check_result(ai.check_message_limit(app, config, model_config, False))
-    auth = copy.deepcopy(ai.get_preset_auth_info(config, model_config['vendor'], model_config))
+    if vendor_info is None:
+        auth = ai.get_preset_auth_info(config, model_config['vendor'], model_config)
+    else:
+        auth = ai.get_preset_auth_info(config, model_config['vendor'], model_config, vendor_info=vendor_info)
+    auth = copy.deepcopy(auth)
     if not auth:
         raise AssistError(10027, 'AI 模型尚未配置')
     auth.update(single_attempt=True, validation_timeout_seconds=timeout, request_timeout_seconds=timeout)
@@ -230,7 +332,7 @@ def usage_metadata(data):
 
 
 @omit_model_log_content()
-def execute(data):
+def execute(data, expected_version=None):
     # Internal configuration lookup: no entitlement check, provider call or usage record.
     if data['tool'] == 'languages':
         return {'languages': LANGUAGES}
@@ -240,9 +342,16 @@ def execute(data):
     deadline = time.monotonic() + max(1, min(60, int(data.get('timeout_seconds', 60))))
     config = service_config(app)
     tool = data['tool']
-    if tool == 'check':
-        check_result(ai.check_message_deduct_failed(app, config))
-        return {'version': configuration_version(), 'languages': LANGUAGES}
+    import lanying_config
+    overrides = lanying_config.get_message_assist_models(app)
+    providers = load_custom_providers(app, overrides)
+    if tool == 'check' or expected_version is not None:
+        version = configuration_version(overrides, providers)
+        if tool == 'check':
+            check_result(ai.check_message_deduct_failed(app, config))
+            return {'version': version, 'languages': LANGUAGES}
+        if expected_version != version:
+            raise AssistError(10027, 'AI 模型设置已更新，请重试')
     metadata = usage_metadata(data)
     timeout = max(1, min(60, int(data.get('timeout_seconds', 60))))
     for key in ('target_language', 'source_language'):
@@ -251,9 +360,7 @@ def execute(data):
     if tool == 'synthesize' and data.get('language') not in LANGUAGES:
         raise AssistError(10002, '不支持该语言')
     kind = tool if tool in ('transcribe', 'synthesize') else ('vision' if tool == 'analyze_image' else 'chat')
-    vendor, model, model_config = get_model(app, kind)
-    if kind in ('transcribe', 'synthesize') and vendor != 'openai':
-        raise AssistError(10027, '音频模型配置不支持')
+    vendor, model, model_config = get_model(app, kind, overrides, providers)
     if tool == 'transcribe':
         raw, _ = decode_media(data, 'audio')
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:
@@ -308,11 +415,14 @@ def execute(data):
             duration = audio_duration(path, max_seconds=3600)
         return {'audio_base64': base64.b64encode(raw).decode(), 'mime_type': 'audio/mpeg',
                 'size_bytes': len(raw), 'duration_ms': round(duration * 1000), 'language': data['language']}
-    auth = authorize_model(app, config, model_config, remaining(deadline))
+    vendor_info = providers.get(vendor)
+    auth = authorize_model(app, config, model_config, remaining(deadline), vendor_info=vendor_info)
+    module = lanying_vendor.get_module(app, vendor, vendor_info=vendor_info) if vendor_info is not None else None
     preset = {'model': model, 'messages': prompt(data, user), 'stream': False, 'max_tokens': 4096}
-    prepare = lanying_vendor.prepare_chat(app, vendor, auth, preset)
-    response = lanying_vendor.chat(app, vendor, prepare, preset)
-    ai.add_message_statistic(app, config, preset, response, model_config, usage_metadata=metadata)
+    prepare = lanying_vendor.prepare_chat(app, vendor, auth, preset, module=module)
+    response = lanying_vendor.chat(app, vendor, prepare, preset, module=module, model_config=model_config)
+    ai.add_message_statistic(app, config, preset, response, model_config, usage_metadata=metadata,
+                             provider_module=module)
     check_result(response)
     return parse_result(response, data)
 
@@ -439,7 +549,8 @@ def handle(request):
             validate_private_input(data)
         else:
             data = request.get_json()
-        return make_response({'code': 200, 'data': execute(data)})
+        version = request.headers.get('X-Lanying-AI-Config-Version')
+        return make_response({'code': 200, 'data': execute(data, version)})
     except AssistError as error:
         return make_response({'code': error.code, 'message': error.message})
     except (UnicodeError, json.JSONDecodeError, RecursionError):

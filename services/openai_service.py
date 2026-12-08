@@ -3621,8 +3621,10 @@ def calc_functions_tokens_for_model(app_id, functions, model, vendor, model_conf
     return lanying_embedding.calc_functions_tokens(functions, model, vendor, app_id)
 
 
-def message_encoding(app_id, vendor, model):
+def message_encoding(app_id, vendor, model, provider_module=None):
     try:
+        if provider_module is not None:
+            return provider_module.encoding_for_model(model)
         return lanying_vendor.encoding_for_model(app_id, vendor, model)
     except (LookupError, ValueError):
         logging.info("using baseline tokenizer | vendor:%s, model:%s", vendor, model)
@@ -3639,9 +3641,9 @@ def calcMessageTokens(app_id, message, model, vendor):
     return lanying_token_budget.count_message(
         message, message_encoding(app_id, vendor, model), lanying_image.calculate_tokens)
 
-def get_preset_auth_info(config, vendor, model_config):
+def get_preset_auth_info(config, vendor, model_config, vendor_info=None):
     if isinstance(vendor, str) and vendor.startswith('custom_vendor_'):
-        auth_info = get_preset_self_auth_info(config, vendor)
+        auth_info = vendor_info.copy() if vendor_info is not None else get_preset_self_auth_info(config, vendor)
         if auth_info:
             auth_info['key_type'] = 'self'
             auth_info['vendor'] = vendor
@@ -3779,8 +3781,13 @@ def embedding_input_tokens(app_id, vendor, model, inputs):
     return sum(len(encoding.encode(text, disallowed_special=())) for text in inputs)
 
 
-def estimate_output_usage(app_id, messages, model, vendor, usage, minimum=0):
-    count = max(minimum, sum(calcMessageTokens(app_id, message, model, vendor) for message in messages))
+def estimate_output_usage(app_id, messages, model, vendor, usage, minimum=0, encoding=None):
+    if encoding is None:
+        tokens = (calcMessageTokens(app_id, message, model, vendor) for message in messages)
+    else:
+        tokens = (lanying_token_budget.count_message(message, encoding, lanying_image.calculate_tokens)
+                  for message in messages)
+    count = max(minimum, sum(tokens))
     usage['completion_tokens'] = min(count, usage['total_tokens']) if 'total_tokens' in usage else count
 
 
@@ -3797,12 +3804,14 @@ def complete_chat_usage(app_id, preset, response, model_config, estimated_prompt
     return True
 
 
-def build_fallback_usage_for_stat(app_id, preset, response, model_config, estimated_prompt_tokens=None):
+def build_fallback_usage_for_stat(app_id, preset, response, model_config, estimated_prompt_tokens=None,
+                                  provider_module=None):
     usage = lanying_openai_compat.normalize_usage(response.get('usage')) or {}
     model_type = model_config.get('type')
     vendor = model_config.get('vendor', '')
     model = preset.get('model', '')
     total = usage.get('total_tokens')
+    encoding = message_encoding(app_id, vendor, model, provider_module) if provider_module is not None else None
     if 'completion_tokens' not in usage:
         if model_type == 'embedding' or total == 0:
             usage['completion_tokens'] = 0
@@ -3816,7 +3825,10 @@ def build_fallback_usage_for_stat(app_id, preset, response, model_config, estima
                         message[key] = response[key]
                         break
                 messages = [message]
-            estimate_output_usage(app_id, messages, model, vendor, usage)
+            if encoding is None:
+                estimate_output_usage(app_id, messages, model, vendor, usage)
+            else:
+                estimate_output_usage(app_id, messages, model, vendor, usage, encoding=encoding)
         else:
             return None
     if 'prompt_tokens' not in usage:
@@ -3826,8 +3838,12 @@ def build_fallback_usage_for_stat(app_id, preset, response, model_config, estima
             usage['prompt_tokens'] = estimated_prompt_tokens
         elif model_type == 'chat':
             functions = lanying_openai_compat.get_tools_as_functions(preset)
-            usage['prompt_tokens'] = (calcMessagesTokens(app_id, preset.get('messages', []), model, vendor)
-                                      + calc_functions_tokens_for_model(app_id, functions, model, vendor, model_config))
+            messages = preset.get('messages', [])
+            if encoding is None:
+                count = calcMessagesTokens(app_id, messages, model, vendor)
+            else:
+                count = count_messages_with_encoding(messages, encoding)
+            usage['prompt_tokens'] = count + calc_functions_tokens_for_model(app_id, functions, model, vendor, model_config)
         elif model_type == 'embedding':
             usage['prompt_tokens'] = embedding_input_tokens(app_id, vendor, model, preset.get('input', ''))
         else:
@@ -3835,7 +3851,7 @@ def build_fallback_usage_for_stat(app_id, preset, response, model_config, estima
     usage.setdefault('total_tokens', usage['prompt_tokens'] + usage['completion_tokens'])
     return usage
 
-def add_message_statistic(app_id, config, preset, response, model_config, usage_metadata=None):
+def add_message_statistic(app_id, config, preset, response, model_config, usage_metadata=None, provider_module=None):
     try:
         # Enrich a local copy; callers may reuse attribution across model calls.
         usage_metadata = dict(usage_metadata) if usage_metadata is not None else None
@@ -3921,7 +3937,8 @@ def add_message_statistic(app_id, config, preset, response, model_config, usage_
             if isinstance(response, dict) and isinstance(response.get('usage'), dict):
                 usage = lanying_openai_compat.normalize_usage(response['usage'])
             if not usage or len(usage) < 3:
-                usage = build_fallback_usage_for_stat(app_id, preset, response, model_config)
+                usage = build_fallback_usage_for_stat(app_id, preset, response, model_config,
+                                                     provider_module=provider_module)
                 if usage is not None:
                     logging.info(f"add_message_statistic fallback usage is used | app_id={app_id}, usage={usage}")
             if usage is None:
@@ -7417,6 +7434,33 @@ def parse_doc_tags_attr(doc):
         for key,value in doc.tags.items():
             results.append(f' {key}="{value}"')
     return "".join(results)
+
+
+@bp.route('/service/ai/message/models', methods=['POST'])
+def message_assist_models():
+    import lanying_message_assist
+    if not check_access_token_valid():
+        return make_response({'code': 401, 'message': 'bad authorization'})
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('app_id'), str) or not data['app_id']:
+        return make_response({'code': 10002, 'message': '请求参数无效'})
+    try:
+        if 'models' in data:
+            models = data['models']
+            if isinstance(models, dict) and models.keys() == {'changes'}:
+                saved = lanying_message_assist.save_model_overrides(data['app_id'], models['changes'], partial=True)
+            else:
+                saved = lanying_message_assist.save_model_overrides(data['app_id'], models)
+            result = {'models': saved}
+        else:
+            result = {'models': lanying_config.get_message_assist_models(data['app_id'], fresh=True),
+                      'options': lanying_message_assist.list_model_options(data['app_id'])}
+        return make_response({'code': 200, 'data': result})
+    except lanying_message_assist.AssistError as error:
+        return make_response({'code': error.code, 'message': error.message})
+    except Exception as error:
+        logging.warning('Message assistance model settings failed | error_type:%s', type(error).__name__)
+        return make_response({'code': 10027, 'message': '模型设置暂不可用'})
 
 
 @bp.route('/service/ai/message/assist', methods=['POST'])

@@ -4,6 +4,7 @@ import tiktoken
 import json
 import lanying_redis
 import hashlib
+import time
 import lanying_openai_compat
 
 ACCESS_TOKEN_REFRESH_TIME = 86400
@@ -244,26 +245,45 @@ def get_access_token(api_key, secret_key, **request_options):
         logging.info("refresh baidu access_token: fail")
         return None
 
+def chat_model_url(model):
+    return next((config['url'] for config in model_configs()
+                 if config['type'] == 'chat' and config['model'] == model), None)
+
+
 def chat(prepare_info, preset, model_config):
+    model_url = model_config.get('url')
+    if model_config.get('is_custom_vendor') or not model_url:
+        model_url = chat_model_url(preset.get('model'))
+    if not model_url:
+        return {'result': 'error', 'reason': 'model_not_configured'}
+
     api_key = prepare_info['api_key']
     secret_key = prepare_info['secret_key']
-    access_token = get_access_token(api_key, secret_key, **lanying_openai_compat.chat_timeout_options(prepare_info))
+    auth = prepare_info.get('auth_info') or {}
+    timeout = auth.get('request_timeout_seconds') or auth.get('validation_timeout_seconds')
+    deadline = time.monotonic() + timeout if timeout else None
+    request_options = {'timeout': timeout} if timeout else {}
+    access_token = get_access_token(api_key, secret_key, **request_options)
     if access_token is None:
         logging.info("baidu chat_completion | failed to get access_token")
         return {
             'result': 'error',
             'reason': 'fail_to_get_access_token'
         }
-    model_url = model_config['url']
     url = f"{model_url}?access_token={access_token}"
     final_preset = format_preset(prepare_info, preset)
     headers = {"Content-Type": "application/json"}
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {'result': 'error', 'reason': 'request_timeout'}
+        request_options['timeout'] = remaining
+    response = None
     try:
         logging.info("baidu chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
         stream = final_preset.get("stream", False)
         if stream:
-            response = requests.request("POST", url, headers=headers, json=final_preset, stream=True,
-                                        **lanying_openai_compat.chat_timeout_options(prepare_info))
+            response = requests.request("POST", url, headers=headers, json=final_preset, stream=True, **request_options)
             logging.info(f"baidu chat_completion finish | code={response.status_code}, stream={stream}")
             if response.status_code == 200:
                 def generator():
@@ -314,8 +334,7 @@ def chat(prepare_info, preset, model_config):
                     'response': response_json
                 }
         else:
-            response = requests.request("POST", url, headers=headers, json=final_preset,
-                                        **lanying_openai_compat.chat_timeout_options(prepare_info))
+            response = requests.request("POST", url, headers=headers, json=final_preset, **request_options)
             logging.info(f"baidu chat_completion finish | code={response.status_code}")
             res = response.json()
             error_code = res.get('error_code')
@@ -343,9 +362,8 @@ def chat(prepare_info, preset, model_config):
     except Exception as e:
         logging.error("chat adapter error | error_type:%s", type(e).__name__)
 
-        return {'result':'error',
-                'reason':str(response.status_code),
-                'response':response}
+        return {'result': 'error', 'reason': str(response.status_code) if response is not None else 'request_failed',
+                'response': response}
 
 def prepare_embedding(auth_info, type):
     return {
