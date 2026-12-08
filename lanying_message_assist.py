@@ -262,6 +262,28 @@ def audio_request(auth, suffix, timeout, **kwargs):
         return b''.join(chunks)
 
 
+def reply_speakers(messages, user):
+    speakers = {user: 'self'}
+    for message in messages:
+        speakers.setdefault(message['sender_id'], f'participant_{len(speakers)}')
+    return speakers
+
+
+def reply_context(messages, user):
+    speakers = reply_speakers(messages, user)
+    context = []
+    for index, message in enumerate(messages):
+        entry = {key: value for key, value in message.items() if key not in ('message_id', 'sender_id')}
+        context.append(dict(entry, speaker=speakers[message['sender_id']], position_from_latest=len(messages) - index))
+    return context
+
+
+def clean_reply_prefixes(text, data):
+    speakers = reply_speakers(data['context'], str(data['user_id']))
+    known_labels = '|'.join(re.escape(label) for label in (*speakers, *speakers.values()))
+    return re.sub(rf'^[ \t]*(?:(?:{known_labels})[ \t]*[:：][ \t]*)+', '', text, flags=re.MULTILINE | re.IGNORECASE)
+
+
 def prompt(data, user):
     tool = data['tool']
     language = data.get('target_language')
@@ -270,12 +292,19 @@ def prompt(data, user):
               'Return only a JSON object, with no Markdown fences. ')
     system += {
         'translate': 'Translate only text using context for disambiguation. Return {"text":string,"source_language":BCP47-or-null}. ',
-        'reply': 'Write a reply draft on behalf of user_id, distinguishing participants by sender_id. Return {"text":string}. ',
+        'reply': ('Draft one message for the current user, identified as "self" even if they have not spoken in the context. '
+                  'Read the conversation in order and respond to the relevant participant or participants. '
+                  'Position 1 is the latest message. When instructions identify direct mentions by position_from_latest, '
+                  'prioritize those that are present and still need a reply. '
+                  'Use the optional instruction to guide the reply. Do not invent the current user\'s identity or role. '
+                  'Put only the ready-to-send message body in text, without a speaker label, user ID prefix, or preamble. '
+                  'Return {"text":string}. '),
         'summarize_unread': 'Summarize supplied messages only. Return {"summary":string,"key_points":[string],"todos":[{"text":string,"message_ids":[string]}]}. Cite only supplied message IDs. Unparsed attachments are metadata only. ',
         'analyze_image': 'Describe the supplied image and follow the optional analysis instruction. Return {"text":string}. ',
     }[tool]
     payload = {k: v for k, v in data.items() if k in ('text', 'context', 'messages', 'instruction')}
-    if tool == 'reply': payload['user_id'] = user
+    if tool == 'reply':
+        payload['context'] = reply_context(data['context'], user)
     system += 'Write in language ' + language + '.'
     content = json.dumps(payload, ensure_ascii=False)
     if tool == 'analyze_image':
@@ -303,8 +332,12 @@ def parse_result(response, data):
                 if any(x not in ids for x in todo['message_ids']): raise ValueError()
             return {'summary': result['summary'], 'key_points': result['key_points'],
                     'todos': [{'text': t['text'], 'message_ids': t['message_ids']} for t in result['todos']]}
-        if not isinstance(result.get('text'), str) or not result['text'].strip(): raise ValueError()
-        answer = {'text': result['text'], 'target_language': data['target_language']}
+        text = result.get('text')
+        if not isinstance(text, str): raise ValueError()
+        if data['tool'] == 'reply':
+            text = clean_reply_prefixes(text, data)
+        if not text.strip(): raise ValueError()
+        answer = {'text': text, 'target_language': data['target_language']}
         if data['tool'] == 'translate':
             source = result.get('source_language')
             answer['source_language'] = source if isinstance(source, str) and source in LANGUAGES else None

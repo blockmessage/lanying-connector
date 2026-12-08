@@ -368,11 +368,62 @@ class MessageAssistTest(unittest.TestCase):
         self.assertIs(module, ai.add_message_statistic.call_args.kwargs['provider_module'])
         self.assertEqual('done', result['text'])
 
-    def test_no_prompt_identity_in_shared_translation_but_reply_has_user(self):
+    def test_no_prompt_identity_in_shared_translation(self):
         data = {'tool': 'translate', 'text': 'hi', 'target_language': 'en'}
         self.assertEqual(assist.prompt(data, '16'), assist.prompt(data, '32'))
-        data['tool'] = 'reply'
-        self.assertNotEqual(assist.prompt(data, '16'), assist.prompt(data, '32'))
+
+    def test_reply_prompt_uses_current_user_perspective_without_exposing_ids(self):
+        message = {'message_id': '734719283', 'sender_id': '6649010748912', 'type': 'text',
+                   'text': 'Can you check order 1234?'}
+        data = {'tool': 'reply', 'target_language': 'en', 'context': [message],
+                'instruction': 'Say that I will check the order.'}
+        system, content = assist.prompt(data, '4678953412312')
+        self.assertEqual(json.loads(content['content']), {
+            'context': [{'speaker': 'participant_1', 'position_from_latest': 1, 'type': 'text', 'text': message['text']}],
+            'instruction': data['instruction'],
+        })
+        self.assertIn('"self" even if they have not spoken', system['content'])
+        self.assertIn('without a speaker label, user ID prefix', system['content'])
+        self.assertEqual(message['sender_id'], '6649010748912')
+
+    def test_reply_prompt_keeps_group_speakers_and_message_order(self):
+        data = {'tool': 'reply', 'target_language': 'zh-CN', 'context': [
+            {'message_id': '101', 'sender_id': '16', 'type': 'text', 'text': '什么时候发货？'},
+            {'message_id': '102', 'sender_id': '32', 'type': 'image', 'body_unparsed': True},
+            {'message_id': '103', 'sender_id': '48', 'type': 'text', 'text': '我来查一下。'},
+            {'message_id': '104', 'sender_id': '16', 'type': 'text', 'text': '谢谢。'},
+        ], 'instruction': 'Message at position_from_latest 4 directly mentions the current user.'}
+        prompt = assist.prompt(data, '48')
+        payload = json.loads(prompt[1]['content'])
+        self.assertEqual(payload['context'], [
+            {'speaker': 'participant_1', 'position_from_latest': 4, 'type': 'text', 'text': '什么时候发货？'},
+            {'speaker': 'participant_2', 'position_from_latest': 3, 'type': 'image', 'body_unparsed': True},
+            {'speaker': 'self', 'position_from_latest': 2, 'type': 'text', 'text': '我来查一下。'},
+            {'speaker': 'participant_1', 'position_from_latest': 1, 'type': 'text', 'text': '谢谢。'},
+        ])
+        self.assertEqual(payload['instruction'], data['instruction'])
+        self.assertIn('prioritize those that are present and still need a reply', prompt[0]['content'])
+        trimmed_prompt = assist.prompt({**data, 'context': data['context'][1:]}, '48')
+        self.assertEqual([item['position_from_latest'] for item in json.loads(trimmed_prompt[1]['content'])['context']], [3, 2, 1])
+        self.assertNotEqual(prompt, assist.prompt(data, '16'))
+
+    def test_reply_removes_only_known_speaker_prefixes(self):
+        order_lines = 'Order 1234 is due at 10:00.\n9999: remaining stock\nSee participant_1 in the instructions.'
+        for case, context, draft, expected in (
+            ('direct', [{'sender_id': '6649010748912'}],
+             f'6649010748912: {order_lines}\n  SELF：Call me on 6649010748912.',
+             f'{order_lines}\nCall me on 6649010748912.'),
+            ('group', [{'sender_id': '6649010748912'}, {'sender_id': '6649010748913'}],
+             f'Participant_2: 6649010748913：{order_lines}\r\nparticipant_3: quoted label\r\n16: OK',
+             f'{order_lines}\r\nparticipant_3: quoted label\r\nOK'),
+        ):
+            with self.subTest(case=case):
+                data = {'tool': 'reply', 'target_language': 'en', 'user_id': '16', 'context': context}
+                result = assist.parse_result({'reply': json.dumps({'text': draft})}, data)
+                self.assertEqual(result['text'], expected)
+        with self.assertRaises(assist.AssistError) as error:
+            assist.parse_result({'reply': '{"text":"self:"}'}, data)
+        self.assertEqual(error.exception.code, 10027)
 
     def test_summary_rejects_fabricated_message_references(self):
         data = {'tool': 'summarize_unread', 'messages': [{'message_id': '1'}]}
