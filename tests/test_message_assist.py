@@ -519,12 +519,22 @@ class MessageAssistTest(unittest.TestCase):
             assist.parse_result({'reply': '{"text":"self:"}'}, data)
         self.assertEqual(error.exception.code, 10027)
 
-    def test_summary_rejects_fabricated_message_references(self):
-        data = {'tool': 'summarize_unread', 'messages': [{'message_id': '1'}]}
-        response = {'reply': json.dumps({'summary': 's', 'key_points': [], 'todos': [{'text': 't', 'message_ids': ['2']}]})}
-        with self.assertRaises(assist.AssistError) as e:
-            assist.parse_result(response, data)
-        self.assertEqual(10027, e.exception.code)
+    def test_summary_requires_supporting_message_references_for_todos(self):
+        data = {'tool': 'summarize_unread', 'target_language': 'en', 'messages': [{'message_id': '1'}]}
+        system, _ = assist.prompt(data, '16')
+        self.assertIn('only when it is supported by the supplied messages', system['content'])
+        self.assertIn('supporting message_id from those messages for each todo', system['content'])
+        self.assertIn('Return an empty todos array if none qualify', system['content'])
+        answer = {'summary': 's', 'key_points': [], 'todos': []}
+        self.assertEqual(answer, assist.parse_result({'reply': json.dumps(answer)}, data))
+        answer['todos'] = [{'text': 't', 'message_ids': ['1']}]
+        self.assertEqual(answer, assist.parse_result({'reply': json.dumps(answer)}, data))
+        for references in ([], ['2']):
+            with self.subTest(references=references):
+                answer['todos'][0]['message_ids'] = references
+                with self.assertRaises(assist.AssistError) as error:
+                    assist.parse_result({'reply': json.dumps(answer)}, data)
+                self.assertEqual(10027, error.exception.code)
 
     def test_translation_rejects_a_truncated_result_even_with_valid_json(self):
         data = {'tool': 'translate', 'target_language': 'en'}

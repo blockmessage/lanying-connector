@@ -307,7 +307,11 @@ def prompt(data, user):
                   'Use the optional instruction to guide the reply. Do not invent the current user\'s identity or role. '
                   'Put only the ready-to-send message body in text, without a speaker label, user ID prefix, or preamble. '
                   'Return {"text":string}. '),
-        'summarize_unread': 'Summarize supplied messages only. Return {"summary":string,"key_points":[string],"todos":[{"text":string,"message_ids":[string]}]}. Cite only supplied message IDs. Unparsed attachments are metadata only. ',
+        'summarize_unread': ('Summarize supplied messages only. '
+                             'Include a todo only when it is supported by the supplied messages, and cite at least one '
+                             'supporting message_id from those messages for each todo. Return an empty todos array if none qualify. '
+                             'Unparsed attachments are metadata only. '
+                             'Return {"summary":string,"key_points":[string],"todos":[{"text":string,"message_ids":[string]}]}. '),
         'analyze_image': 'Describe the supplied image and follow the optional analysis instruction. Return {"text":string}. ',
     }[tool]
     payload = {k: v for k, v in data.items() if k in ('text', 'context', 'messages', 'instruction')}
@@ -374,8 +378,10 @@ def parse_result(response, data):
             if not isinstance(result.get('todos'), list): raise ValueError()
             ids = {m['message_id'] for m in data['messages']}
             for todo in result['todos']:
-                if not isinstance(todo.get('text'), str) or not isinstance(todo.get('message_ids'), list): raise ValueError()
-                if any(x not in ids for x in todo['message_ids']): raise ValueError()
+                message_ids = todo.get('message_ids')
+                if not isinstance(todo.get('text'), str) or not isinstance(message_ids, list) or not message_ids:
+                    raise ValueError()
+                if any(x not in ids for x in message_ids): raise ValueError()
             return {'summary': result['summary'], 'key_points': result['key_points'],
                     'todos': [{'text': t['text'], 'message_ids': t['message_ids']} for t in result['todos']]}
         text = result.get('text')
