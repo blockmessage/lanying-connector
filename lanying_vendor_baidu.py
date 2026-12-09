@@ -195,7 +195,7 @@ def model_configs():
             "token_limit": 10000,
             'order': 4,
             'hidden': True,
-            "max_output_tokens": 2048,
+            "max_output_tokens": 1024,
             "url": 'https://aip.baidubce.com/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/eb-instant',
             'function_call': True
         },
@@ -272,6 +272,9 @@ def chat(prepare_info, preset, model_config):
         }
     url = f"{model_url}?access_token={access_token}"
     final_preset = format_preset(prepare_info, preset)
+    output_tokens = lanying_openai_compat.limit_completion_tokens(preset, model_config).get('max_tokens')
+    if type(output_tokens) is int and output_tokens > 0:
+        final_preset['max_output_tokens'] = max(2, output_tokens)
     headers = {"Content-Type": "application/json"}
     if deadline is not None:
         remaining = deadline - time.monotonic()

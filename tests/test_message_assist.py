@@ -146,9 +146,27 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertEqual('ok', result['result'])
                 sent.assert_called_once()
                 self.assertEqual(1.5, sent.call_args.kwargs['timeout'])
+                self.assertNotIn('max_output_tokens', sent.call_args.kwargs['json'])
             else:
                 self.assertEqual({'result': 'error', 'reason': 'request_timeout'}, result)
                 sent.assert_not_called()
+
+    def test_baidu_uses_native_output_budget_with_legacy_model_limit(self):
+        import lanying_vendor_baidu as baidu
+
+        model = 'ERNIE-Bot-turbo'
+        config = next(config for config in baidu.model_configs() if config['model'] == model)
+        prepare = {'api_key': 'key', 'secret_key': 'secret'}
+        preset = {'model': model, 'messages': [{'role': 'user', 'content': 'hello'}]}
+        response = MagicMock(status_code=200)
+        response.json.return_value = {'result': 'hello'}
+        for requested, expected in ((4096, 1024), (1, 2)):
+            with self.subTest(requested=requested), \
+                 patch.object(baidu, 'get_access_token', return_value='test-token'), \
+                 patch.object(baidu.requests, 'request', return_value=response) as sent:
+                result = baidu.chat(prepare, dict(preset, max_completion_tokens=requested), config)
+                self.assertEqual('ok', result['result'])
+                self.assertEqual(expected, sent.call_args.kwargs['json']['max_output_tokens'])
 
     @patch.dict(sys.modules)
     def test_model_patches_preserve_other_fields_and_compare_the_read_revision(self):
@@ -311,10 +329,12 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertNotIn('url', custom)
                 self.assertEqual(choice, assist.save_model_overrides('app-A', choice))
                 result = assist.execute({'tool': 'translate', 'app_id': 'app-A', 'user_id': '16',
-                                         'text': '你好', 'target_language': 'en'})
+                                         'text': '中文' * 6000, 'target_language': 'en'})
                 self.assertEqual('hello', result['text'])
                 sent.assert_called_once()
                 self.assertTrue(sent.call_args.args[1].endswith('/ernie-3.5-128k?access_token=test-token'))
+                self.assertEqual(4096, sent.call_args.kwargs['json']['max_output_tokens'])
+                self.assertNotIn('max_tokens', sent.call_args.kwargs['json'])
 
     @patch.dict(sys.modules)
     def test_vision_adapters_preserve_the_image_in_the_request(self):
@@ -387,6 +407,65 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertIn('If "text" is already in the target language, copy it verbatim', instructions)
                 self.assertIn(f'Write in language {language}.', instructions)
 
+    def test_long_translation_budget_grows_with_input_and_respects_output_limit(self):
+        import lanying_vendor_openai as openai
+
+        source = ('请核对订单编号和收货地址，并告知预计发货时间。'
+                  '若库存不足，请先告知可替换的型号、价格和交付日期。' * 300)[:12000]
+        self.assertEqual(12000, len(source))
+        data = {'tool': 'translate', 'app_id': 'app', 'user_id': '16', 'text': source, 'target_language': 'zh-CN'}
+        assist.validate_private_input(data)
+        preset = {'model': 'gpt-5-mini', 'messages': assist.prompt(data, '16'), 'max_tokens': 4096, 'stream': False}
+        model_config = next(config for config in openai.model_configs() if config['model'] == preset['model'])
+
+        expanded = assist.translation_preset(data, preset, model_config)
+        self.assertGreater(openai.format_preset(expanded, model_config)['max_completion_tokens'], 9011)
+        self.assertEqual(4096, preset['max_tokens'])
+        self.assertEqual(preset['messages'], expanded['messages'])
+
+        smaller = dict(model_config, max_output_tokens=2048)
+        self.assertEqual(2048, assist.translation_preset(data, preset, smaller)['max_tokens'])
+        self.assertEqual(preset, assist.translation_preset(data, preset, {}))
+
+    def test_long_translation_budget_reserves_space_for_the_prompt(self):
+        ai = types.ModuleType('services.openai_service')
+        ai.count_messages_with_encoding = MagicMock(return_value=10000)
+        services = types.ModuleType('services')
+        services.openai_service = ai
+        data = {'tool': 'translate', 'app_id': 'app', 'text': '中文' * 6000, 'target_language': 'en'}
+        preset = {'model': 'custom-model', 'messages': assist.prompt(data, '16'), 'max_tokens': 4096}
+        model_config = {'token_limit': 16000, 'max_output_tokens': 15000}
+        encoding = object()
+
+        with patch.dict(sys.modules, {'services': services, 'services.openai_service': ai}), \
+             patch.object(assist.lanying_token_budget, 'loaded_encoding_for_model', return_value=encoding) as loaded:
+            expanded = assist.translation_preset(data, preset, model_config)
+            self.assertEqual(5436, expanded['max_tokens'])
+            loaded.assert_called_once_with('custom-model')
+            ai.count_messages_with_encoding.assert_called_once_with(preset['messages'], encoding)
+
+            with self.assertRaises(assist.AssistError) as error:
+                assist.translation_preset(data, preset, dict(model_config, input_token_limit=8000))
+            self.assertEqual(413, error.exception.code)
+
+    def test_long_translation_uses_byte_estimate_with_a_cold_tokenizer(self):
+        from tiktoken import registry
+
+        data = {'tool': 'translate', 'app_id': 'app', 'text': '中文' * 6000, 'target_language': 'en'}
+        preset = {'model': 'gpt-5-mini', 'messages': assist.prompt(data, '16'), 'max_tokens': 4096}
+        model_config = {'token_limit': 50000, 'max_output_tokens': 15000}
+        with patch.dict(registry.ENCODINGS, clear=True), patch('requests.get') as download:
+            expanded = assist.translation_preset(data, preset, model_config)
+        self.assertGreater(expanded['max_tokens'], 4096)
+        self.assertLess(expanded['max_tokens'], model_config['max_output_tokens'])
+        download.assert_not_called()
+
+    def test_long_translation_keeps_output_budget_for_prompt_only_models(self):
+        data = {'tool': 'translate', 'app_id': 'app', 'text': '中文' * 1200, 'target_language': 'en'}
+        preset = {'model': 'ERNIE-3.5-8K', 'messages': assist.prompt(data, '16'), 'max_tokens': 4096}
+        model_config = {'token_limit': 8000, 'token_limit_type': 'prompt', 'max_output_tokens': 2048}
+        self.assertEqual(2048, assist.translation_preset(data, preset, model_config)['max_tokens'])
+
     def test_reply_prompt_uses_current_user_perspective_without_exposing_ids(self):
         message = {'message_id': '734719283', 'sender_id': '6649010748912', 'type': 'text',
                    'text': 'Can you check order 1234?'}
@@ -446,6 +525,15 @@ class MessageAssistTest(unittest.TestCase):
         with self.assertRaises(assist.AssistError) as e:
             assist.parse_result(response, data)
         self.assertEqual(10027, e.exception.code)
+
+    def test_translation_rejects_a_truncated_result_even_with_valid_json(self):
+        data = {'tool': 'translate', 'target_language': 'en'}
+        response = {'reply': '{"text":"partial","source_language":"zh-CN"}'}
+        for reason in ('length', 'max_tokens'):
+            with self.subTest(finish_reason=reason):
+                with self.assertRaises(assist.AssistError) as error:
+                    assist.parse_result(dict(response, finish_reason=reason), data)
+                self.assertEqual(10027, error.exception.code)
 
     def test_existing_vendor_reply_shape_and_unknown_source_language(self):
         result = assist.parse_result({'reply': '{"text":"hello","source_language":null}'},
@@ -507,6 +595,7 @@ class MessageAssistTest(unittest.TestCase):
         preset = vendor.chat.call_args[0][3]
         self.assertNotIn('tools', preset)
         self.assertFalse(preset['stream'])
+        self.assertEqual(4096, preset['max_tokens'])
 
     def test_usage_metadata_does_not_copy_content_or_credentials(self):
         metadata = assist.usage_metadata({'user_id': '16', 'tool': 'translate', 'text': 'private',

@@ -15,6 +15,9 @@ import tempfile
 import uuid
 
 import requests
+
+import lanying_openai_compat
+import lanying_token_budget
 from lanying_logging import omit_model_log_content
 
 PROMPT_VERSION = 'message-assist-v1'
@@ -319,11 +322,49 @@ def prompt(data, user):
     return [{'role': 'system', 'content': system}, {'role': 'user', 'content': content}]
 
 
+def translation_preset(data, preset, model_config):
+    # Base the larger budget on the JSON text size, with room for reasoning and result fields.
+    requested = len(json.dumps(data['text'], ensure_ascii=False).encode('utf-8')) + 1024
+    if requested <= preset['max_tokens']:
+        return preset
+
+    context_limit = 0
+    # A prompt-only limit is separate from the model's output budget.
+    if model_config.get('token_limit_type') != 'prompt':
+        try:
+            context_limit = int(model_config.get('token_limit') or 0)
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if context_limit <= 1 and not model_config.get('max_output_tokens'):
+        return preset
+
+    expanded = lanying_openai_compat.limit_completion_tokens(
+        dict(preset, max_tokens=requested), {'max_output_tokens': model_config.get('max_output_tokens')})
+    if context_limit > 1:
+        messages = preset['messages']
+        input_limit = model_config.get('input_token_limit')
+        # Refine the byte estimate near the limit only with an already loaded tokenizer.
+        input_tokens = 2 + sum(len(message['content'].encode('utf-8')) + 8 for message in messages)
+        available = lanying_token_budget.completion_budget(context_limit, input_tokens, input_limit)
+        if available < expanded['max_tokens']:
+            encoding = lanying_token_budget.loaded_encoding_for_model(preset['model'])
+            if encoding is not None:
+                from services import openai_service as ai
+                input_tokens = ai.count_messages_with_encoding(messages, encoding)
+                available = lanying_token_budget.completion_budget(context_limit, input_tokens, input_limit)
+        if available <= 0:
+            raise AssistError(413, 'Content Too Large')
+        expanded['max_tokens'] = min(expanded['max_tokens'], available)
+    return expanded
+
+
 def parse_result(response, data):
     content = response.get('reply', response.get('content'))
     if content is None:
         content = response.get('choices', [{}])[0].get('message', {}).get('content')
     try:
+        if data['tool'] == 'translate' and response.get('finish_reason') in ('length', 'max_tokens'):
+            raise ValueError()
         result = json.loads(content)
         if not isinstance(result, dict):
             raise ValueError()
@@ -457,6 +498,10 @@ def execute(data, expected_version=None):
     auth = authorize_model(app, config, model_config, remaining(deadline), vendor_info=vendor_info)
     module = lanying_vendor.get_module(app, vendor, vendor_info=vendor_info) if vendor_info is not None else None
     preset = {'model': model, 'messages': prompt(data, user), 'stream': False, 'max_tokens': 4096}
+    if tool == 'translate':
+        preset = translation_preset(data, preset, model_config)
+        timeout = remaining(deadline)
+        auth.update(request_timeout_seconds=timeout, validation_timeout_seconds=timeout)
     prepare = lanying_vendor.prepare_chat(app, vendor, auth, preset, module=module)
     response = lanying_vendor.chat(app, vendor, prepare, preset, module=module, model_config=model_config)
     ai.add_message_statistic(app, config, preset, response, model_config, usage_metadata=metadata,

@@ -82,6 +82,26 @@ class TokenBudgetTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertEqual(796, budget.input_budget(1000, 100, value))
 
+    def test_completion_budget_keeps_the_same_input_headroom(self):
+        self.assertEqual(411, budget.completion_budget(1000, 500))
+        self.assertEqual(500, budget.input_budget(1000, 411))
+        self.assertEqual(0, budget.completion_budget(1000, 500, input_token_limit=500))
+        self.assertEqual(0, budget.completion_budget(1000, 1000))
+
+    def test_loaded_encoding_for_model_uses_only_initialized_encodings(self):
+        import tiktoken
+        from tiktoken import registry
+
+        openai_encoding = CharacterEncoding()
+        fallback_encoding = CharacterEncoding()
+        with mock.patch.dict(registry.ENCODINGS, clear=True), mock.patch.object(registry, 'get_encoding') as load:
+            self.assertIsNone(budget.loaded_encoding_for_model('gpt-5-mini'))
+            self.assertIsNone(budget.loaded_encoding_for_model('custom-model'))
+            registry.ENCODINGS.update(o200k_base=openai_encoding, cl100k_base=fallback_encoding)
+            self.assertIs(openai_encoding, budget.loaded_encoding_for_model('gpt-5-mini'))
+            self.assertIs(fallback_encoding, budget.loaded_encoding_for_model('custom-model'))
+        load.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
