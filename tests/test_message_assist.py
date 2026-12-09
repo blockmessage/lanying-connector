@@ -407,6 +407,18 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertIn('If "text" is already in the target language, copy it verbatim', instructions)
                 self.assertIn(f'Write in language {language}.', instructions)
 
+    def test_translation_prompt_distinguishes_simplified_and_traditional_chinese(self):
+        source = '請問你們有哪些服務？'
+        for language in ('zh-CN', 'zh-TW'):
+            with self.subTest(target_language=language):
+                system, user = assist.prompt(
+                    {'tool': 'translate', 'text': source, 'target_language': language}, '16')
+                self.assertEqual(source, json.loads(user['content'])['text'])
+                self.assertIn('Use Simplified Chinese for zh-CN and Traditional Chinese for zh-TW.', system['content'])
+                self.assertIn('copy verbatim only if the script matches the target', system['content'])
+                self.assertIn('Convert between scripts when needed.', system['content'])
+                self.assertTrue(system['content'].endswith(f'Write in language {language}.'))
+
     def test_long_translation_budget_grows_with_input_and_respects_output_limit(self):
         import lanying_vendor_openai as openai
 
