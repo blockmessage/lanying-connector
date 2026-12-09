@@ -3759,8 +3759,14 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     stack.enter_context(mock.patch.object(m, name))
                 saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage,
                     'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
-                result = assist.execute({'tool': tool, 'app_id': 'app', 'user_id': '16', 'call_id': 'call-1',
-                                         'text': 'hello', 'target_language': 'en', 'messages': []})
+                request = {'tool': tool, 'app_id': 'app', 'user_id': '16', 'call_id': 'call-1', 'target_language': 'en'}
+                if tool == 'reply':
+                    request['context'] = [
+                        {'message_id': '99', 'sender_id': '32', 'type': 'text', 'text': 'hello'},
+                    ]
+                else:
+                    request.update(text='hello', messages=[])
+                result = assist.execute(request)
                 self.assertNotIn('billing', result)
                 vendor.chat.assert_called_once(); recorded.assert_called_once(); saved.assert_called_once()
                 entry = saved.call_args.args[0]
