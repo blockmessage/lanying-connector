@@ -3784,7 +3784,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         import lanying_message_assist as assist
         m = importlib.import_module('openai_service')
         package = types.ModuleType('services'); package.openai_service = m
-        for text, size, units in [('hi', 2, 1), ('你好a', 7, 2)]:
+        for text, size, units, selection in [('hi', 2, 1, {}), ('你好a', 7, 2, {'voice': 'nova'})]:
             with self.subTest(text=text), ExitStack() as stack:
                 model = {'vendor': 'openai', 'model': 'tts-1', 'api_key_type': 'share',
                          'type': 'text_to_speech', 'quota': 2.25, 'quota_count_value': 6}
@@ -3802,10 +3802,11 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage,
                     'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
                 result = assist.execute({'tool': 'synthesize', 'app_id': 'app', 'user_id': '16',
-                                         'call_id': 'call-1', 'text': text, 'language': 'ja'})
+                                         'call_id': 'call-1', 'text': text, 'language': 'ja', **selection})
                 self.assertEqual('ja', result['language'])
                 self.assertNotIn('billing', result)
                 called.assert_called_once(); recorded.assert_called_once(); saved.assert_called_once()
+                self.assertEqual(selection.get('voice', assist.VOICE), called.call_args.kwargs['json']['voice'])
                 entry = saved.call_args.args[0]
                 self.assertEqual(size, entry['text_size'])
                 self.assertEqual(units * 2.25, entry['quota'])

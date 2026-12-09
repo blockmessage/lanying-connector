@@ -45,6 +45,15 @@ class PrivateAssistTest(unittest.TestCase):
                 assist.validate_private_input(invalid)
             self.assertEqual(10002, error.exception.code)
 
+    def test_synthesize_accepts_optional_voice(self):
+        request = {'tool': 'synthesize', 'app_id': 'app', 'user_id': '16', 'text': 'Hello', 'language': 'en'}
+        assist.validate_private_input(request)
+        assist.validate_private_input(dict(request, voice='nova'))
+        for invalid in (None, '', ' ', 'v' * 65, ['alloy']):
+            with self.assertRaises(assist.AssistError) as error:
+                assist.validate_private_input(dict(request, voice=invalid))
+            self.assertEqual(10002, error.exception.code)
+
     def test_tenant_authentication_precedes_rate_and_execution(self):
         for headers, changes in [({}, {}), (self.header, {'app_id': 'app-B'}),
                                  (dict(self.header, **{'access-token': 'cluster'}), {}),
@@ -57,6 +66,17 @@ class PrivateAssistTest(unittest.TestCase):
         self.assertEqual('app-A', self.execute.call_args.args[0]['app_id'])
         self.assertEqual(200, self.call({'access-token': 'cluster'}, app_id='public-app'))
         self.ai.check_message_rate.return_value = {'result': 'error'}
+        self.assertEqual(429, self.call(self.header))
+
+    def test_voice_lookup_has_a_separate_private_rate_bucket(self):
+        data = {'tool': 'voices', 'app_id': 'app-A', 'user_id': '16'}
+        self.ai.check_message_rate.side_effect = lambda _, path: {
+            'result': 'ok' if path == 'message_assist_voices' else 'error'
+        }
+        with self.app.test_request_context('/', method='POST', json=data, headers=self.header):
+            self.assertEqual(200, assist.handle(request).json['code'])
+        self.ai.check_message_rate.assert_called_once_with('app-A', 'message_assist_voices')
+        self.execute.assert_called_once_with(data, None)
         self.assertEqual(429, self.call(self.header))
 
     def test_private_parameters_and_body_limits(self):

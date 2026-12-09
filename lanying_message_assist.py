@@ -35,6 +35,11 @@ MODELS = {
 VISION_HANDLERS = frozenset({'openai', 'azure', 'aliyun', 'volcengine', 'moonshot',
                             'zhipuai', 'siliconflow', 'deepseek', 'wanjie'})
 VOICE = os.getenv('LANYING_AI_ASSIST_VOICE', 'alloy')
+OPENAI_TTS_VOICES = ('alloy', 'ash', 'coral', 'echo', 'fable', 'onyx', 'nova', 'sage', 'shimmer')
+SYNTHESIS_VOICES = {
+    ('openai', 'tts-1'): OPENAI_TTS_VOICES,
+    ('openai', 'tts-1-hd'): OPENAI_TTS_VOICES,
+}
 
 
 class AssistError(Exception):
@@ -432,14 +437,16 @@ def execute(data, expected_version=None):
     tool = data['tool']
     import lanying_config
     overrides = lanying_config.get_message_assist_models(app)
-    providers = load_custom_providers(app, overrides)
-    if tool == 'check' or expected_version is not None:
-        version = configuration_version(overrides, providers)
+    if tool in ('check', 'voices'):
+        check_result(ai.check_message_deduct_failed(app, config))
+        result = {'voices': list(SYNTHESIS_VOICES.get(model_choice('synthesize', overrides), ()))}
         if tool == 'check':
-            check_result(ai.check_message_deduct_failed(app, config))
-            return {'version': version, 'languages': LANGUAGES}
-        if expected_version != version:
-            raise AssistError(10027, 'AI 模型设置已更新，请重试')
+            result.update(version=configuration_version(overrides, load_custom_providers(app, overrides)),
+                          languages=LANGUAGES)
+        return result
+    providers = load_custom_providers(app, overrides)
+    if expected_version is not None and expected_version != configuration_version(overrides, providers):
+        raise AssistError(10027, 'AI 模型设置已更新，请重试')
     metadata = usage_metadata(data)
     timeout = max(1, min(60, int(data.get('timeout_seconds', 60))))
     for key in ('target_language', 'source_language'):
@@ -491,7 +498,9 @@ def execute(data, expected_version=None):
             language = response.get('language')
             return {'text': response['text'], 'source_language': language if language in LANGUAGES else None}
     if tool == 'synthesize':
-        preset = {'model': model, 'input': data['text'], 'voice': VOICE, 'response_format': 'mp3'}
+        if 'voice' in data and data['voice'] not in SYNTHESIS_VOICES.get((vendor, model), ()):
+            raise AssistError(10002, '不支持该音色')
+        preset = {'model': model, 'input': data['text'], 'voice': data.get('voice', VOICE), 'response_format': 'mp3'}
         quota = ai.check_text_to_speech_quota(model_config, preset, usage_metadata=metadata)['quota']
         model_config['quota'] = config['quota_pre_check'] = quota
         auth = authorize_model(app, config, model_config, timeout)
@@ -520,13 +529,13 @@ def execute(data, expected_version=None):
 
 
 PRIVATE_FIELDS = {
-    'check': (), 'languages': (),
+    'check': (), 'languages': (), 'voices': (),
     'translate': ('text', 'target_language', 'context'),
     'reply': ('target_language', 'context', 'instruction', 'reply_user_id'),
     'summarize_unread': ('messages', 'target_language', 'total_unread_count'),
     'analyze_image': ('media_base64', 'media_hash', 'target_language', 'instruction'),
     'transcribe': ('media_base64', 'media_hash', 'source_language'),
-    'synthesize': ('text', 'language'),
+    'synthesize': ('text', 'language', 'voice'),
 }
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 
@@ -588,6 +597,10 @@ def validate_private_input(data):
     if tool in ('translate', 'synthesize'):
         if not text_length(data.get('text'), 4000 if tool == 'synthesize' else 12000):
             invalid()
+    if 'voice' in data:
+        voice = data['voice']
+        if not isinstance(voice, str) or not voice.strip() or len(voice) > 64:
+            invalid()
     if 'instruction' in data:
         text_length(data['instruction'], 2000)
     if tool == 'transcribe' and data.get('source_language', 'auto') not in ['auto', *LANGUAGES]:
@@ -636,7 +649,8 @@ def handle(request):
                 raise AssistError(413, 'Content Too Large')
             data = json.loads(raw)
             app = authenticate_app(data, request.headers['Authorization'])
-            if ai.check_message_rate(app, 'message_assist')['result'] != 'ok':
+            rate_path = 'message_assist_voices' if data.get('tool') == 'voices' else 'message_assist'
+            if ai.check_message_rate(app, rate_path)['result'] != 'ok':
                 raise AssistError(429, '请求过于频繁')
             validate_private_input(data)
         else:

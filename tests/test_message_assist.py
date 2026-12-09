@@ -17,6 +17,26 @@ class MessageAssistTest(unittest.TestCase):
             result = assist.execute({'tool': 'languages', 'app_id': 'app', 'user_id': '16'})
         self.assertEqual(assist.LANGUAGES, result['languages'])
 
+    def test_voice_choices_and_validation_follow_the_app_synthesis_model(self):
+        import lanying_config
+        ai = types.SimpleNamespace(check_message_deduct_failed=MagicMock(return_value={'result': 'ok'}))
+        services = types.SimpleNamespace(openai_service=ai)
+        voices = {('openai', 'tts-1'): ('alloy',), ('openai', 'tts-1-hd'): ('nova',)}
+        choices = {'app-A': {'synthesize': {'vendor': 'openai', 'model': 'tts-1-hd'}}}
+        with patch.dict(sys.modules, {'services': services}), \
+             patch.dict(assist.MODELS, {'synthesize': 'tts-1'}), \
+             patch.object(assist, 'SYNTHESIS_VOICES', voices), \
+             patch.object(assist, 'service_config', return_value={}), \
+             patch.object(lanying_config, 'get_message_assist_models', side_effect=lambda app: choices.get(app, {})), \
+             patch.object(assist, 'audio_request') as audio:
+            for app, expected in [('app-A', 'nova'), ('app-B', 'alloy')]:
+                self.assertEqual([expected], assist.execute({'app_id': app, 'user_id': '16', 'tool': 'check'})['voices'])
+                self.assertEqual({'voices': [expected]}, assist.execute({'app_id': app, 'user_id': '16', 'tool': 'voices'}))
+            with self.assertRaises(assist.AssistError) as caught:
+                assist.execute({'app_id': 'app-A', 'user_id': '16', 'tool': 'synthesize',
+                                'language': 'en', 'text': 'Hello', 'voice': 'alloy'})
+            self.assertEqual(10002, caught.exception.code)
+            audio.assert_not_called()
 
     def test_model_overrides_are_app_scoped_and_support_slashes_in_model_names(self):
         import lanying_config
