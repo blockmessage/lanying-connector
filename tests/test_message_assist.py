@@ -372,6 +372,21 @@ class MessageAssistTest(unittest.TestCase):
         data = {'tool': 'translate', 'text': 'hi', 'target_language': 'en'}
         self.assertEqual(assist.prompt(data, '16'), assist.prompt(data, '32'))
 
+    def test_translation_prompt_preserves_weather_question(self):
+        context = [{'message_id': '101', 'sender_id': '32', 'type': 'text', 'text': '有什么想问的吗？'}]
+        for language in ('zh-CN', 'en'):
+            with self.subTest(target_language=language):
+                system, user = assist.prompt({'tool': 'translate', 'text': '天气怎么样',
+                                              'context': context, 'target_language': language}, '16')
+                self.assertEqual({'text': '天气怎么样', 'context': context}, json.loads(user['content']))
+                instructions = system['content']
+                self.assertIn('Translate only the supplied "text" field', instructions)
+                self.assertIn('Use "context" only to resolve ambiguity', instructions)
+                self.assertIn('keep questions as questions', instructions)
+                self.assertIn('Never answer a question', instructions)
+                self.assertIn('If "text" is already in the target language, copy it verbatim', instructions)
+                self.assertIn(f'Write in language {language}.', instructions)
+
     def test_reply_prompt_uses_current_user_perspective_without_exposing_ids(self):
         message = {'message_id': '734719283', 'sender_id': '6649010748912', 'type': 'text',
                    'text': 'Can you check order 1234?'}
