@@ -1435,6 +1435,33 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertFalse(m._has_message_quota_remaining(redis,'key',config,330,0))
             notify.assert_not_called()
 
+    def test_application_admission_checks_caller_before_automatic_purchase(self):
+        m = importlib.import_module('openai_service')
+        stripe = importlib.import_module('lanying_stripe_credits')
+        redis = mock.Mock()
+        redis.hincrby.return_value = 0
+        config = {'message_per_month': 30, 'product_id': 7002}
+        model = {'api_key_type': 'share', 'quota': 1}
+        rejected = RuntimeError('personal quota reached')
+        with mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=redis, create=True), \
+             mock.patch.object(m, '_gift_allowance', return_value=(30, 0)), \
+             mock.patch.object(m, 'check_daily_quota_fuse_limit', return_value={'result': 'ok'}), \
+             mock.patch.object(m.lanying_gift_quota, 'purchases_enabled', return_value=True), \
+             mock.patch.object(m.lanying_message_credits, 'has_preference', return_value=True), \
+             mock.patch.object(m.lanying_message_credits, 'auto_recharge', return_value=True), \
+             mock.patch.object(stripe, 'preference') as stripe_preference, \
+             mock.patch.object(stripe, 'notify_purchase') as stripe_purchase, \
+             mock.patch.object(m, 'notify_butler') as legacy_purchase:
+            for preference in (None, {'auto_recharge': True}):
+                stripe_preference.return_value = preference
+                guard = mock.Mock(side_effect=rejected)
+                with self.assertRaises(RuntimeError) as error:
+                    m.check_message_limit('app', config, model, False, before_auto_recharge=guard)
+                self.assertIs(rejected, error.exception)
+                guard.assert_called_once_with()
+            stripe_purchase.assert_not_called()
+            legacy_purchase.assert_not_called()
+
     def test_daily_quota_fuse_defaults_to_ten_percent_with_minimum_one(self):
         try:
             m = importlib.import_module('openai_service')

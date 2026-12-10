@@ -4121,7 +4121,7 @@ def _gift_allowance(app_id, key, gross, redis):
     return (lanying_gift_quota.billable_used(key, _gross_quota(redis, key), redis),
             (lanying_gift_quota.status(app_id)['remaining'] or 0) + lanying_message_credits.remaining(app_id))
 
-def _has_message_quota_remaining(redis, key, config, used, gift_remaining):
+def _has_message_quota_remaining(redis, key, config, used, gift_remaining, *, before_auto_recharge=None):
     # A positive balance permits this call even if its actual cost is larger.
     # Credits never become negative; uncovered usage stays in the normal ledger.
     purchased = redis.hincrby(key, 'message_count_quota_buy', 0)
@@ -4138,7 +4138,10 @@ def _has_message_quota_remaining(redis, key, config, used, gift_remaining):
         # This also allows recovery after adding balance without generating
         # further unpaid content or permanently disabling the App.
         import lanying_stripe_credits
-        if lanying_stripe_credits.preference(app_id) is not None:
+        stripe_billing = lanying_stripe_credits.preference(app_id) is not None
+        if before_auto_recharge is not None:
+            before_auto_recharge()
+        if stripe_billing:
             status = lanying_stripe_credits.notify_purchase(app_id)
             config['_credit_purchase_error'] = lanying_stripe_credits.purchase_error(status)
             # A timed-out notification may nevertheless have delivered credits.
@@ -4192,7 +4195,7 @@ def deduct_message_quota(app_id, config, quota, api_key_type, origin):
     else:
         logging.error(f"deduct_message_quota skip | app_id={app_id}, quota={quota}, api_key_type={api_key_type}, origin:{origin}")
 
-def check_message_limit(app_id, config, model_config, is_chat):
+def check_message_limit(app_id, config, model_config, is_chat, *, before_auto_recharge=None):
     import lanying_stripe_entitlements
     if lanying_stripe_entitlements.paused(config):
         return {'result': 'error', 'code': 'service_is_expired', 'msg': 'Subscription payment is incomplete.'}
@@ -4216,7 +4219,8 @@ def check_message_limit(app_id, config, model_config, is_chat):
         if daily_limit_res['result'] == 'error':
             return daily_limit_res
         api_key_type = model_config['api_key_type']
-        if _has_message_quota_remaining(redis, key, config, message_count_quota, gift_remaining):
+        if _has_message_quota_remaining(redis, key, config, message_count_quota, gift_remaining,
+                                        before_auto_recharge=before_auto_recharge):
             return {'result':'ok', 'api_key_type': api_key_type}
         else:
             if config.get('_credit_purchase_error'):

@@ -13,16 +13,22 @@ import subprocess
 import time
 import tempfile
 import uuid
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
 
 import requests
+from redis.exceptions import RedisError, WatchError
 
 import lanying_openai_compat
+import lanying_redis
 import lanying_token_budget
 from lanying_logging import omit_model_log_content
 
 PROMPT_VERSION = 'message-assist-v2'
 # Results cached under earlier eligibility rules may come from an unsupported adapter.
 MODEL_CAPABILITIES_VERSION = 2
+DEFAULT_USER_MONTHLY_QUOTA = 300
+QUOTA_TIME_ZONE = timezone(timedelta(hours=8))
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 LANGUAGES = os.getenv('LANYING_AI_ASSIST_LANGUAGES', 'zh-CN,zh-TW,en,ja,ko,fr,de,es,pt,it,ru,ar,hi,id,th,vi').split(',')
 MODELS = {
@@ -43,9 +49,15 @@ SYNTHESIS_VOICES = {
 
 
 class AssistError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, reason=None):
         self.code, self.message = code, message
+        self.reason = reason
         super().__init__(message)
+
+
+class UserQuotaBusy(AssistError):
+    def __init__(self):
+        super().__init__(429, '正在处理另一条 AI 请求，请稍后重试', 'user_quota_busy')
 
 
 def check_result(result):
@@ -54,8 +66,86 @@ def check_result(result):
         if code in ('service_is_expired', 'bad_product_id'):
             raise AssistError(11027, '智能消息服务未开通或已停用')
         if code in ('no_quota', 'quota_not_enough'):
-            raise AssistError(10027, '智能消息点数不足')
+            raise AssistError(10027, '智能消息点数不足', 'application_quota')
+        if code == 'daily_quota_fuse_limit_reached':
+            raise AssistError(10027, '当前应用今日智能消息点数已达上限，请明天再试或联系管理员', 'application_daily_quota')
         raise AssistError(10027, 'AI 服务暂不可用')
+
+
+@contextmanager
+def user_quota_admission(app, user, deadline):
+    redis = lanying_redis.get_redis_connection()
+    key = f'lanying:connector:message_assist:admission:{app}:{user}'
+    owner = uuid.uuid4().hex.encode('ascii')
+    wait_until = min(deadline, time.monotonic() + 1)
+    # The lease outlives the request budget (60s) and the existing 10s billing notification.
+    while not redis.set(key, owner, nx=True, ex=120):
+        wait = wait_until - time.monotonic()
+        if wait <= 0:
+            raise UserQuotaBusy()
+        time.sleep(min(0.05, wait))
+    try:
+        yield key, owner
+    finally:
+        try:
+            with redis.pipeline() as pipe:
+                pipe.watch(key)
+                if pipe.get(key) == owner:
+                    pipe.multi()
+                    pipe.delete(key)
+                    pipe.execute()
+        except WatchError:
+            pass  # The lease expired or another request now owns it.
+        except RedisError as error:
+            logging.warning('AI user quota admission release failed | error_type:%s', type(error).__name__)
+
+
+def check_user_monthly_quota(app, user, data, limit, *, lease, consume=False):
+    redis = lanying_redis.get_redis_connection()
+    lock_key, owner = lease
+    month = datetime.now(QUOTA_TIME_ZONE).strftime('%Y-%m')
+    key = f'lanying:connector:message_assist:monthly:{app}:{user}:{month}'
+    context = data.get('usage_context') or {}
+    operation = context.get('operation_id') or context.get('request_id') or data.get('call_id') or str(uuid.uuid4())
+    member = f"{context.get('source', 'app')}:{operation}"
+    receipt = f'lanying:connector:message_assist:operation:{app}:{user}:{member}'
+
+    def needs_count(store):
+        if store.exists(receipt) or store.sismember(key, member):
+            return False
+        if store.scard(key) >= limit:
+            raise AssistError(10027, '你的 AI 助手本月消息配额已用完，请联系管理员或下月再试', 'user_monthly_quota')
+        return True
+
+    def require_lease(store):
+        if store.get(lock_key) != owner:
+            raise UserQuotaBusy()
+
+    if not consume:
+        # Auto-recharge only needs to know whether the user is eligible. It does not reserve a slot.
+        if redis.scard(key) >= limit:
+            needs_count(redis)
+        require_lease(redis)
+        return
+
+    # The same operation may dispatch several models or retry on another Connector node.
+    with redis.pipeline() as pipe:
+        for _ in range(4):
+            try:
+                pipe.watch(key, receipt, lock_key)
+                require_lease(pipe)
+                if not needs_count(pipe):
+                    return
+                pipe.multi()
+                pipe.sadd(key, member)
+                pipe.expire(key, 32 * 86400)
+                # Preserve the original count if an active operation or its retry crosses midnight.
+                pipe.set(receipt, '1', ex=2 * 86400)
+                pipe.execute()
+                return
+            except WatchError:
+                continue
+    raise UserQuotaBusy()
 
 
 def service_config(app_id):
@@ -227,10 +317,10 @@ def get_model(app_id, kind, overrides=None, providers=None):
     return vendor, model, copy.deepcopy(config)
 
 
-def authorize_model(app, config, model_config, timeout, vendor_info=None):
+def authorize_model(app, config, model_config, timeout, vendor_info=None, before_auto_recharge=None):
     from services import openai_service as ai
     check_result(ai.check_message_deduct_failed(app, config))
-    check_result(ai.check_message_limit(app, config, model_config, False))
+    check_result(ai.check_message_limit(app, config, model_config, False, before_auto_recharge=before_auto_recharge))
     if vendor_info is None:
         auth = ai.get_preset_auth_info(config, model_config['vendor'], model_config)
     else:
@@ -425,7 +515,7 @@ def usage_metadata(data):
 
 
 @omit_model_log_content()
-def execute(data, expected_version=None):
+def execute(data, expected_version=None, user_monthly_quota=None):
     # Internal configuration lookup: no entitlement check, provider call or usage record.
     if data['tool'] == 'languages':
         return {'languages': LANGUAGES}
@@ -448,7 +538,6 @@ def execute(data, expected_version=None):
     if expected_version is not None and expected_version != configuration_version(overrides, providers):
         raise AssistError(10027, 'AI 模型设置已更新，请重试')
     metadata = usage_metadata(data)
-    timeout = max(1, min(60, int(data.get('timeout_seconds', 60))))
     for key in ('target_language', 'source_language'):
         if key in data and data[key] != 'auto' and data[key] not in LANGUAGES:
             raise AssistError(10002, '不支持该语言')
@@ -456,6 +545,34 @@ def execute(data, expected_version=None):
         raise AssistError(10002, '不支持该语言')
     kind = tool if tool in ('transcribe', 'synthesize') else ('vision' if tool == 'analyze_image' else 'chat')
     vendor, model, model_config = get_model(app, kind, overrides, providers)
+
+    def authorize(vendor_info=None):
+        with ExitStack() as admission:
+            lease = None
+
+            def lock_quota():
+                nonlocal lease
+                if lease is None:
+                    lease = admission.enter_context(user_quota_admission(app, user, deadline))
+                return lease
+
+            def check_before_auto_recharge():
+                current_lease = lock_quota()
+                remaining(deadline)
+                check_user_monthly_quota(app, user, data, user_monthly_quota, lease=current_lease)
+
+            auth = authorize_model(
+                app, config, model_config, remaining(deadline), vendor_info=vendor_info,
+                before_auto_recharge=check_before_auto_recharge if user_monthly_quota is not None else None,
+            )
+            if user_monthly_quota is not None:
+                current_lease = lock_quota()
+                remaining(deadline)
+                check_user_monthly_quota(app, user, data, user_monthly_quota, consume=True, lease=current_lease)
+            timeout = remaining(deadline)
+            auth.update(request_timeout_seconds=timeout, validation_timeout_seconds=timeout)
+            return auth
+
     if tool == 'transcribe':
         raw, _ = decode_media(data, 'audio')
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:
@@ -485,7 +602,7 @@ def execute(data, expected_version=None):
             quota = model_config['quota'] * count
             model_config['quota'] = config['quota_pre_check'] = quota
             config['speech_to_text_duration'] = seconds
-            auth = authorize_model(app, config, model_config, timeout)
+            auth = authorize()
             preset = {'model': model, 'response_format': 'verbose_json'}
             if data.get('source_language', 'auto') != 'auto': preset['language'] = data['source_language'].split('-')[0]
             with open(normalized, 'rb') as f:
@@ -503,7 +620,7 @@ def execute(data, expected_version=None):
         preset = {'model': model, 'input': data['text'], 'voice': data.get('voice', VOICE), 'response_format': 'mp3'}
         quota = ai.check_text_to_speech_quota(model_config, preset, usage_metadata=metadata)['quota']
         model_config['quota'] = config['quota_pre_check'] = quota
-        auth = authorize_model(app, config, model_config, timeout)
+        auth = authorize()
         raw = audio_request(auth, 'speech', remaining(deadline), json=preset)
         ai.add_message_statistic(app, config, preset, {'result': 'ok'}, model_config, usage_metadata=metadata)
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:
@@ -513,13 +630,11 @@ def execute(data, expected_version=None):
         return {'audio_base64': base64.b64encode(raw).decode(), 'mime_type': 'audio/mpeg',
                 'size_bytes': len(raw), 'duration_ms': round(duration * 1000), 'language': data['language']}
     vendor_info = providers.get(vendor)
-    auth = authorize_model(app, config, model_config, remaining(deadline), vendor_info=vendor_info)
     module = lanying_vendor.get_module(app, vendor, vendor_info=vendor_info) if vendor_info is not None else None
     preset = {'model': model, 'messages': prompt(data, user), 'stream': False, 'max_tokens': 4096}
     if tool == 'translate':
         preset = translation_preset(data, preset, model_config)
-        timeout = remaining(deadline)
-        auth.update(request_timeout_seconds=timeout, validation_timeout_seconds=timeout)
+    auth = authorize(vendor_info=vendor_info)
     prepare = lanying_vendor.prepare_chat(app, vendor, auth, preset, module=module)
     response = lanying_vendor.chat(app, vendor, prepare, preset, module=module, model_config=model_config)
     ai.add_message_statistic(app, config, preset, response, model_config, usage_metadata=metadata,
@@ -590,7 +705,7 @@ def validate_private_input(data):
         if field in data:
             text_length(data[field], 64)
     usage = data.get('usage_context', {})
-    if not isinstance(usage, dict) or usage.keys() - {'source', 'request_id', 'request_tool', 'convid', 'message_id'}:
+    if not isinstance(usage, dict) or usage.keys() - {'source', 'request_id', 'request_tool', 'convid', 'message_id', 'operation_id'}:
         invalid()
     for value in usage.values():
         text_length(value, 64)
@@ -656,9 +771,16 @@ def handle(request):
         else:
             data = request.get_json()
         version = request.headers.get('X-Lanying-AI-Config-Version')
-        return make_response({'code': 200, 'data': execute(data, version)})
+        quota_header = request.headers.get('X-Lanying-AI-User-Monthly-Quota')
+        if quota_header is not None and (not re.fullmatch(r'[1-9][0-9]{0,9}', quota_header) or int(quota_header) > 2147483647):
+            raise AssistError(10002, '请求参数无效')
+        quota = int(quota_header) if quota_header is not None else DEFAULT_USER_MONTHLY_QUOTA
+        return make_response({'code': 200, 'data': execute(data, version, user_monthly_quota=quota)})
     except AssistError as error:
-        return make_response({'code': error.code, 'message': error.message})
+        result = {'code': error.code, 'message': error.message}
+        if error.reason:
+            result['reason'] = error.reason
+        return make_response(result)
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         return make_response({'code': 10002, 'message': '请求参数无效'})
     except Exception as error:

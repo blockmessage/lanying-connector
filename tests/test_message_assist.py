@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import sys
+import time
 import types
 import unittest
 from unittest.mock import patch, MagicMock
@@ -589,6 +590,82 @@ class MessageAssistTest(unittest.TestCase):
                 assist.check_result({'result': 'error', 'code': reason})
             self.assertEqual(expected, e.exception.code)
 
+    def test_monthly_quota_counts_same_operation_once_across_model_calls(self):
+        from collections import defaultdict
+        from datetime import datetime
+        from redis.exceptions import WatchError
+
+        members = defaultdict(set)
+        receipts = set()
+        redis = MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.sismember.side_effect = lambda key, member: member in members[key]
+        pipe.scard.side_effect = lambda key: len(members[key])
+        pipe.exists.side_effect = lambda receipt: receipt in receipts
+        redis.sismember.side_effect = pipe.sismember.side_effect
+        redis.scard.side_effect = pipe.scard.side_effect
+        redis.exists.side_effect = pipe.exists.side_effect
+        lease = ('admission-key', b'owner')
+        redis.get.return_value = pipe.get.return_value = lease[1]
+        busy = True
+
+        def commit():
+            nonlocal busy
+            if busy:
+                busy = False
+                raise WatchError()
+            key, member = pipe.sadd.call_args.args
+            members[key].add(member)
+            receipts.add(pipe.set.call_args.args[0])
+
+        pipe.execute.side_effect = commit
+        with patch.object(assist.lanying_redis, 'get_redis_connection', return_value=redis), \
+             patch.object(assist, 'datetime') as clock:
+            clock.now.return_value = datetime(2026, 12, 10)
+            data = {'usage_context': {'operation_id': 'operation-1', 'source': 'app'}}
+            assist.check_user_monthly_quota('app', '16', data, 1, lease=lease)
+            redis.pipeline.assert_not_called()
+            assist.check_user_monthly_quota('app', '16', dict(data, call_id='translation'), 1, lease=lease, consume=True)
+            assist.check_user_monthly_quota('app', '16', data, 1, lease=lease)
+            assist.check_user_monthly_quota('app', '16', dict(data, call_id='speech'), 1, lease=lease, consume=True)
+            key = 'lanying:connector:message_assist:monthly:app:16:2026-12'
+            self.assertEqual({'app:operation-1'}, members[key])
+            self.assertEqual(2, pipe.execute.call_count)
+            second = {'usage_context': {'operation_id': 'operation-2', 'source': 'app'}}
+            for consume in (False, True):
+                with self.assertRaises(assist.AssistError) as error:
+                    assist.check_user_monthly_quota('app', '16', second, 1, lease=lease, consume=consume)
+                self.assertEqual('user_monthly_quota', error.exception.reason)
+            assist.check_user_monthly_quota('app', '32', second, 1, lease=lease, consume=True)
+            assist.check_user_monthly_quota('other-app', '16', second, 1, lease=lease, consume=True)
+            clock.now.return_value = datetime(2027, 1, 1)
+            assist.check_user_monthly_quota('app', '16', data, 1, lease=lease, consume=True)
+            assist.check_user_monthly_quota('app', '16', second, 1, lease=lease, consume=True)
+            self.assertEqual({'app:operation-2'}, members['lanying:connector:message_assist:monthly:app:16:2027-01'])
+
+    def test_busy_quota_admission_returns_a_distinct_429(self):
+        redis = MagicMock()
+        redis.set.return_value = False
+        with patch.object(assist.lanying_redis, 'get_redis_connection', return_value=redis):
+            with self.assertRaises(assist.UserQuotaBusy) as error:
+                with assist.user_quota_admission('app', '16', time.monotonic()):
+                    self.fail('a busy lease cannot be acquired')
+        self.assertEqual(429, error.exception.code)
+        self.assertEqual('user_quota_busy', error.exception.reason)
+        redis.pipeline.assert_not_called()
+
+    def test_expired_quota_admission_cannot_write_or_release_the_successors_lease(self):
+        redis = MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.get.return_value = b'new-owner'
+        with patch.object(assist.lanying_redis, 'get_redis_connection', return_value=redis):
+            with assist.user_quota_admission('app', '16', time.monotonic() + 1) as lease:
+                with self.assertRaises(assist.UserQuotaBusy) as error:
+                    assist.check_user_monthly_quota('app', '16', {'call_id': 'a'}, 1, lease=lease, consume=True)
+                self.assertEqual(429, error.exception.code)
+        pipe.sadd.assert_not_called()
+        pipe.delete.assert_not_called()
+
     def test_image_verified_and_svg_rejected(self):
         from PIL import Image
         out = io.BytesIO(); Image.new('RGB', (4, 4)).save(out, format='PNG')
@@ -610,7 +687,7 @@ class MessageAssistTest(unittest.TestCase):
     def test_model_success_statistics_called_once_and_no_tools_enabled(self):
         ai = types.ModuleType('services.openai_service')
         ai.check_message_deduct_failed = lambda *a: {'result': 'ok'}
-        ai.check_message_limit = lambda *a: {'result': 'ok'}
+        ai.check_message_limit = lambda *args, **kwargs: {'result': 'ok'}
         ai.get_preset_auth_info = lambda *a: {'api_key': 'test'}
         ai.add_message_statistic = MagicMock()
         vendor = types.ModuleType('lanying_vendor')
