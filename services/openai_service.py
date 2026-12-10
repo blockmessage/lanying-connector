@@ -560,6 +560,9 @@ def handle_request(request, request_type):
                 if path == '/v1/audio/speech':
                     logging.info(f"forward request: not stream response , got file response| status_code: {response.status_code}")
                     response_content = {}
+                elif path == '/v1/audio/transcriptions' and preset.get('response_format') in ('text', 'srt', 'vtt'):
+                    # The transcription quota is calculated from the uploaded audio duration.
+                    response_content = {}
                 else:
                     logging.info("forward request completed | status_code:%s", response.status_code)
                     response_content = json.loads(response.content)
@@ -730,8 +733,7 @@ def forward_request(app_id, request, auth_info, force_no_stream, request_type, f
             logging.info(f"forward form request start: app_id:{app_id}, url:{url}")
             response = requests.post(url, data=form_data, files=files, headers=headers)
             logging.info(f"forward form request finish: app_id:{app_id}, status_code: {response.status_code}")
-        stream = False
-        return (stream, response)
+        return (False, response, False)
 
 def check_authorization(request):
     try:
@@ -5442,13 +5444,20 @@ def speech_to_text(config, audio_filename):
         }
         if 'message_quota_trace_id' in config:
             headers['message-quota-trace-id'] = config['message_quota_trace_id']
-        files = {'file': ('audio.mp3', open(audio_filename, 'rb'))}
         url = global_lanying_connector_server + '/v1/audio/transcriptions'
-        response = requests.post(url, headers=headers, data=data, files=files)
-        if response.status_code == 200:
-            return {'result': 'ok', 'data': response.json()}
-        else:
+        with open(audio_filename, 'rb') as audio_file:
+            files = {'file': ('audio.mp3', audio_file)}
+            response = requests.post(url, headers=headers, data=data, files=files)
+        if response.status_code != 200:
             return {'result': 'error', 'message': 'bad_status_code', 'text': response.text}
+
+        payload = response.json()
+        if isinstance(payload, dict):
+            if payload.get('error') is not None:
+                return {'result': 'error', 'message': 'transcription_error', 'error': payload['error']}
+            if isinstance(payload.get('text'), str):
+                return {'result': 'ok', 'data': payload}
+        return {'result': 'error', 'message': 'invalid_transcription_response'}
     except Exception as e:
         logging.exception(e)
         return {'result': 'error', 'message': 'exception'}

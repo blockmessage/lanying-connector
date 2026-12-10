@@ -7,6 +7,8 @@ import time
 import types
 import unittest
 from contextlib import ExitStack
+from io import BytesIO
+from tempfile import TemporaryDirectory
 from unittest import mock
 from pathlib import Path
 from flask import Flask
@@ -2405,6 +2407,92 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         load_functions('lanying_connector.py', {'rewritten_openai_headers', 'openai_request'}, ns)
         app.add_url_rule('/v1/chat/completions', view_func=ns['openai_request'], methods=['POST'])
         return app.test_client()
+
+    def test_audio_transcription_multipart_preserves_format_and_bills_success(self):
+        from flask import Response, request
+        from requests import Response as UpstreamResponse
+        from test_embedding_submission import load_functions
+
+        m = importlib.import_module('openai_service')
+        app = Flask(__name__)
+        namespace = dict(app=app, Response=Response, request=request, logging=logging,
+                         get_service_module=lambda _: m)
+        load_functions('lanying_connector.py', {'openai_form_request'}, namespace)
+        app.add_url_rule('/v1/audio/transcriptions', view_func=namespace['openai_form_request'], methods=['POST'])
+        client = app.test_client()
+        cases = (
+            ('json', 200, 'application/json', b'{"text":"hello"}'),
+            ('verbose_json', 200, 'application/json', b'{"text":"hello","duration":2}'),
+            ('text', 200, 'text/plain; charset=utf-8', '你好\n'.encode()),
+            ('srt', 200, 'application/x-subrip', b'1\r\n00:00:00,000 --> 00:00:01,000\r\nhello\r\n'),
+            ('vtt', 200, 'text/vtt', b'WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n'),
+            ('text', 429, 'application/json', b'{"error":{"message":"Rate limited"}}'),
+        )
+
+        with TemporaryDirectory() as directory, ExitStack() as stack:
+            path = Path(directory) / 'audio.mp3'
+            path.write_bytes(b'audio')
+            self._mock_api_chat_access(stack, m, 'openai')
+            for name in ('chat', 'embedding', 'image'):
+                stack.enter_context(mock.patch.object(m.lanying_vendor, f'get_{name}_model_config',
+                                                      return_value=None, create=True))
+            stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_speech_to_text_model_config',
+                return_value={'vendor': 'openai', 'type': 'speech_to_text', 'api_key_type': 'share'}, create=True))
+            stack.enter_context(mock.patch.object(m, 'check_speech_to_text_quota',
+                return_value={'result': 'ok', 'quota': 2.25, 'duration': 61, 'file_info': {
+                    'filename': path.name, 'path': path, 'mimetype': 'audio/mpeg'}}))
+            stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection',
+                                                  return_value=object(), create=True))
+            stack.enter_context(mock.patch.object(m, 'add_quota_used_statistic'))
+            stack.enter_context(mock.patch.object(m, 'maybe_trace_message_quota_usage'))
+
+            for response_format, status_code, content_type, body in cases:
+                with self.subTest(response_format=response_format, status_code=status_code), ExitStack() as call:
+                    upstream = UpstreamResponse()
+                    upstream.status_code = status_code
+                    upstream.headers['Content-Type'] = content_type
+                    upstream._content = body
+                    post = call.enter_context(mock.patch.object(m.requests, 'post', return_value=upstream))
+                    statistics = call.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+                    usage_log = call.enter_context(mock.patch.object(m, 'add_message_quota_usage_log'))
+
+                    response = client.post('/v1/audio/transcriptions', data={
+                        'model': 'whisper-1', 'response_format': response_format, 'file': (BytesIO(b'audio'), path.name),
+                    })
+
+                    post.assert_called_once()
+                    self.assertEqual(response_format, post.call_args.kwargs['data']['response_format'])
+                    self.assertEqual(status_code, response.status_code)
+                    self.assertEqual(content_type, response.content_type)
+                    self.assertEqual(body, response.data)
+                    if status_code == 200:
+                        statistics.assert_called_once()
+                        self.assertEqual(2.25, statistics.call_args.args[3])
+                        self.assertEqual({'speech_to_text_message_count': 1}, statistics.call_args.args[5])
+                        usage_log.assert_called_once()
+                        self.assertEqual(2.25, usage_log.call_args.args[0]['quota'])
+                        self.assertEqual(61, usage_log.call_args.args[0]['extra_metadata']['speech_to_text_duration'])
+                    else:
+                        statistics.assert_not_called()
+                        usage_log.assert_not_called()
+
+    def test_speech_to_text_checks_json_before_reporting_success(self):
+        m = importlib.import_module('openai_service')
+        error = {'code': 500, 'message': 'Internal Server Error', 'type': 'internal_server_error'}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'audio.mp3'
+            path.write_bytes(b'audio')
+            config = {'access_token': 'offline', 'audio_to_text_model': 'whisper-1'}
+            for payload, expected in (
+                ({'text': 'hello'}, {'result': 'ok', 'data': {'text': 'hello'}}),
+                ({'error': error}, {'result': 'error', 'message': 'transcription_error', 'error': error}),
+                ({}, {'result': 'error', 'message': 'invalid_transcription_response'}),
+            ):
+                with self.subTest(payload=payload):
+                    upstream = mock.Mock(status_code=200)
+                    upstream.json.return_value = payload
+                    with mock.patch.object(m.requests, 'post', return_value=upstream):
+                        self.assertEqual(expected, m.speech_to_text(config, path))
 
     def test_nonstream_returned_usage_matches_ledger_for_all_choices(self):
         from requests import Response as UpstreamResponse
