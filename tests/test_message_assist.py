@@ -409,6 +409,41 @@ class MessageAssistTest(unittest.TestCase):
         self.assertIs(module, ai.add_message_statistic.call_args.kwargs['provider_module'])
         self.assertEqual('done', result['text'])
 
+    def test_default_chat_and_vision_model_use_minimal_reasoning(self):
+        import lanying_config
+        import lanying_vendor as vendor
+        import lanying_vendor_openai as openai
+
+        ai = MagicMock()
+        requests = (
+            ('translate', {'text': '天气怎么样'}, {'text': 'How is the weather?'}),
+            ('reply', {'context': []}, {'text': 'Hello!'}),
+            ('summarize_unread', {'messages': []}, {'summary': 'Summary', 'key_points': [], 'todos': []}),
+            ('analyze_image', {}, {'text': 'A picture'}),
+        )
+        with patch.dict(sys.modules, {'services': types.SimpleNamespace(openai_service=ai)}), \
+             patch.dict(assist.MODELS, {'chat': 'gpt-5-mini', 'vision': 'gpt-5-mini'}), \
+             patch.object(lanying_config, 'get_message_assist_models', return_value={}) as overrides, \
+             patch.object(assist, 'service_config', return_value={}), \
+             patch.object(assist, 'authorize_model', return_value={}), \
+             patch.object(assist, 'decode_media', return_value=(b'image', 'image/png')), \
+             patch.object(vendor, 'prepare_chat'), patch.object(vendor, 'chat') as chat:
+            for tool, fields, answer in requests:
+                with self.subTest(tool=tool):
+                    chat.return_value = {'result': 'ok', 'reply': json.dumps(answer)}
+                    assist.execute(dict(fields, tool=tool, app_id='app-A', user_id='16', target_language='en'))
+                    preset = openai.format_preset(chat.call_args.args[3], chat.call_args.kwargs['model_config'])
+                    self.assertEqual('gpt-5-mini', preset['model'])
+                    self.assertEqual('minimal', preset['reasoning_effort'])
+
+            overrides.return_value = {'chat': {'vendor': 'openai', 'model': 'gpt-5.4-mini'}}
+            chat.return_value = {'result': 'ok', 'reply': '{"text":"Hello"}'}
+            assist.execute({'tool': 'translate', 'app_id': 'app-A', 'user_id': '16',
+                            'text': '你好', 'target_language': 'en'})
+            preset = openai.format_preset(chat.call_args.args[3], chat.call_args.kwargs['model_config'])
+            self.assertEqual('gpt-5.4-mini', preset['model'])
+            self.assertNotIn('reasoning_effort', preset)
+
     def test_no_prompt_identity_in_shared_translation(self):
         data = {'tool': 'translate', 'text': 'hi', 'target_language': 'en'}
         self.assertEqual(assist.prompt(data, '16'), assist.prompt(data, '32'))
