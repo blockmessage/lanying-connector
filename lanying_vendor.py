@@ -838,7 +838,8 @@ def fetch_vendor_remote_models(vendor_setting):
 
 
 def _sanitize_model_config(new_config):
-    for field in ['url', 'endpoint', 'input_price', 'output_price', 'currency']:
+    # A provider-specific request default must not follow a model template to a custom endpoint.
+    for field in ['url', 'endpoint', 'input_price', 'output_price', 'currency', 'message_assist_reasoning_effort']:
         if field in new_config:
             del new_config[field]
     return new_config

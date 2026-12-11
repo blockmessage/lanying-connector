@@ -141,7 +141,8 @@ def model_configs():
             is_default=True,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='minimal'
         ),
         _priced_chat_model_config(
             'gpt-5.4-mini',
@@ -152,7 +153,8 @@ def model_configs():
             128000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='none'
         ),
         _priced_chat_model_config(
             'gpt-5.4',
@@ -163,7 +165,8 @@ def model_configs():
             128000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='none'
         ),
         _priced_chat_model_config(
             'gpt-4.1-mini',
@@ -184,7 +187,8 @@ def model_configs():
             128000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='minimal'
         ),
         _priced_chat_model_config(
             'gpt-5.2',
@@ -195,7 +199,8 @@ def model_configs():
             128000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='none'
         ),
         _priced_chat_model_config(
             'gpt-4.1',
@@ -216,7 +221,8 @@ def model_configs():
             100000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='low'
         ),
         _priced_chat_model_config(
             'gpt-4o-mini',
@@ -237,7 +243,8 @@ def model_configs():
             128000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='none'
         ),
         _priced_chat_model_config(
             'gpt-5.4-nano',
@@ -248,7 +255,8 @@ def model_configs():
             128000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='none'
         ),
         _priced_chat_model_config(
             'gpt-5-nano',
@@ -259,7 +267,8 @@ def model_configs():
             128000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='minimal'
         ),
         _priced_chat_model_config(
             'gpt-4.1-nano',
@@ -280,7 +289,8 @@ def model_configs():
             100000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='low'
         ),
         _priced_chat_model_config(
             'gpt-3.5-turbo',
@@ -310,7 +320,8 @@ def model_configs():
             100000,
             support_vision=True,
             function_call=True,
-            reasoning=True
+            reasoning=True,
+            message_assist_reasoning_effort='low'
         ),
         _priced_chat_model_config(
             'gpt-4-turbo',

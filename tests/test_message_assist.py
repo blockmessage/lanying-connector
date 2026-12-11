@@ -382,7 +382,8 @@ class MessageAssistTest(unittest.TestCase):
         provider_id = 'custom_vendor_test'
         original = {'vendor_type': 'openai', 'name': 'Example', 'config_version': 2, 'update_time': 1,
                     'api_key': 'test-key', 'api_endpoint': 'https://old.example',
-                    'model_config': [{'service': 'chatgpt', 'model': 'custom-text', 'source': 'custom', 'enabled': True}]}
+                    'model_config': [{'service': 'chatgpt', 'model': 'custom-text', 'source': 'custom', 'enabled': True,
+                                      'extra_params': [{'key': 'message_assist_reasoning_effort', 'value': 'low'}]}]}
         changed = dict(original, update_time=2, api_endpoint='https://new.example')
         choice = {'vendor': provider_id, 'model': 'custom-text'}
         overrides = {'chat': choice, 'vision': choice}
@@ -405,11 +406,12 @@ class MessageAssistTest(unittest.TestCase):
         lookup.assert_called_once_with('app-A', provider_id)
         self.assertEqual('https://old.example', prepare.call_args.args[0]['api_endpoint'])
         self.assertEqual('custom-text', chat.call_args.args[2]['model'])
+        self.assertNotIn('reasoning_effort', chat.call_args.args[2])
         self.assertIs(chat.call_args.args[2], ai.add_message_statistic.call_args.args[4])
         self.assertIs(module, ai.add_message_statistic.call_args.kwargs['provider_module'])
         self.assertEqual('done', result['text'])
 
-    def test_default_chat_and_vision_model_use_minimal_reasoning(self):
+    def test_message_assist_sends_the_configured_openai_reasoning_effort(self):
         import lanying_config
         import lanying_vendor as vendor
         import lanying_vendor_openai as openai
@@ -420,6 +422,13 @@ class MessageAssistTest(unittest.TestCase):
             ('reply', {'context': []}, {'text': 'Hello!'}),
             ('summarize_unread', {'messages': []}, {'summary': 'Summary', 'key_points': [], 'todos': []}),
             ('analyze_image', {}, {'text': 'A picture'}),
+        )
+        options = (
+            ('gpt-5', 'minimal'), ('gpt-5-nano', 'minimal'),
+            ('gpt-5.1', 'none'), ('gpt-5.2', 'none'),
+            ('gpt-5.4', 'none'), ('gpt-5.4-mini', 'none'), ('gpt-5.4-nano', 'none'),
+            ('o1', 'low'), ('o3', 'low'), ('o4-mini', 'low'),
+            ('gpt-4.1-mini', None),
         )
         with patch.dict(sys.modules, {'services': types.SimpleNamespace(openai_service=ai)}), \
              patch.dict(assist.MODELS, {'chat': 'gpt-5-mini', 'vision': 'gpt-5-mini'}), \
@@ -436,13 +445,34 @@ class MessageAssistTest(unittest.TestCase):
                     self.assertEqual('gpt-5-mini', preset['model'])
                     self.assertEqual('minimal', preset['reasoning_effort'])
 
-            overrides.return_value = {'chat': {'vendor': 'openai', 'model': 'gpt-5.4-mini'}}
             chat.return_value = {'result': 'ok', 'reply': '{"text":"Hello"}'}
-            assist.execute({'tool': 'translate', 'app_id': 'app-A', 'user_id': '16',
-                            'text': '你好', 'target_language': 'en'})
-            preset = openai.format_preset(chat.call_args.args[3], chat.call_args.kwargs['model_config'])
-            self.assertEqual('gpt-5.4-mini', preset['model'])
-            self.assertNotIn('reasoning_effort', preset)
+            for model, effort in options:
+                with self.subTest(model=model):
+                    overrides.return_value = {'chat': {'vendor': 'openai', 'model': model}}
+                    assist.execute({'tool': 'translate', 'app_id': 'app-A', 'user_id': '16',
+                                    'text': '你好', 'target_language': 'en'})
+                    preset = chat.call_args.args[3]
+                    config = chat.call_args.kwargs['model_config']
+                    outgoing = openai.format_preset(preset, config)
+                    self.assertEqual(model, outgoing['model'])
+                    if effort is None:
+                        self.assertNotIn('reasoning_effort', preset)
+                        self.assertNotIn('reasoning_effort', outgoing)
+                    else:
+                        self.assertEqual(effort, outgoing['reasoning_effort'])
+                        self.assertNotIn('reasoning_effort', openai.format_preset({'model': model}, config))
+
+    def test_custom_openai_endpoints_do_not_inherit_catalog_reasoning_effort(self):
+        provider = 'custom_vendor_test'
+        for model, source in (('gpt-5-mini', 'catalog'), ('gpt-5-custom', 'custom')):
+            with self.subTest(model=model):
+                profile = {'vendor_type': 'openai', 'name': 'Example', 'config_version': 2,
+                           'api_endpoint': 'https://custom.example', 'model_config': [
+                               {'service': 'chatgpt', 'model': model, 'source': source, 'enabled': True}
+                           ]}
+                overrides = {'chat': {'vendor': provider, 'model': model}}
+                _, _, config = assist.get_model('app-A', 'chat', overrides, {provider: profile})
+                self.assertNotIn('message_assist_reasoning_effort', config)
 
     def test_no_prompt_identity_in_shared_translation(self):
         data = {'tool': 'translate', 'text': 'hi', 'target_language': 'en'}

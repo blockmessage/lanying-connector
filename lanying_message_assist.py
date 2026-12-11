@@ -632,8 +632,9 @@ def execute(data, expected_version=None, user_monthly_quota=None):
     vendor_info = providers.get(vendor)
     module = lanying_vendor.get_module(app, vendor, vendor_info=vendor_info) if vendor_info is not None else None
     preset = {'model': model, 'messages': prompt(data, user), 'stream': False, 'max_tokens': 4096}
-    if (vendor, model) == ('openai', 'gpt-5-mini'):
-        preset['reasoning_effort'] = 'minimal'
+    reasoning_effort = model_config.get('message_assist_reasoning_effort')
+    if vendor == 'openai' and reasoning_effort is not None:
+        preset['reasoning_effort'] = reasoning_effort
     if tool == 'translate':
         preset = translation_preset(data, preset, model_config)
     auth = authorize(vendor_info=vendor_info)
