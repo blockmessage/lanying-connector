@@ -544,25 +544,47 @@ class MessageAssistTest(unittest.TestCase):
                 '製品は月払いで、月ごとに仕様を調整できます。専門サービスは年次で更新します。'
                 '蓝莺IMコンソールのアカウントを教えてください。音声と映像を含む１，０００人分の価格を確認します。')
 
-    def test_quote_probe_rejects_missing_details_and_copied_chinese(self):
+    def verify_quote(self, body):
         import check_quote_translation as probe
 
-        def verify(body):
-            return probe.verify({'target_language': 'ja', 'source_language': 'zh-CN',
-                                 'text': body + '\n\n詳しくはこちら：' + ', '.join(probe.LINKS)})
+        return probe.verify({'target_language': 'ja', 'source_language': 'zh-CN',
+                             'text': body + '\n\n詳しくはこちら：' + ', '.join(probe.LINKS)})
 
-        self.assertFalse(verify(self.quote_ja))
-        self.assertTrue(verify(''))
+    def test_quote_probe_rejects_missing_details_and_copied_chinese(self):
+        self.assertFalse(self.verify_quote(self.quote_ja))
+        self.assertTrue(self.verify_quote(''))
         for omitted in ('金額はコンソールの表示が基準です。', 'こちらでは直接お見積もりできません。',
                         '初年度の導入', 'プロフェッショナルサービス', '製品は月払いで、',
                         '月ごとに仕様を調整できます。', '専門サービスは年次で更新します。',
                         '月ごとに', '蓝莺IM', 'アカウント', '映像', '１，０００人分', '価格を確認'):
             with self.subTest(omitted=omitted):
-                self.assertTrue(verify(self.quote_ja.replace(omitted, '')))
+                self.assertTrue(self.verify_quote(self.quote_ja.replace(omitted, '')))
         # The rest of the quote is translated and contains every pricing detail.
         for clause in ('我这里无法直接报价。', '请提供您的 蓝莺IM 控制台账号', '专业服务按年续费。', '点击了解'):
             with self.subTest(copied=clause):
-                self.assertIn('untranslated Chinese', verify(self.quote_ja + clause))
+                self.assertIn('untranslated Chinese', self.verify_quote(self.quote_ja + clause))
+
+    def test_quote_probe_distinguishes_price_basis_and_service_renewal(self):
+        joined = self.quote_ja.replace('アカウントを教えてください。', 'アカウントを教えていただければ、')
+        self.assertFalse(self.verify_quote(joined))
+        self.assertFalse(self.verify_quote(joined.replace('金額はコンソールの表示が基準です。', '正確な金額は管理画面で料金をご確認ください。')))
+        self.assertIn('price in console', self.verify_quote(joined.replace('金額はコンソールの表示が基準です。', '')))
+        for other in ('製品は年次で更新します。', '年額プランもあります。'):
+            with self.subTest(other=other):
+                self.assertIn('annual renewal', self.verify_quote(self.quote_ja.replace('専門サービスは年次で更新します。', other)))
+        merged = self.quote_ja.replace('を含みます。', 'を含み、製品は年次で更新します。')
+        self.assertIn('annual renewal', self.verify_quote(merged.replace('専門サービスは年次で更新します。', '')))
+
+    def test_quote_probe_allows_pricing_scope_and_follow_up_in_adjacent_sentences(self):
+        scope = '対象は音声と映像を含む１，０００人分です。'
+        lookup = '具体的な価格はこちらでお調べします。'
+        original = '音声と映像を含む１，０００人分の価格を確認します。'
+        for follow_up in (scope + lookup, lookup + scope, scope + 'お調べの上、具体的な金額をご連絡します。'):
+            with self.subTest(follow_up=follow_up):
+                self.assertFalse(self.verify_quote(self.quote_ja.replace(original, follow_up)))
+        for incomplete in (scope, lookup, scope + '担当者が対応します。' + lookup):
+            with self.subTest(incomplete=incomplete):
+                self.assertIn('quote for 1000 users', self.verify_quote(self.quote_ja.replace(original, incomplete)))
 
     def test_quote_probe_checks_rendered_labels_and_targets(self):
         import check_quote_translation as probe

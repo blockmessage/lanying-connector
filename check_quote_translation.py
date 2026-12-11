@@ -27,9 +27,13 @@ SAMPLE_CONTEXT = [{'message_id': '1', 'sender_id': '1', 'type': 'text',
 RENDER = mistune.create_markdown(escape=True)
 # These checks apply only to this fixed quote. Allow alternatives to one reference translation.
 PRICE = r'料金|金額|価格|費用|見積|値段'
+CONSOLE = r'(?:コンソール|管理画面|コントロールパネル|ダッシュボード)'
+SERVICE = r'(?:プロフェッショナルサービス|専門サービス|技術支援|(?:技術|専門)?サポート)'
+LOOKUP = r'確認|調べ|知らせ|案内|調査|見積|お伝え'
 QUOTE_DETAILS = {
-    'price in console': (PRICE, r'コンソール|管理画面|コントロールパネル|ダッシュボード',
-                         r'基準|表示|記載|準[じ拠]|参照|確認|ご覧|掲載|優先|従|最終|正確|適用'),
+    'price in console': (PRICE, CONSOLE + r'(?:上|内)?(?:での|にて|[のにでをがは])?'
+                         rf'(?:(?:実際の|具体的な|正確な)?(?:{PRICE})[がはをに])?(?:ご|お)?'
+                         r'(?:表示|記載|表記|掲載|参照|確認|覧|基準|準[じ拠]|優先|従|適用)'),
     'no direct quote': (r'(見積|提示|案内|伝え|答え|回答|お出し|お出せ|出す|出せ).{0,20}(ません|できない|かね|難し|不可)',),
     'private cloud enterprise edition': (r'プライベートクラウド|専用クラウド|私有クラウド|オンプレミス',
                                         r'企業|法人|エンタープライズ'),
@@ -38,12 +42,12 @@ QUOTE_DETAILS = {
                                                  r'プロフェッショナル|専門|技術支援|サポート', r'含|込み|付[きく]|付属'),
     'monthly billing': (r'月払|月額|月.{0,6}(支払|払[いう]|課金|請求)|(?:支払|課金|請求).{0,6}月',),
     'monthly specification changes': (r'毎月|月(?:ごと|毎|々|次|単位|別)', r'仕様|スペック|構成|規格|プラン', r'調整|変更|見直'),
-    'annual renewal': (r'年払|年額|年契約|年.{0,8}(更新|継続|支払|課金)|更新.{0,8}年',),
+    'annual renewal': (SERVICE + r'(?:の?(?:料金|契約|利用料|料))?(?:について)?[のはがをも]*'
+                       r'(?:年払|(?:毎|[1一])?年.{0,8}(?:更新|継続|支払|課金)|更新.{0,8}年)',),
     'console account': (r'蓝莺|藍[鶯鴬]|(?i:lanying)|ランイン', r'アカウント|ログインID|ユーザー?ID'),
-    'quote for 1000 users with audio and video': (r'(1000|[1一]?千)(人|名|ユーザ|アカウント)',
-                                                 r'音声|オーディオ|通話', r'映像|ビデオ|動画',
-                                                 PRICE, r'確認|調べ|知らせ|案内|調査|見積'),
 }
+QUOTE_FOLLOW_UP = (r'(1000|[1一]?千)(人|名|ユーザ|アカウント)', r'音声|オーディオ|通話', r'映像|ビデオ|動画',
+                   rf'(?:{PRICE})[^。]*(?:{LOOKUP})|(?:{LOOKUP})[^。]*(?:{PRICE})')
 
 
 def verify(data):
@@ -67,6 +71,10 @@ def verify(data):
             return f'untranslated Chinese: {clause}'
     missing = [detail for detail, patterns in QUOTE_DETAILS.items()
                if not any(all(re.search(p, sentence) for p in patterns) for sentence in sentences)]
+    # The scope and the offer to check its price may be in two adjacent sentences.
+    pairs = ('。'.join(sentences[i:i + 2]) for i in range(len(sentences)))
+    if not any(all(re.search(p, pair) for p in QUOTE_FOLLOW_UP) for pair in pairs):
+        missing.append('quote for 1000 users with audio and video')
     if missing:
         return 'missing quote details: ' + ', '.join(missing)
     return ''
