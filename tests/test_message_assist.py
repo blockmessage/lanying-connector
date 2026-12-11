@@ -527,6 +527,15 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertIn('Convert between scripts when needed.', system['content'])
                 self.assertTrue(system['content'].endswith(f'Write in language {language}.'))
 
+    def test_translation_prompt_preserves_markdown_link_destinations(self):
+        source = 'See [the guide][guide] and [FAQ](https://example.invalid/faq).\n\n[guide]: https://example.invalid/guide'
+        system, user = assist.prompt({'tool': 'translate', 'text': source, 'target_language': 'zh-CN'}, '16')
+        self.assertEqual(source, json.loads(user['content'])['text'])
+        self.assertIn('Preserve Markdown formatting inside the translated text', system['content'])
+        self.assertIn('Keep inline links and reference-style links', system['content'])
+        self.assertIn('keep URLs, reference identifiers, and reference definitions', system['content'])
+        self.assertIn('original Markdown brackets and ASCII colon', system['content'])
+
     def test_long_translation_budget_grows_with_input_and_respects_output_limit(self):
         import lanying_vendor_openai as openai
 
