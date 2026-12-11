@@ -80,7 +80,6 @@ marshmallow==3.19.0
 marshmallow-enum==1.5.1
 matplotlib==3.7.1
 minio==7.1.15
-mistune==3.4.0
 multidict==6.0.4
 mypy-extensions==1.0.0
 numexpr==2.8.4

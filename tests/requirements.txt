@@ -1,0 +1,2 @@
+# Markdown link validation in check_quote_translation.py
+mistune==3.4.0

@@ -161,12 +161,15 @@ python3 scripts/summarize_gray_reports.py --latest 5 --output scripts/reports/gr
 
 ### 回归命令清单
 
+报价实测脚本用 Mistune 校验译文里的 Markdown 链接。在已有 Connector 测试容器中运行脚本前，执行一次 `python -m pip install 'mistune==3.4.0'`。从源码运行报价回归时，使用下面的测试依赖清单。
+
 ```bash
 # 1) 协议转换与桥接单测
 python3 -m unittest tests/test_openai_compat.py
 python3 -m unittest tests/test_vendor_protocol_contract.py
 
 # 2) 全量 tests 目录回归
+python3 -m pip install -r tests/requirements.txt
 python3 -m unittest discover -s tests -p 'test_*.py'
 
 # 3) 关键文件语法检查
