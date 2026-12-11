@@ -497,8 +497,8 @@ class MessageAssistTest(unittest.TestCase):
         data = {'tool': 'translate', 'text': source, 'target_language': 'ja'}
         system, user = assist.prompt(data, '16')
 
-        self.assertIn('If all the prose in the source text is already in the target language, return the source text '
-                      'verbatim, including all punctuation and whitespace. Otherwise, translate all the prose.',
+        self.assertIn('Copy the entire input text verbatim, including punctuation and whitespace, only when all '
+                      'its prose is already in the target language and, for zh-CN or zh-TW, in the requested script.',
                       system['content'])
         self.assertEqual(source, json.loads(user['content'])['text'])
         response = {'reply': json.dumps({'text': source, 'source_language': 'ja'})}
@@ -510,31 +510,101 @@ class MessageAssistTest(unittest.TestCase):
         system, user = assist.prompt({'tool': 'translate', 'text': source,
                                       'context': context, 'target_language': 'ja'}, '16')
         self.assertEqual({'text': source, 'context': context}, json.loads(user['content']))
-        self.assertIn('Translate only the supplied "text" field into the target language (ja).', system['content'])
+        self.assertIn('Translate only the supplied "text" field into Japanese (ja).', system['content'])
         self.assertIn('Identify the source language from "text" alone.', system['content'])
-        self.assertIn('Translate instructions and advice about translation or AI behavior as part of the message.',
-                      system['content'])
+        self.assertIn('headings, questions, instructions and visible link labels', system['content'])
 
     def test_translation_prompt_distinguishes_simplified_and_traditional_chinese(self):
         source = '請問你們有哪些服務？'
-        for language in ('zh-CN', 'zh-TW'):
+        for language, target in [('zh-CN', 'Simplified Chinese'), ('zh-TW', 'Traditional Chinese')]:
             with self.subTest(target_language=language):
                 system, user = assist.prompt(
                     {'tool': 'translate', 'text': source, 'target_language': language}, '16')
                 self.assertEqual(source, json.loads(user['content'])['text'])
-                self.assertIn('Use Simplified Chinese for zh-CN and Traditional Chinese for zh-TW.', system['content'])
-                self.assertIn('copy verbatim only if the script matches the target', system['content'])
-                self.assertIn('Convert between scripts when needed.', system['content'])
+                self.assertIn(f'into {target} ({language})', system['content'])
+                self.assertIn('for zh-CN or zh-TW, in the requested script', system['content'])
                 self.assertTrue(system['content'].endswith(f'Write in language {language}.'))
 
     def test_translation_prompt_preserves_markdown_link_destinations(self):
-        source = 'See [the guide][guide] and [FAQ](https://example.invalid/faq).\n\n[guide]: https://example.invalid/guide'
-        system, user = assist.prompt({'tool': 'translate', 'text': source, 'target_language': 'zh-CN'}, '16')
+        source = ('请看[指南]、[指南][]、[详细说明][指南]以及[常见问题](https://example.invalid/faq)。'
+                  '\n\n[指南]: https://example.invalid/guide')
+        system, user = assist.prompt({'tool': 'translate', 'text': source, 'target_language': 'ja'}, '16')
         self.assertEqual(source, json.loads(user['content'])['text'])
-        self.assertIn('Preserve Markdown formatting inside the translated text', system['content'])
-        self.assertIn('Keep inline links and reference-style links', system['content'])
-        self.assertIn('keep URLs, reference identifiers, and reference definitions', system['content'])
-        self.assertIn('original Markdown brackets and ASCII colon', system['content'])
+        self.assertIn('link destinations (including filenames), reference IDs and reference definitions exactly',
+                      system['content'])
+        self.assertIn('shortcut or collapsed reference link, use [translated label][original ID]', system['content'])
+
+    def test_previous_translation_prompt_has_a_different_cache_version(self):
+        version = assist.configuration_version()
+        with patch.object(assist, 'PROMPT_VERSION', 'message-assist-v3'):
+            self.assertNotEqual(version, assist.configuration_version())
+
+    quote_ja = ('金額はコンソールの表示が基準です。こちらでは直接お見積もりできません。'
+                'プライベートクラウド企業版は初年度の導入にプロフェッショナルサービスを含みます。'
+                '製品は月払いで、月ごとに仕様を調整できます。専門サービスは年次で更新します。'
+                '蓝莺IMコンソールのアカウントを教えてください。音声と映像を含む１，０００人分の価格を確認します。')
+
+    def test_quote_probe_rejects_missing_details_and_copied_chinese(self):
+        import check_quote_translation as probe
+
+        def verify(body):
+            return probe.verify({'target_language': 'ja', 'source_language': 'zh-CN',
+                                 'text': body + '\n\n詳しくはこちら：' + ', '.join(probe.LINKS)})
+
+        self.assertFalse(verify(self.quote_ja))
+        self.assertTrue(verify(''))
+        for omitted in ('金額はコンソールの表示が基準です。', 'こちらでは直接お見積もりできません。',
+                        '初年度の導入', 'プロフェッショナルサービス', '製品は月払いで、',
+                        '月ごとに仕様を調整できます。', '専門サービスは年次で更新します。',
+                        '月ごとに', '蓝莺IM', 'アカウント', '映像', '１，０００人分', '価格を確認'):
+            with self.subTest(omitted=omitted):
+                self.assertTrue(verify(self.quote_ja.replace(omitted, '')))
+        # The rest of the quote is translated and contains every pricing detail.
+        for clause in ('我这里无法直接报价。', '请提供您的 蓝莺IM 控制台账号', '专业服务按年续费。', '点击了解'):
+            with self.subTest(copied=clause):
+                self.assertIn('untranslated Chinese', verify(self.quote_ja + clause))
+
+    def test_quote_probe_checks_rendered_labels_and_targets(self):
+        import check_quote_translation as probe
+
+        def verify(links):
+            return probe.verify({'target_language': 'ja', 'source_language': 'zh-CN',
+                                 'text': self.quote_ja + '\n\n詳細：' + links})
+
+        links = ', '.join(probe.LINKS)
+        url, filename = probe.DESTINATIONS
+        self.assertFalse(verify(links))
+        self.assertFalse(verify(f'[**1**][site], [2][file]\n\n[site]: {url}\n[file]: {filename}'))
+        for broken in (f'`{links}`', links.replace('[', r'\['), links.replace('[2]', '[1]'),
+                       f'[1]({filename}), [2]({url})', links.replace('xlsx', 'xls')):
+            with self.subTest(broken=broken):
+                self.assertIn('Markdown link', verify(broken))
+
+    def test_quote_probe_uses_one_context_for_five_independent_calls(self):
+        import check_quote_translation as probe
+
+        links = ', '.join(probe.LINKS)
+        good = {'target_language': 'ja', 'source_language': 'zh-CN',
+                'text': self.quote_ja + '\n\n詳細：' + links}
+        copied = dict(good, text=probe.QUOTE)
+        broken_link = dict(good, text=good['text'].replace(probe.LINKS[1], '2'))
+        self.assertFalse(probe.verify(good))
+        self.assertTrue(probe.verify(copied))
+        self.assertTrue(probe.verify(broken_link))
+        responses = [{'version': 'test'}, {'models': {'chat': {'vendor': 'openai', 'model': 'gpt-5-mini'}}},
+                     copied, good, good, good, good]
+        with patch.dict(probe.os.environ, {'LANYING_CONNECTOR_ACCESS_TOKEN': 'test'}), \
+             patch.object(sys, 'argv', ['check_quote_translation', '--app-id', 'test', '--user-id', '16']), \
+             patch.object(probe, 'post', side_effect=responses) as post, \
+             patch('sys.stdout', new_callable=io.StringIO) as output:
+            self.assertEqual(1, probe.main())
+        self.assertIn('4/5 passed', output.getvalue())
+        runs = [args.args[2] for args in post.call_args_list if args.args[2].get('tool') == 'translate']
+        self.assertEqual(5, len({run['call_id'] for run in runs}))
+        self.assertEqual(5, len({run['usage_context']['request_id'] for run in runs}))
+        for run in runs:
+            self.assertEqual((probe.QUOTE, probe.SAMPLE_CONTEXT, 'ja'),
+                             (run['text'], run['context'], run['target_language']))
 
     def test_long_translation_budget_grows_with_input_and_respects_output_limit(self):
         import lanying_vendor_openai as openai
