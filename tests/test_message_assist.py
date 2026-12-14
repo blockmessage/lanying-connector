@@ -520,6 +520,18 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertIn(f'将 text 完整翻译成 {target} ({language})', system['content'])
                 self.assertIn('目标为简体或繁体中文时，使用指定字形', system['content'])
 
+    def test_translation_prompt_preserves_identifiers_facts_and_structure(self):
+        source = ('@张三 请联系 support@example.com，账号 maxim_business。\n\n'
+                  '1. 订单 {{id}} 预计 12/03 处理，暂不支持退款。🙂\n'
+                  '2. 执行 `kubectl get pods`，检查 enable_ai_assist。\n\n'
+                  '| 规格 | 金额 |\n| --- | --- |\n| 10 GB | ￥1,000 |')
+        system, user = assist.prompt({'tool': 'translate', 'text': source, 'target_language': 'en'}, '16')
+        self.assertEqual(source, json.loads(user['content'])['text'])
+        self.assertIn('逐字保留账号、邮箱、@提及、代码、命令行指令、变量名和占位符', system['content'])
+        self.assertIn('保留数字、金额、币种、日期和单位，不换算或推断', system['content'])
+        self.assertIn('保持否定关系和承诺程度', system['content'])
+        self.assertIn('保留 Markdown 排版、段落、换行、列表编号、表格、代码块和表情，不添加解释', system['content'])
+
     def test_translation_prompt_preserves_addresses_and_translates_link_labels(self):
         url = 'https://example.invalid/使用指南?q=%E6%B5%8B%E8%AF%95&ID=A1#章节'
         source = (f'访问 {url}，或打开 <{url}>。\n'
@@ -538,7 +550,7 @@ class MessageAssistTest(unittest.TestCase):
 
     def test_previous_translation_prompt_has_a_different_cache_version(self):
         version = assist.configuration_version()
-        with patch.object(assist, 'PROMPT_VERSION', 'message-assist-v5'):
+        with patch.object(assist, 'PROMPT_VERSION', 'message-assist-v6'):
             self.assertNotEqual(version, assist.configuration_version())
 
     quote_ja = ('金額はコンソールの表示が基準です。こちらでは直接お見積もりできません。'

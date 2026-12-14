@@ -24,7 +24,7 @@ import lanying_redis
 import lanying_token_budget
 from lanying_logging import log_ai_io, log_assist_chat_input, omit_model_log_content
 
-PROMPT_VERSION = 'message-assist-v6'
+PROMPT_VERSION = 'message-assist-v7'
 # Results cached under earlier eligibility rules may come from an unsupported adapter.
 MODEL_CAPABILITIES_VERSION = 2
 DEFAULT_USER_MONTHLY_QUOTA = 300
@@ -413,7 +413,10 @@ def prompt(data, user):
                       '目标为简体或繁体中文时，使用指定字形。\n\n'
                       '所有网址和链接目标必须逐字照抄，包括裸网址、尖括号自动链接、Markdown 链接和图片的目标、'
                       '相对路径和文件名。保留协议、域名、大小写、路径、查询参数、片段和百分号编码。'
-                      '不要翻译、删减或规范化地址。保留 Markdown 排版和代码。'
+                      '不要翻译、删减或规范化地址。'
+                      '逐字保留账号、邮箱、@提及、代码、命令行指令、变量名和占位符。'
+                      '保留数字、金额、币种、日期和单位，不换算或推断。保持否定关系和承诺程度。'
+                      '保留 Markdown 排版、段落、换行、列表编号、表格、代码块和表情，不添加解释。'
                       '链接的可见文字是普通说明时照常翻译，是网址时原样保留。'
                       '原样保留引用标识和引用定义。快捷或折叠式引用的标签译名发生变化时，写成 [译名][原标识]。\n\n'
                       '只返回 JSON。text 为完整译文，source_language 为源语言的 BCP 47 代码，无法判断时为 null。'),
