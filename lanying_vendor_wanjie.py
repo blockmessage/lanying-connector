@@ -85,7 +85,7 @@ def prepare_chat(auth_info, preset):
 def chat(prepare_info, preset, model_config):
     api_base = _get_api_base(prepare_info)
     url = api_base + '/chat/completions'
-    final_preset = lanying_vendor_openai.format_preset(preset, model_config)
+    final_preset = lanying_vendor_openai.format_chat_request(prepare_info, preset, model_config)
     api_key = prepare_info["api_key"]
     headers = {"Content-Type": "application/json", "Authorization": f'Bearer {api_key}'}
     try:
@@ -143,10 +143,7 @@ def chat(prepare_info, preset, model_config):
         usage = res.get('usage', {})
         response_message = res['choices'][0]['message']
         reply = response_message.get('content', "")
-        if reply:
-            reply = reply.strip()
-        else:
-            reply = ''
+        reply = lanying_openai_compat.vendor_reply_text(reply, model_config)
         tool_calls = response_message.get('tool_calls', [])
         finish_reason = ''
         try:
@@ -164,11 +161,7 @@ def chat(prepare_info, preset, model_config):
             result['choices'] = res['choices']
         return result
     except Exception as e:
-        logging.error("chat adapter error | error_type:%s", type(e).__name__)
-        return {
-            'result': 'error',
-            'reason': 'exception'
-        }
+        return lanying_vendor_openai.chat_exception_result(prepare_info, e)
 
 
 def format_preset(preset, model_config):

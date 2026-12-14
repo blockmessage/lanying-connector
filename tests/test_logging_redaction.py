@@ -1,4 +1,9 @@
+import gzip
 import json
+import os
+from pathlib import Path
+import stat
+import tempfile
 import logging
 import unittest
 from unittest import mock
@@ -38,6 +43,98 @@ class LoggingRedactionTests(unittest.TestCase):
             app.test_client().post('/service/ai/message/assist', data='{"text":"private-malformed', content_type='application/json')
         self.assertNotIn('private-malformed', '\n'.join(captured.output))
 
+
+    def test_im_diagnostic_contains_text_but_omits_attachments_and_credentials(self):
+        with self.assertLogs('lanying.ai_io', level='INFO') as captured:
+            lanying_logging.log_im_text('im_input', 'app', {
+                'msgId': '42', 'ctype': 'TEXT', 'content': 'hello, yourbservices',
+                'ext': {'api_key': 'secret'}, 'attachment': 'private-file'})
+            lanying_logging.log_im_text('im_input', 'app', {'ctype': 'IMAGE', 'content': 'private-file'})
+        self.assertEqual([{'event': 'im_input', 'app_id': 'app', 'message_id': '42',
+                           'text': 'hello, yourbservices'}], [json.loads(r.getMessage()) for r in captured.records])
+
+    def test_diagnostic_redacts_embedded_media_and_credentials_without_reformatting(self):
+        ordinary = ' \n{ "body": "Basic English", "text": "Bearer of good news" }  '
+        mixed = ' { "text": "Basic English", "api_key" : "fake-secret" } '
+        content = 'access-token: fake-token\n![pic](data:image/png;base64,VEVTVA==) end'
+        prompt = json.dumps({'text': content}, ensure_ascii=False)
+        with self.assertLogs('lanying.ai_io') as logs:
+            lanying_logging.log_ai_io('model_output', text=ordinary)
+            lanying_logging.log_ai_io('model_output', text=mixed)
+            lanying_logging.log_ai_io('model_input', messages=[{'content': prompt}])
+            lanying_logging.log_im_text('im_input', 'app', {'ctype': 'TEXT', 'content': content})
+        records = [json.loads(r.getMessage()) for r in logs.records]
+        self.assertEqual(ordinary, records[0]['text'])
+        self.assertEqual(mixed.replace('fake-secret', '[REDACTED]'), records[1]['text'])
+        expected = 'access-token: [REDACTED]\n![pic]([REDACTED]) end'
+        self.assertEqual(expected, json.loads(records[2]['messages'][0]['content'])['text'])
+        self.assertEqual(expected, records[3]['text'])
+
+    def test_diagnostic_rollover_creates_private_readable_archive(self):
+        with tempfile.TemporaryDirectory() as folder:
+            handler = lanying_logging._diagnostic_handler(folder)
+            source = Path(handler.baseFilename)
+            try:
+                body = ('正文\nCookie: session="cookie-secret"; other=value\r\n'
+                        "Set-Cookie: id='set-cookie-secret'; Path=/\n"
+                        '示例：`Cookie: session="inline-cookie-secret"` 后面的普通正文\n'
+                        '又如 ``Set-Cookie: foo="quoted`value"`` 保留此处\n'
+                        "示例 `curl -H 'Cookie: sid=private' https://example.test` 后续说明\n"
+                        "命令 `curl --cookie 'sid=secret-long; mode=test' https://example.test` 完成后继续\n"
+                        "也可以 `curl -b sid=secret-short https://example.test` 后面的文字\n"
+                        "或用 `curl -b'sid=secret-attached' https://example.test` 后面的文字\n"
+                        "或用 `curl --cookie=\"sid=secret-equals\" https://example.test` 后面的文字\n"
+                        "```sh\ncurl --cookie \\\n  \"sid=secret-continuation\" --cookie-jar cookies.txt https://example.test\n```\n"
+                        '`curl --cookie cookies.txt https://example.test` 保留文件名\n'
+                        '`curl --data "文档里写着 --cookie name=value" https://example.test` 保留正文\n'
+                        '```json\n{ "headers" : {"Cookie":"sid=secret-fenced"}, "note":"原样保留" }\n````\n'
+                        '~~~JSON\r\n{"headers":{"Set-Cookie":"sid=secret-tilde"}}\r\n~~~\r\n继续说明\n'
+                        '下载 https://example.test/file/download/chat?file_sign=one&sdk_sign=two&name=photo\n'
+                        '-----BEGIN RSA PRIVATE KEY-----\nsynthetic-key\n-----END RSA PRIVATE KEY-----\n'
+                        '-----BEGIN CERTIFICATE-----\npublic-certificate\n-----END CERTIFICATE-----\n'
+                        '<img src="\n  data:image/png;base64,QUJD\r\nREVG\nR0hJ" alt="图片"> 尾文')
+                expected = ('正文\nCookie: [REDACTED]\r\nSet-Cookie: [REDACTED]\n'
+                            '示例：`Cookie: [REDACTED]` 后面的普通正文\n'
+                            '又如 ``Set-Cookie: [REDACTED]`` 保留此处\n'
+                            "示例 `curl -H 'Cookie: [REDACTED]' https://example.test` 后续说明\n"
+                            "命令 `curl --cookie '[REDACTED]' https://example.test` 完成后继续\n"
+                            "也可以 `curl -b [REDACTED] https://example.test` 后面的文字\n"
+                            "或用 `curl -b'[REDACTED]' https://example.test` 后面的文字\n"
+                            "或用 `curl --cookie=\"[REDACTED]\" https://example.test` 后面的文字\n"
+                            "```sh\ncurl --cookie \\\n  \"[REDACTED]\" --cookie-jar cookies.txt https://example.test\n```\n"
+                            '`curl --cookie cookies.txt https://example.test` 保留文件名\n'
+                            '`curl --data "文档里写着 --cookie name=value" https://example.test` 保留正文\n'
+                            '```json\n{ "headers" : {"Cookie":"[REDACTED]"}, "note":"原样保留" }\n````\n'
+                            '~~~JSON\r\n{"headers":{"Set-Cookie":"[REDACTED]"}}\r\n~~~\r\n继续说明\n'
+                            '下载 https://example.test/file/download/chat?file_sign=[REDACTED]&sdk_sign=[REDACTED]&name=photo\n'
+                            '[REDACTED]\n'
+                            '-----BEGIN CERTIFICATE-----\npublic-certificate\n-----END CERTIFICATE-----\n'
+                            '<img src="\n  [REDACTED]" alt="图片"> 尾文')
+                with mock.patch.object(lanying_logging._ai_io, 'handlers', [handler]), \
+                     mock.patch.object(lanying_logging._ai_io, 'level', logging.INFO):
+                    lanying_logging.log_im_text('im_input', 'app', {'ctype': 'TEXT', 'content': body})
+                    lanying_logging.log_ai_io('model_output', request_id='example-request-id',
+                                              text=json.dumps({'text': body, 'ceph_sign': 'secret-ceph', 'sig': 'secret-sig'}),
+                                              result={'sdk_sign': 'secret-sdk', 'name': 'photo'})
+                self.assertEqual(0o600, stat.S_IMODE(source.stat().st_mode))
+                real_open = gzip.open
+                def check_mode(path, mode):
+                    self.assertEqual(0o600, stat.S_IMODE(os.stat(path).st_mode))
+                    return real_open(path, mode)
+                with mock.patch.object(gzip, 'open', side_effect=check_mode) as opener:
+                    handler.doRollover()
+                opener.assert_called_once()
+                archive, = Path(folder).glob('*.gz')
+                self.assertEqual(0o600, stat.S_IMODE(archive.stat().st_mode))
+                with gzip.open(archive, 'rt') as f:
+                    im, output = [json.loads(line[line.index('{'):]) for line in f]
+                self.assertEqual(expected, im['text'])
+                self.assertEqual('example-request-id', output['request_id'])
+                self.assertEqual({'text': expected, 'ceph_sign': '[REDACTED]', 'sig': '[REDACTED]'},
+                                 json.loads(output['text']))
+                self.assertEqual({'sdk_sign': '[REDACTED]', 'name': 'photo'}, output['result'])
+            finally:
+                handler.close()
 
     def test_webpage_request_and_response_content_are_not_logged(self):
         app = Flask(__name__)
@@ -377,10 +474,11 @@ class LoggingRedactionTests(unittest.TestCase):
             mock.patch.object(lanying_logging.logging, 'StreamHandler')
                 as stream_handler_class,
             mock.patch.object(root_logger, 'addHandler'),
+            mock.patch.object(lanying_logging._ai_io, 'addHandler') as add_diagnostic_handler,
         ):
             lanying_logging.init_logging()
 
-        file_handler_class.assert_called_once_with(
+        file_handler_class.assert_any_call(
             filename=mock.ANY,
             when='midnight',
             interval=1,
@@ -389,6 +487,10 @@ class LoggingRedactionTests(unittest.TestCase):
             encoding='utf-8')
         file_handler_class.return_value.setLevel.assert_called_once_with(
             logging.DEBUG)
+        file_handler_class.assert_any_call(
+            filename=mock.ANY, when='midnight', backupCount=7, use_gzip=True, encoding='utf-8', chmod=0o600)
+        add_diagnostic_handler.assert_called_once_with(file_handler_class.return_value)
+        self.assertFalse(lanying_logging._ai_io.propagate)
         stream_handler_class.return_value.setLevel.assert_called_once_with(
             logging.DEBUG)
         for logger in client_loggers:

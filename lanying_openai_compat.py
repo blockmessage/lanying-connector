@@ -389,6 +389,12 @@ def to_legacy_vendor_preset(preset):
     return new_preset
 
 
+def vendor_reply_text(reply, model_config):
+    if not reply:
+        return ''
+    return reply if model_config.get('preserve_reply_whitespace') else reply.strip()
+
+
 def normalize_vendor_response(response):
     if not isinstance(response, dict):
         return response

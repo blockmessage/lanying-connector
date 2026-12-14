@@ -220,10 +220,7 @@ def chat(prepare_info, preset, model_config):
             except Exception as ee:
                 logging.error("chat adapter error | error_type:%s", type(ee).__name__)
                 pass
-            if reply:
-                reply = reply.strip()
-            else:
-                reply = ''
+            reply = lanying_openai_compat.vendor_reply_text(reply, model_config)
             finish_reason = ''
             try:
                 finish_reason = str(response.stop_reason)

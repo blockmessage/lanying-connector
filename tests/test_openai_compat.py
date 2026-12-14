@@ -4,6 +4,12 @@ import lanying_openai_compat as compat
 
 
 class OpenAICompatTests(unittest.TestCase):
+    def test_message_assist_keeps_vendor_reply_whitespace(self):
+        reply = ' \n{  "text": "hi"  }\t'
+        self.assertEqual(reply, compat.vendor_reply_text(reply, {'preserve_reply_whitespace': True}))
+        self.assertEqual(reply.strip(), compat.vendor_reply_text(reply, {}))
+        self.assertEqual('', compat.vendor_reply_text(None, {}))
+
     def test_normalize_chat_preset_legacy_to_tools(self):
         preset = {
             "model": "gpt-4o-mini",

@@ -105,10 +105,7 @@ def chat(prepare_info, preset, model_config):
             usage = res.get('usage',{})
             response_message = res['choices'][0]['message']
             reply = response_message.get('content', "")
-            if reply:
-                reply = reply.strip()
-            else:
-                reply = ''
+            reply = lanying_openai_compat.vendor_reply_text(reply, model_config)
             function_call = None
             if 'tool_calls' in response_message and isinstance(response_message['tool_calls'], list) and len(response_message['tool_calls']) > 0:
                 try:

@@ -168,10 +168,7 @@ def chat(prepare_info, preset, model_config):
             usage = res.get('usage',{})
             response_message = res['choices'][0]['message']
             reply = response_message.get('content', "")
-            if reply:
-                reply = reply.strip()
-            else:
-                reply = ''
+            reply = lanying_openai_compat.vendor_reply_text(reply, model_config)
             tool_calls = response_message.get('tool_calls', [])
             finish_reason = ''
             try:

@@ -880,9 +880,19 @@ class MessageAssistTest(unittest.TestCase):
         vendor.chat = MagicMock(return_value={'result': 'ok', 'reply': '{"text":"hello","source_language":null}', 'usage': {'total_tokens': 4}})
         package = types.ModuleType('services'); package.openai_service = ai
         with patch.dict(sys.modules, {'services': package, 'services.openai_service': ai, 'lanying_vendor': vendor}), \
+             patch.dict(assist.MODELS, {'chat': 'test/model'}), \
              patch.object(assist, 'service_config', return_value={'app_id': 'app', 'product_id': 1}):
-            result = assist.execute({'app_id': 'app', 'user_id': '16', 'tool': 'translate', 'text': '你好', 'target_language': 'en',
-                                     'call_id': 'call-1', 'usage_context': {'source': 'app', 'request_id': 'request-1', 'request_tool': 'transcribe', 'convid': '32', 'message_id': '99'}})
+            with self.assertLogs('lanying.ai_io', level='INFO') as captured:
+                result = assist.execute({'app_id': 'app', 'user_id': '16', 'tool': 'translate', 'text': '你好', 'target_language': 'en',
+                                         'context': [{'message_id': '98', 'sender_id': '32', 'type': 'text', 'text': 'yourbservices'}],
+                                         'call_id': 'call-1', 'usage_context': {'source': 'app', 'request_id': 'request-1', 'request_tool': 'transcribe', 'convid': '32', 'message_id': '99'}})
+        model_input, model_output, parsed = [json.loads(record.getMessage()) for record in captured.records]
+        sent = json.loads(model_input['messages'][-1]['content'])
+        self.assertEqual('你好', sent['text'])
+        self.assertEqual('yourbservices', sent['context'][0]['text'])
+        self.assertEqual('hello', json.loads(model_output['text'])['text'])
+        self.assertEqual(result, parsed['result'])
+        self.assertTrue(all(r['request_id'] == 'request-1' for r in (model_input, model_output, parsed)))
         self.assertEqual('hello', result['text'])
         ai.add_message_statistic.assert_called_once()
         self.assertEqual({'feature': 'message_assist', 'tool': 'translate', 'user_id': '16',
@@ -919,7 +929,7 @@ class MessageAssistLoggingTest(unittest.TestCase):
             setting = patch.object(root, name, value)
             setting.start(); self.addCleanup(setting.stop)
 
-    def test_actual_openai_adapter_does_not_log_image_prompt_or_result(self):
+    def test_image_diagnostics_record_model_text_and_ids_but_not_media_or_credentials(self):
         from PIL import Image
         import lanying_vendor_openai as openai
         image = io.BytesIO(); Image.new('RGB', (4, 4)).save(image, format='PNG')
@@ -927,30 +937,161 @@ class MessageAssistLoggingTest(unittest.TestCase):
         ai = types.ModuleType('services.openai_service'); ai.add_message_statistic = MagicMock()
         package = types.ModuleType('services'); package.openai_service = ai
         vendor = types.ModuleType('lanying_vendor')
-        model = {'vendor': 'openai', 'model': 'gpt-4o-mini', 'type': 'chat', 'max_output_tokens': 4096}
+        model = {'vendor': 'openai', 'model': 'gpt-5-mini', 'type': 'chat', 'max_output_tokens': 1024,
+                 'message_assist_reasoning_effort': 'minimal'}
         def prepare(app, v, auth, preset, **opts):
             result = openai.prepare_chat(auth, preset); result['auth_info'] = auth; return result
         vendor.prepare_chat = prepare
-        vendor.chat = lambda app, v, prepared, preset, **opts: openai.chat(prepared, preset, model)
-        result = {'choices': [{'message': {'content': '{"text":"private-model-result"}'}}], 'usage': {'total_tokens': 4}}
+        vendor.chat = lambda app, v, prepared, preset, **opts: openai.chat(prepared, preset, opts['model_config'])
+        raw_reply = '  { "text" : "private-model-result" }\n'
+        result = {'choices': [{'message': {'content': raw_reply}, 'finish_reason': 'stop'}], 'usage': {'total_tokens': 4}}
         response = MagicMock(status_code=200, text=json.dumps(result)); response.json.return_value = result
         with patch.dict(sys.modules, {'services': package, 'services.openai_service': ai, 'lanying_vendor': vendor}), \
              patch.object(assist, 'service_config', return_value={'product_id': 1}), \
-             patch.object(assist, 'get_model', return_value=('openai', 'gpt-4o-mini', model)), \
+             patch.object(assist, 'get_model', return_value=('openai', 'gpt-5-mini', model)), \
              patch.object(assist, 'authorize_model', return_value={'api_key': 'private-key', 'single_attempt': True}), \
              patch.object(openai, 'get_api_base_and_headers', return_value=('https://unused.example/v1', {})), \
              patch.object(openai.requests, 'request', return_value=response) as sent:
-            value = assist.execute({'app_id': 'app', 'user_id': '16', 'tool': 'analyze_image',
-                                    'target_language': 'en', 'media_base64': media, 'instruction': 'private-instruction'})
+            data = {'app_id': 'app', 'user_id': '16', 'tool': 'analyze_image', 'call_id': 'my-call',
+                    'usage_context': {'request_id': 'my-request'}, 'target_language': 'en',
+                    'media_base64': media, 'instruction': 'private-instruction'}
+            with self.assertLogs('lanying.ai_io', level='INFO') as diagnostics:
+                value = assist.execute(data)
+            sent.assert_called_once()
+            ai.add_message_statistic.assert_called_once()
+            payload = sent.call_args.kwargs['json']
+            response.json.return_value = {'choices': [{'message': {'content': None, 'refusal':
+                'Unable to comply.\nCookie: session="private-cookie"'}, 'finish_reason': 'stop'}]}
+            with self.assertLogs('lanying.ai_io', level='INFO') as refused, self.assertRaises(assist.AssistError):
+                assist.execute(data)
+            refusal = json.loads(refused.records[-1].getMessage())
+            self.assertEqual(('model_output', 'my-request', 'stop'),
+                             (refusal['event'], refusal['request_id'], refusal['finish_reason']))
+            self.assertEqual('Unable to comply.\nCookie: [REDACTED]', refusal['refusal'])
+        records = [json.loads(record.getMessage()) for record in diagnostics.records]
+        self.assertEqual(['model_input', 'model_output', 'assist_result'], [record['event'] for record in records])
+        self.assertTrue(all(r['request_id'] == 'my-request' and r['call_id'] == 'my-call' for r in records))
+        self.assertIn('private-instruction', str(records[0]['messages']))
+        self.assertEqual('developer', records[0]['messages'][0]['role'])
+        self.assertEqual(payload['messages'][0], records[0]['messages'][0])
+        self.assertEqual(1024, payload['max_completion_tokens'])
+        for field in ('max_completion_tokens', 'reasoning_effort', 'stream'):
+            self.assertEqual(payload[field], records[0][field])
+        self.assertNotIn('max_tokens', records[0])
+        self.assertEqual(raw_reply, records[1]['text'])
+        self.assertEqual('stop', records[1]['finish_reason'])
+        self.assertEqual('private-model-result', records[2]['result']['text'])
+        self.assertNotIn(media, str(records))
+        self.assertNotIn('private-key', str(records))
         self.assertEqual('private-model-result', value['text'])
-        sent.assert_called_once(); ai.add_message_statistic.assert_called_once()
         # The model still receives the full image; only logs omit it.
-        self.assertIn(media, json.dumps(sent.call_args.kwargs['json']))
+        self.assertIn(media, json.dumps(payload))
         logs = self.output.getvalue()
         self.assertNotIn(media, logs); self.assertNotIn('private-', logs)
         self.assertIn('model request content omitted', logs)
         logging.info('outside-message-assist')
         self.assertIn('outside-message-assist', self.output.getvalue())
+
+    def test_openai_and_wanjie_log_sent_parameters_and_failures_by_request_id(self):
+        from contextlib import nullcontext
+        from flask import Flask, request
+        import lanying_vendor_openai as openai
+
+        app = Flask(__name__)
+        ai = types.ModuleType('services.openai_service')
+        ai.add_message_statistic = MagicMock()
+        ai.check_access_token_valid = lambda: True
+        services = types.ModuleType('services')
+        services.openai_service = ai
+        data = {'app_id': 'app', 'user_id': '16', 'tool': 'translate', 'call_id': 'my-call',
+                'text': '你好', 'target_language': 'en', 'usage_context': {'request_id': 'my-request'}}
+        cases = (
+            (MagicMock(status_code=429, **{'json.return_value': {'detail': 'private-upstream-body'}}),
+             'upstream_http_error', 429),
+            (openai.requests.exceptions.ReadTimeout('private-upstream-timeout'), 'timeout', None),
+            (openai.requests.exceptions.ConnectionError('private-upstream-address'), 'connection', None),
+        )
+        for vendor, model in (('openai', 'gpt-5-mini'), ('wanjie', 'gpt-5')):
+            config = {'vendor': vendor, 'model': model, 'type': 'chat', 'max_output_tokens': 1024}
+            for outcome, error_type, status in cases:
+                with self.subTest(vendor=vendor, error_type=error_type), \
+                     patch.dict(sys.modules, {'services': services, 'services.openai_service': ai}), \
+                     patch.object(assist, 'service_config', return_value={'product_id': 1}), \
+                     patch.object(assist, 'get_model', return_value=(vendor, model, dict(config))), \
+                     patch.object(assist, 'authorize_model', return_value={'api_key': 'private-key',
+                                                                          'single_attempt': True}), \
+                     patch.object(assist, 'user_quota_admission', return_value=nullcontext(object())), \
+                     patch.object(assist, 'check_user_monthly_quota'), \
+                     patch.object(openai, 'get_api_base_and_headers', return_value=('https://unused.example/v1', {})), \
+                     patch.object(openai.requests, 'request', side_effect=[outcome]) as sent, \
+                     app.test_request_context('/', method='POST', json=data), \
+                     self.assertLogs('lanying.ai_io', level='INFO') as captured:
+                    self.assertEqual({'code': 10027, 'message': 'AI 服务暂不可用'}, assist.handle(request).json)
+                sent.assert_called_once()
+                payload = sent.call_args.kwargs['json']
+                records = [json.loads(record.getMessage()) for record in captured.records]
+                self.assertEqual(['model_input', 'model_error', 'assist_error'], [r['event'] for r in records])
+                self.assertTrue(all(r['request_id'] == 'my-request' and r['call_id'] == 'my-call' for r in records))
+                self.assertEqual('developer', records[0]['messages'][0]['role'])
+                self.assertEqual(payload['messages'], records[0]['messages'])
+                self.assertEqual(1024, payload['max_completion_tokens'])
+                self.assertEqual(payload['max_completion_tokens'], records[0]['max_completion_tokens'])
+                self.assertNotIn('max_tokens', records[0])
+                self.assertEqual(error_type, records[1]['error_type'])
+                self.assertEqual(status, records[1].get('status_code'))
+                self.assertNotIn('private-', str(records))
+
+    def test_audio_provider_status_is_logged_for_transcription_and_synthesis(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from flask import Flask, request
+
+        app = Flask(__name__)
+        ai = types.ModuleType('services.openai_service')
+        ai.add_message_statistic = MagicMock()
+        ai.check_access_token_valid = lambda: True
+        ai.check_text_to_speech_quota = MagicMock(return_value={'quota': 1})
+        services = types.ModuleType('services')
+        services.openai_service = ai
+
+        def normalize(command, **kwargs):
+            Path(command[-1]).write_bytes(b'synthetic-audio')
+
+        for tool, model, endpoint, params in (
+            ('transcribe', 'whisper-1', 'transcriptions', {'media_base64': 'test'}),
+            ('synthesize', 'tts-1', 'speech', {'text': 'hello', 'language': 'en'}),
+        ):
+            data = {'app_id': 'app', 'user_id': '16', 'tool': tool, 'call_id': 'audio-call',
+                    'usage_context': {'request_id': 'audio-request'}, **params}
+            model_config = {'vendor': 'openai', 'model': model, 'quota': 1, 'quota_count_value': 30}
+            for status in (429, 502):
+                upstream = MagicMock(status_code=status, text='private-upstream-body')
+                upstream.__enter__.return_value = upstream
+                with self.subTest(tool=tool, status=status), \
+                     patch.dict(sys.modules, {'services': services, 'services.openai_service': ai}), \
+                     patch.object(assist, 'service_config', return_value={'product_id': 1}), \
+                     patch.object(assist, 'get_model', return_value=('openai', model, dict(model_config))), \
+                     patch.object(assist, 'authorize_model', return_value={'api_key': 'private-key'}), \
+                     patch.object(assist, 'user_quota_admission', return_value=nullcontext(object())), \
+                     patch.object(assist, 'check_user_monthly_quota'), \
+                     patch.object(assist, 'decode_media', return_value=(b'synthetic-audio', 'audio/wav')), \
+                     patch.object(assist, 'audio_duration', return_value=1), \
+                     patch.object(assist.subprocess, 'run', side_effect=normalize), \
+                     patch.object(assist.requests, 'post', return_value=upstream) as sent, \
+                     app.test_request_context('/', method='POST', json=data), \
+                     self.assertLogs('lanying.ai_io', level='INFO') as captured:
+                    self.assertEqual({'code': 10027, 'message': 'AI 音频处理失败'}, assist.handle(request).json)
+                sent.assert_called_once()
+                self.assertTrue(sent.call_args.args[0].endswith('/audio/' + endpoint))
+                records = [json.loads(record.getMessage()) for record in captured.records]
+                self.assertEqual(['model_input', 'model_error', 'assist_error'], [r['event'] for r in records])
+                self.assertTrue(all(r['request_id'] == 'audio-request' and r['call_id'] == 'audio-call' for r in records))
+                self.assertEqual('upstream_http_error', records[1]['error_type'])
+                self.assertEqual(status, records[1]['status_code'])
+                self.assertNotIn('private-', str(records))
+                self.assertNotIn('synthetic-audio', str(records))
+                upstream.iter_content.assert_not_called()
+        ai.add_message_statistic.assert_not_called()
 
     def test_error_trace_is_omitted_and_context_restored(self):
         package = types.ModuleType('services'); package.openai_service = types.ModuleType('services.openai_service')

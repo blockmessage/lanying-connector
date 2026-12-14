@@ -22,7 +22,7 @@ from redis.exceptions import RedisError, WatchError
 import lanying_openai_compat
 import lanying_redis
 import lanying_token_budget
-from lanying_logging import omit_model_log_content
+from lanying_logging import log_ai_io, log_assist_chat_input, omit_model_log_content
 
 PROMPT_VERSION = 'message-assist-v5'
 # Results cached under earlier eligibility rules may come from an unsupported adapter.
@@ -337,7 +337,17 @@ def authorize_model(app, config, model_config, timeout, vendor_info=None, before
     return auth
 
 
-def audio_request(auth, suffix, timeout, **kwargs):
+def log_model_error(trace, status=None, error_type=None):
+    # Adapter bodies and exception messages can contain credentials or media.
+    if type(status) is int and 100 <= status <= 599:
+        log_ai_io('model_error', **trace, error_type='upstream_http_error', status_code=status)
+    else:
+        if error_type not in ('timeout', 'connection', 'adapter_error'):
+            error_type = 'provider_error'
+        log_ai_io('model_error', **trace, error_type=error_type)
+
+
+def audio_request(auth, suffix, timeout, *, trace, **kwargs):
     # Match the existing OpenAI audio forwarding deployment configuration, with bounded IO.
     proxy = os.getenv('LANYING_CONNECTOR_OPENAI_PROXY_DOMAIN', '').rstrip('/')
     endpoint = (auth.get('api_endpoint') or 'https://api.openai.com').rstrip('/')
@@ -352,6 +362,7 @@ def audio_request(auth, suffix, timeout, **kwargs):
     with requests.post(url, headers=headers, timeout=(min(5, timeout), timeout), stream=True,
                        allow_redirects=False, **kwargs) as response:
         if response.status_code != 200:
+            log_model_error(trace, status=response.status_code)
             raise AssistError(10027, 'AI 音频处理失败')
         chunks, size = [], 0
         deadline = time.monotonic() + timeout
@@ -466,10 +477,15 @@ def translation_preset(data, preset, model_config):
     return expanded
 
 
-def parse_result(response, data):
+def model_reply_text(response):
     content = response.get('reply', response.get('content'))
     if content is None:
         content = response.get('choices', [{}])[0].get('message', {}).get('content')
+    return content
+
+
+def parse_result(response, data):
+    content = model_reply_text(response)
     try:
         if data['tool'] == 'translate' and response.get('finish_reason') in ('length', 'max_tokens'):
             raise ValueError()
@@ -552,6 +568,9 @@ def execute(data, expected_version=None, user_monthly_quota=None):
     kind = tool if tool in ('transcribe', 'synthesize') else ('vision' if tool == 'analyze_image' else 'chat')
     vendor, model, model_config = get_model(app, kind, overrides, providers)
 
+    trace = {key: metadata[key] for key in ('request_id', 'call_id', 'message_id', 'user_id', 'source') if key in metadata}
+    trace.update(app_id=app, tool=tool, vendor=vendor, model=model)
+
     def authorize(vendor_info=None):
         with ExitStack() as admission:
             lease = None
@@ -611,9 +630,11 @@ def execute(data, expected_version=None, user_monthly_quota=None):
             auth = authorize()
             preset = {'model': model, 'response_format': 'verbose_json'}
             if data.get('source_language', 'auto') != 'auto': preset['language'] = data['source_language'].split('-')[0]
+            log_ai_io('model_input', **trace, source_language=preset.get('language'), duration_seconds=seconds)
             with open(normalized, 'rb') as f:
-                response = json.loads(audio_request(auth, 'transcriptions', remaining(deadline), data=preset,
+                response = json.loads(audio_request(auth, 'transcriptions', remaining(deadline), trace=trace, data=preset,
                                                    files={'file': ('audio.wav', f, 'audio/wav')}))
+            log_ai_io('model_output', **trace, text=response.get('text'), language=response.get('language'))
             ai.add_message_statistic(app, config, preset, response, model_config, usage_metadata=metadata)
             if not isinstance(response.get('text'), str) or not response['text'].strip():
                 raise AssistError(10027, '未取得转写文本')
@@ -627,7 +648,9 @@ def execute(data, expected_version=None, user_monthly_quota=None):
         quota = ai.check_text_to_speech_quota(model_config, preset, usage_metadata=metadata)['quota']
         model_config['quota'] = config['quota_pre_check'] = quota
         auth = authorize()
-        raw = audio_request(auth, 'speech', remaining(deadline), json=preset)
+        log_ai_io('model_input', **trace, text=preset['input'], voice=preset['voice'], language=data['language'])
+        raw = audio_request(auth, 'speech', remaining(deadline), trace=trace, json=preset)
+        log_ai_io('model_output', **trace, mime_type='audio/mpeg', size_bytes=len(raw))
         ai.add_message_statistic(app, config, preset, {'result': 'ok'}, model_config, usage_metadata=metadata)
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:
             path = os.path.join(folder, 'output.mp3')
@@ -645,11 +668,27 @@ def execute(data, expected_version=None, user_monthly_quota=None):
         preset = translation_preset(data, preset, model_config)
     auth = authorize(vendor_info=vendor_info)
     prepare = lanying_vendor.prepare_chat(app, vendor, auth, preset, module=module)
+    input_trace = dict(trace, target_language=data.get('target_language'))
+    handler = lanying_vendor.get_vendor_handler_vendor(vendor_info) if vendor_info is not None else vendor
+    if handler in ('openai', 'wanjie'):
+        # These adapters share the OpenAI formatter that changes roles and budgets.
+        prepare['assist_input_trace'] = input_trace
+    else:
+        log_assist_chat_input(input_trace, preset)
+    model_config['preserve_reply_whitespace'] = True
     response = lanying_vendor.chat(app, vendor, prepare, preset, module=module, model_config=model_config)
     ai.add_message_statistic(app, config, preset, response, model_config, usage_metadata=metadata,
                              provider_module=module)
+    if response.get('result') == 'error':
+        log_model_error(trace, response.get('status_code'), response.get('error_type'))
     check_result(response)
-    return parse_result(response, data)
+    choices = response.get('choices') or []
+    refusal = choices[0].get('message', {}).get('refusal') if choices else None
+    log_ai_io('model_output', **trace, text=model_reply_text(response), finish_reason=response.get('finish_reason'),
+              **({'refusal': refusal} if isinstance(refusal, str) else {}))
+    result = parse_result(response, data)
+    log_ai_io('assist_result', **trace, result=result)
+    return result
 
 
 PRIVATE_FIELDS = {
@@ -766,6 +805,7 @@ def handle(request):
         return make_response({'code': 401, 'message': 'bad authorization'})
     if request.content_length and request.content_length > MAX_REQUEST_BYTES:
         return make_response({'code': 413, 'message': 'Content Too Large'})
+    trace = {}
     try:
         if private:
             raw = request.stream.read(MAX_REQUEST_BYTES + 1)
@@ -773,12 +813,20 @@ def handle(request):
                 raise AssistError(413, 'Content Too Large')
             data = json.loads(raw)
             app = authenticate_app(data, request.headers['Authorization'])
+        else:
+            data = request.get_json()
+        # At this point the caller is authenticated, but its payload may still fail validation.
+        if isinstance(data, dict):
+            usage = data.get('usage_context')
+            ids = {key: data.get(key) for key in ('app_id', 'tool', 'call_id')}
+            if isinstance(usage, dict):
+                ids.update({key: usage.get(key) for key in ('request_id', 'message_id')})
+            trace = {k: v for k, v in ids.items() if isinstance(v, str) and 0 < len(v) <= 64}
+        if private:
             rate_path = 'message_assist_voices' if data.get('tool') == 'voices' else 'message_assist'
             if ai.check_message_rate(app, rate_path)['result'] != 'ok':
                 raise AssistError(429, '请求过于频繁')
             validate_private_input(data)
-        else:
-            data = request.get_json()
         version = request.headers.get('X-Lanying-AI-Config-Version')
         quota_header = request.headers.get('X-Lanying-AI-User-Monthly-Quota')
         if quota_header is not None and (not re.fullmatch(r'[1-9][0-9]{0,9}', quota_header) or int(quota_header) > 2147483647):
@@ -789,9 +837,15 @@ def handle(request):
         result = {'code': error.code, 'message': error.message}
         if error.reason:
             result['reason'] = error.reason
-        return make_response(result)
-    except (UnicodeError, json.JSONDecodeError, RecursionError):
-        return make_response({'code': 10002, 'message': '请求参数无效'})
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as error:
+        if trace:
+            trace['error_type'] = type(error).__name__
+        result = {'code': 10002, 'message': '请求参数无效'}
     except Exception as error:
+        if trace:
+            trace['error_type'] = type(error).__name__
         logging.warning('Message assistance failed | error_type:%s', type(error).__name__)
-        return make_response({'code': 10027, 'message': 'AI 处理失败或超时'})
+        result = {'code': 10027, 'message': 'AI 处理失败或超时'}
+    if trace:
+        log_ai_io('assist_error', **trace, **result)
+    return make_response(result)

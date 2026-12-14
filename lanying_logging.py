@@ -33,17 +33,18 @@ _SENSITIVE_CONTAINERS = {
     'headers',
     'params',
 }
+_FILE_SIGNATURE_KEY = r'(?:sig|(?:file|ceph|sdk)[_-]?sign)'
 _SENSITIVE_QUERY_PATTERN = re.compile(
     r'(?i)(authorization|access[_-]?token|refresh[_-]?token|'
     r'(?:[a-z0-9]+[_-])*token|api[_-]?key|client[_-]?secret|secret[_-]?key|'
-    r'password|credential|private[_-]?key|signature|sig|(?:file|ceph)[_-]?sign|'
-    r'x-oss-credential|x-oss-signature)=([^&\s]+)'
+    r'password|credential|private[_-]?key|signature|'
+    + _FILE_SIGNATURE_KEY + r'|x-oss-credential|x-oss-signature)=([^&\s]+)'
 )
 _AUTH_VALUE_PATTERN = re.compile(r'(?i)\b(Bearer|Basic)\s+[^\s,}\]]+')
 _SENSITIVE_KEY_PATTERN = re.compile(
     r'(?i)(^|[_-])(access[_-]?token|refresh[_-]?token|token|'
     r'api[_-]?key|client[_-]?secret|secret|secret[_-]?key|password|credential|'
-    r'private[_-]?key|signature|cookie|file[_-]?sign)$')
+    r'private[_-]?key|signature|cookie|' + _FILE_SIGNATURE_KEY + r')$')
 
 HTTP_LOG_MAX_CHARS = 20000
 HTTP_LOG_MAX_BODY_BYTES = 128 * 1024
@@ -281,6 +282,174 @@ class RedactingFormatter(logging.Formatter):
             return f'{record.levelname} {record.pathname}:{record.lineno} (model request content omitted)'
         return redact_sensitive_log_value(super().format(record))
 
+# Only explicit message/model text goes to this short-lived log. Never forward
+# vendor SDK records, headers, attachments, or configuration to this handler.
+_ai_io = logging.getLogger('lanying.ai_io')
+_ai_io.propagate = False
+
+
+# These rules apply to diagnostic text, not to arbitrary SDK log arguments.
+_DATA_URL = r'data:(?:[\w.+-]+/[\w.+-]+)?(?:;[\w.+-]+(?:=[\w.+-]+)?)*,'
+_QUOTED_MEDIA = re.compile(r"""((["'])[ \t\r\n\f]*)""" + _DATA_URL + r'.*?\2',
+                           re.IGNORECASE | re.DOTALL)
+_INLINE_MEDIA = re.compile(r'(?<![a-z0-9_])' + _DATA_URL + r"""[^\s<>"'\x60)\]]*""", re.IGNORECASE)
+_PEM_PRIVATE_KEY = re.compile(
+    r'-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?)-----.*?-----END \1-----',
+    re.DOTALL)
+_INLINE_CREDENTIAL = re.compile(
+    r"""(?ix)(?<![\w-])((?:[\w-]+[-_])?(?:authorization(?:-next)?|access[-_]token|refresh[-_]token|token|"""
+    r"""api[-_]key|password|client[-_]secret|secret[-_]key|private[-_]key|credential|signature|"""
+    + _FILE_SIGNATURE_KEY + r"""|(?:media|audio)_base64|b64_json|file_data)["']?[ \t]*[:=][ \t]*)"""
+    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:bearer|basic)[ \t]+)?[^\s&"'\x60,;}\])]+)""")
+_JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+_JSON_COLON = re.compile(r'\s*:\s*')
+_MARKDOWN_FENCE = re.compile(
+    r'(?P<opening>^[ \t]*(?P<fence>(?P<marker>[\x60~])(?P=marker){2,})(?!(?P=marker))[^\r\n]*\r?\n)'
+    r'(?P<body>[\s\S]*?)(?P<closing>^[ \t]*(?P=fence)(?P=marker)*[ \t]*(?=\r?$)|\Z)',
+    re.MULTILINE)
+_CURL_COMMAND = re.compile(r'\bcurl(?:\.exe)?(?=[ \t]|\\\r?\n)(?:\\\r?\n|[^\r\n\x60])*', re.IGNORECASE)
+_SHELL_SPACE = r'(?:[ \t]|\\\r?\n)'
+_SHELL_WORD = r"""(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\(?:\r?\n|[^\r\n])|[^\s"'\\\x60;&|<>()])+"""
+# Consume other shell words whole so an option written inside a quoted payload stays intact.
+_CURL_COOKIE = re.compile(
+    rf'(?<!\S)(?P<option>--cookie(?:=|{_SHELL_SPACE}+)|-b{_SHELL_SPACE}*)'
+    rf'(?P<value>{_SHELL_WORD})|{_SHELL_WORD}')
+_COOKIE_HEADER = r'\b(?:set-)?cookie[ \t]*:[ \t]*'
+_MARKDOWN_CODE_OR_COOKIE = re.compile(
+    r'(?<!\x60)(?P<ticks>\x60+)(?!\x60)(?P<code>[\s\S]*?)(?<!\x60)(?P=ticks)(?!\x60)'
+    + rf'|(?P<header>{_COOKIE_HEADER})[^\r\n]+', re.IGNORECASE)
+_COOKIE_IN_CODE = re.compile(
+    rf"""(?P<quote>["'])(?P<quoted_header>{_COOKIE_HEADER})"""
+    r"""(?:\\[^\r\n]|(?!(?P=quote))[^\r\n\\])*(?P=quote)(?=\s|$)"""
+    + rf'|(?P<header>{_COOKIE_HEADER})[^\r\n]+', re.IGNORECASE)
+_OPENAI_KEY = re.compile(r'(?<![\w-])sk-[a-zA-Z0-9_-]{16,}')
+_URL_PASSWORD = re.compile(r'(?i)(https?://[^/@\s:]+:)[^/@\s]+@')
+_DIAGNOSTIC_PRIVATE_FIELDS = {
+    'authorization-next', 'proxy-authorization', 'media_base64', 'audio_base64',
+    'b64_json', 'file_data', 'input_audio', 'image_url',
+}
+
+
+def _diagnostic_private_key(key):
+    return key.lower() in _DIAGNOSTIC_PRIVATE_FIELDS or _is_sensitive_key(key)
+
+
+def _redact_cookie(match):
+    if match['code'] is None:
+        return match['header'] + '[REDACTED]'
+    # Process the contents of the code span separately from the surrounding prose.
+    code = _COOKIE_IN_CODE.sub(r'\g<quote>\g<quoted_header>\g<header>[REDACTED]\g<quote>', match['code'])
+    return match['ticks'] + code + match['ticks']
+
+
+def _diagnostic_json(text):
+    # Redact decoded values while preserving the original JSON spelling and whitespace.
+    if not text.lstrip().startswith(('{', '[')):
+        return None
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    parts, pos = [], 0
+    for token in _JSON_STRING.finditer(text):
+        if token.start() < pos:
+            continue
+        string = json.loads(token.group())
+        colon = _JSON_COLON.match(text, token.end())
+        if colon:
+            if _diagnostic_private_key(string):
+                _, end = json.JSONDecoder().raw_decode(text, colon.end())
+                parts.extend((text[pos:colon.end()], '"[REDACTED]"'))
+                pos = end
+        else:
+            clean = _diagnostic_text(string)
+            if clean != string:
+                parts.extend((text[pos:token.start()], json.dumps(clean, ensure_ascii=False)))
+                pos = token.end()
+    return ''.join(parts) + text[pos:]
+
+
+def _redact_fenced_json(match):
+    clean = _diagnostic_json(match['body'])
+    if clean is None:
+        return match[0]
+    return match['opening'] + clean + match['closing']
+
+
+def _redact_curl_cookie(match):
+    value = match['value']
+    # With no equals sign curl reads a cookie file.
+    if value is None or '=' not in value:
+        return match[0]
+    quote = value[0] if value[0] in "'\"" and value[-1] == value[0] else ''
+    return match['option'] + quote + '[REDACTED]' + quote
+
+
+def _diagnostic_text(text):
+    clean = _diagnostic_json(text)
+    if clean is not None:
+        return clean
+    if '\x60\x60\x60' in text or '~~~' in text:
+        text = _MARKDOWN_FENCE.sub(_redact_fenced_json, text)
+    if 'curl' in text.lower():
+        text = _CURL_COMMAND.sub(lambda cmd: _CURL_COOKIE.sub(_redact_curl_cookie, cmd[0]), text)
+    text = _PEM_PRIVATE_KEY.sub('[REDACTED]', text)
+    text = _QUOTED_MEDIA.sub(r'\1[REDACTED]\2', text)
+    text = _INLINE_MEDIA.sub('[REDACTED]', text)
+    text = _OPENAI_KEY.sub('[REDACTED]', text)
+    if 'cookie' in text.lower():
+        text = _MARKDOWN_CODE_OR_COOKIE.sub(_redact_cookie, text)
+    text = _URL_PASSWORD.sub(r'\1[REDACTED]@', text)
+    return _INLINE_CREDENTIAL.sub(r'\1[REDACTED]', text)
+
+
+def _diagnostic_value(value):
+    if isinstance(value, dict):
+        return {key: '[REDACTED]' if _diagnostic_private_key(key) else _diagnostic_value(item)
+                for key, item in value.items()}
+    if isinstance(value, list):
+        return [_diagnostic_value(item) for item in value]
+    return _diagnostic_text(value) if isinstance(value, str) else value
+
+
+def _rotate_diagnostic_log(source, dest):
+    # concurrent-log-handler opens dest.gz with "wb" after rotating. Reserve
+    # that file with owner-only permissions before it can receive any bytes.
+    if os.path.exists(source):
+        os.rename(source, dest)
+        os.close(os.open(dest + '.gz', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
+
+def log_ai_io(event, **fields):
+    try:
+        record = _diagnostic_value(dict(event=event, **fields))
+        _ai_io.info('%s', json.dumps(record, ensure_ascii=False, separators=(',', ':')))
+    except Exception:
+        logging.warning('Failed to write AI message diagnostic | event:%s', event)
+
+
+def log_im_text(event, app_id, message, **fields):
+    if isinstance(message, dict) and message.get('ctype') == 'TEXT' and isinstance(message.get('content'), str):
+        log_ai_io(event, app_id=app_id, message_id=message.get('msgId', message.get('msg_id')),
+                  text=message['content'], **fields)
+
+
+def log_assist_chat_input(trace, preset):
+    fields = {key: preset[key] for key in
+              ('messages', 'stream', 'reasoning_effort', 'max_tokens', 'max_completion_tokens')
+              if key in preset}
+    log_ai_io('model_input', **trace, **fields)
+
+
+def _diagnostic_handler(logdir):
+    diagnostics = ConcurrentTimedRotatingFileHandler(
+        filename=f'{logdir}/ai-message.log', when='midnight', backupCount=7,
+        use_gzip=True, encoding='utf-8', chmod=0o600)
+    diagnostics.rotator = _rotate_diagnostic_log
+    diagnostics.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
+    return diagnostics
+
+
 def init_logging():
     logdir = f"log/{socket.gethostname()}"
     os.makedirs(logdir, exist_ok=True)
@@ -294,6 +463,8 @@ def init_logging():
         use_gzip=True,
         encoding='utf-8')
     fh.setLevel(logging.DEBUG)
+    _ai_io.setLevel(logging.INFO)
+    _ai_io.addHandler(_diagnostic_handler(logdir))
     ch = logging.StreamHandler()
     ch.setLevel(logging.DEBUG)
     formatter = RedactingFormatter(

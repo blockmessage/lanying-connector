@@ -8,6 +8,7 @@ import requests
 from urllib.parse import urlparse
 import lanying_openai_compat
 import lanying_utils
+from lanying_logging import log_assist_chat_input
 
 SUPPORT_NATIVE_TOOLS = True
 PROXY_API_ENDPOINT_HEADER = 'X-Lanying-Proxy-Api-Endpoint'
@@ -537,10 +538,30 @@ def record_reasoning_usage(result, usage):
         result['_reasoning_tokens'] = details['reasoning_tokens']
 
 
+def format_chat_request(prepare_info, preset, model_config):
+    final_preset = format_preset(preset, model_config)
+    if 'assist_input_trace' in prepare_info:
+        log_assist_chat_input(prepare_info['assist_input_trace'], final_preset)
+    return final_preset
+
+
+def chat_exception_result(prepare_info, error):
+    logging.error("chat adapter error | error_type:%s", type(error).__name__)
+    result = {'result': 'error', 'reason': 'exception'}
+    if 'assist_input_trace' in prepare_info:
+        if isinstance(error, requests.exceptions.Timeout):
+            result['error_type'] = 'timeout'
+        elif isinstance(error, requests.exceptions.ConnectionError):
+            result['error_type'] = 'connection'
+        else:
+            result['error_type'] = 'adapter_error'
+    return result
+
+
 def chat(prepare_info, preset, model_config):
     api_base, headers = get_api_base_and_headers(prepare_info)
     url = api_base + '/chat/completions'
-    final_preset = format_preset(preset, model_config)
+    final_preset = format_chat_request(prepare_info, preset, model_config)
     logging.info("openai chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
     try:
         stream = final_preset.get("stream", False)
@@ -592,10 +613,7 @@ def chat(prepare_info, preset, model_config):
                 usage = res.get('usage',{})
                 response_message = res['choices'][0]['message']
                 reply = response_message.get('content', '')
-                if reply:
-                    reply = reply.strip()
-                else:
-                    reply = ''
+                reply = lanying_openai_compat.vendor_reply_text(reply, model_config)
                 if 'audio' in response_message and isinstance(response_message['audio'], dict):
                     audio = response_message['audio']
                     if 'transcript' in audio:
@@ -633,11 +651,7 @@ def chat(prepare_info, preset, model_config):
                     'response': response_json
                 }
     except Exception as e:
-        logging.error("chat adapter error | error_type:%s", type(e).__name__)
-        return {
-            'result': 'error',
-            'reason': 'exception'
-        }
+        return chat_exception_result(prepare_info, e)
 
 def prepare_embedding(auth_info, _):
     return {

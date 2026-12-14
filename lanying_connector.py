@@ -283,12 +283,16 @@ def messages():
     logging.info("IM callback received | app_id:%s msg_id:%s type:%s", appId, data.get("msgId"), data.get("type"))
     headSignature = request.headers.get('signature','')
     service_list = lanying_config.get_service_list()
+    logged = False
     for service in service_list:
         config = lanying_config.get_service_config(appId, service)
         if config:
             callbackSignature = config.get('lanying_callback_signature','')
             if callbackSignature == '' or callbackSignature == headSignature:
                 logging.info(f'callback signature match: appId={appId}, service={service}')
+                if not logged:
+                    lanying_logging.log_im_text('im_input', appId, data)
+                    logged = True
                 executor.submit(handle_lanying_messages, (config, service, data))
             else:
                 logging.info(f'callback signature not match: appId={appId}, service={service}')

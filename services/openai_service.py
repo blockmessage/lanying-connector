@@ -54,7 +54,7 @@ import lanying_agent_tools
 import lanying_operational_storage
 import lanying_gift_quota
 import lanying_paige
-from lanying_logging import omit_model_log_content
+from lanying_logging import log_im_text, omit_model_log_content
 from lanying_ai_chat_pipeline import (
     ChatHandlerResult, ModelResponse, PresetResolution, Prompt, ReplyResult,
     ToolRunResult,
@@ -6562,6 +6562,7 @@ def sync_messages():
     text = request.get_data(as_text=True)
     msg = json.loads(text)
     app_id = str(msg['appId'])
+    log_im_text('sync_input', app_id, msg)
     logging.info('receive sync messages start | app_id:%s msg_id:%s', app_id, msg.get('msgId', ''))
     try:
         config = lanying_config.get_lanying_connector(app_id)
@@ -6703,6 +6704,8 @@ def wait_sync_messages(future: Future, msg, message_quota_trace_id):
     message_quota_usage = lanying_message_quota_usage.get_usage(message_quota_trace_id)
     logging.info('receive sync messages finish | app_id:%s msg_id:%s messages:%s',
                  msg.get('appId', ''), msg.get('msgId', ''), len(messages))
+    for message in messages:
+        log_im_text('sync_output', msg.get('appId'), message, source_message_id=msg.get('msgId'))
     result = {'code':200, 'data':{'messages': messages, 'message_quota_usage': message_quota_usage}}
     json_str = json.dumps(result)
     yield json_str[heartbeat_cnt:]

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import threading
 import types
 import unittest
@@ -69,6 +70,25 @@ class PrivateAssistTest(unittest.TestCase):
         self.assertEqual(200, self.call({'access-token': 'cluster'}, app_id='public-app'))
         self.ai.check_message_rate.return_value = {'result': 'error'}
         self.assertEqual(429, self.call(self.header))
+
+    def test_only_authenticated_failures_record_ids_at_each_stage(self):
+        ids = {'usage_context': {'request_id': 'req'}, 'call_id': 'call'}
+        with self.assertNoLogs('lanying.ai_io'):
+            self.assertEqual(401, self.call({'Authorization': 'Bearer invalid'}, **ids))
+        with self.assertLogs('lanying.ai_io') as logs:
+            self.ai.check_message_rate.return_value = {'result': 'error'}
+            self.assertEqual(429, self.call(self.header, **ids))
+            self.ai.check_message_rate.return_value = {'result': 'ok'}
+            self.assertEqual(10002, self.call(self.header, target_language='invalid', **ids))
+            self.execute.side_effect = json.JSONDecodeError('invalid JSON', '', 0)
+            self.assertEqual(10002, self.call({'access-token': 'cluster'}, **ids))
+        records = [json.loads(record.getMessage()) for record in logs.records]
+        self.assertEqual([429, 10002, 10002], [record['code'] for record in records])
+        self.assertEqual('JSONDecodeError', records[-1]['error_type'])
+        for record in records:
+            self.assertEqual(('assist_error', 'req', 'call'),
+                             (record['event'], record['request_id'], record['call_id']))
+            self.assertNotIn('text', record)
 
     def test_voice_lookup_has_a_separate_private_rate_bucket(self):
         data = {'tool': 'voices', 'app_id': 'app-A', 'user_id': '16'}

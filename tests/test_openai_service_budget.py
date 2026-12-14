@@ -379,6 +379,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
 
     def test_messages_callback_omits_card_urls_including_reply_rejection(self):
         from flask import request
+        import lanying_logging
         from lanying_logging import register_http_logging
         from test_embedding_submission import load_functions
 
@@ -396,7 +397,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             result = m.handle_chat_message_try(cfg, m.normalize_card_message(msg), 1, '200')
             self.assertEqual('error', result['result'])
 
-        ns = dict(app=app, request=request, json=json, logging=logging, lanying_config=config,
+        ns = dict(app=app, request=request, json=json, logging=logging, lanying_config=config, lanying_logging=lanying_logging,
                   addMsgReceivedCnt=mock.Mock(), executor=worker, handle_lanying_messages=handle_message)
         load_functions('lanying_connector.py', {'messages'}, ns)
         app.add_url_rule('/messages', view_func=ns['messages'], methods=['POST'])
