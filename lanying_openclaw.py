@@ -12,6 +12,7 @@ import json
 import hashlib
 import threading
 import lanying_vendor
+import lanying_openai_compat
 import lanying_operational_storage
 import requests
 from lanying_async import executor
@@ -6674,7 +6675,14 @@ def sync_model_config_and_wait(app_id, node_id, wait_timeout_ms=CONFIG_SYNC_WAIT
         'data': build_config_sync_response_data(True, False, True, False, sync_id, latest_node)
     }
 
-def get_model_patch_config(app_id, node_id=None, primary="openai/gpt-5-mini", fallbacks=['volcengine/Doubao-1.5-pro-32k', 'volcengine/DeepSeek-R1']):
+def _effective_chat_model_id(model_id):
+    vendor, separator, model = model_id.strip().partition('/')
+    if not separator:
+        vendor, model = 'openai', vendor
+    return vendor, lanying_openai_compat.resolve_chat_model(vendor, model)
+
+
+def get_model_patch_config(app_id, node_id=None, primary="openai/gpt-6-luna", fallbacks=['volcengine/Doubao-1.5-pro-32k', 'volcengine/DeepSeek-R1']):
     config = lanying_config.get_lanying_connector(app_id)
     if config:
         token = config.get('access_token', '')
@@ -6695,10 +6703,13 @@ def get_model_patch_config(app_id, node_id=None, primary="openai/gpt-5-mini", fa
                             chatbot_model = f"{chatbot_vendor}/{chatbot_model}"
                         if chatbot_model != '':
                             use_primary = chatbot_model
-            use_fallbacks = [model for model in use_fallbacks if str(model).strip() != use_primary]
+            seen = {_effective_chat_model_id(use_primary)}
             new_fallbacks = []
             for fallback in use_fallbacks:
-                new_fallbacks.append(f"lanying/{fallback}")
+                effective = _effective_chat_model_id(fallback)
+                if effective not in seen:
+                    seen.add(effective)
+                    new_fallbacks.append(f"lanying/{fallback}")
             return {
                 "models": {
                     "providers": {

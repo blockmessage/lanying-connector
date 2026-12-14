@@ -205,6 +205,22 @@ class OpenClawProbeTests(unittest.TestCase):
         self.assertNotIn("preset_prompt_hook", checks)
         self.assertNotIn("workspace_files", checks)
 
+    def test_patch_deduplicates_fallbacks_by_effective_model(self):
+        m = lanying_openclaw
+        for vendor in ('openai', '', 'custom_vendor_a'):
+            bot = {'preset': {'vendor': vendor, 'model': 'gpt-5-mini'}}
+            with mock.patch.object(m, 'get_node_chatbot_id', return_value='bot'), \
+                 mock.patch.object(m.lanying_chatbot, 'get_chatbot', return_value=bot):
+                patch = m.get_model_patch_config('app', 'node', fallbacks=[
+                    'openai/gpt-6-luna', 'openai/gpt-5-mini', 'other/backup'])
+            config = patch['agents']['defaults']['model']
+            primary = vendor + '/gpt-5-mini' if vendor else 'gpt-5-mini'
+            self.assertEqual('lanying/' + primary, config['primary'])
+            expected = ['lanying/other/backup']
+            if vendor == 'custom_vendor_a':
+                expected.insert(0, 'lanying/openai/gpt-6-luna')
+            self.assertEqual(expected, config['fallbacks'])
+
     def test_get_model_list_returns_stable_sorted_models(self):
         m = lanying_openclaw
         raw_models = [

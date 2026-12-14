@@ -1102,6 +1102,13 @@ def list_models(app_id, *, custom_vendors=None):
             iter_configs = _sort_model_configs_for_display(module_configs)
         for config in iter_configs:
             new_config = copy.deepcopy(config)
+            if config['type'] == 'chat':
+                actual = lanying_openai_compat.resolve_chat_model(vendor, config['model'])
+                if actual != config['model']:
+                    # Keep the alias visible to existing clients, with the effective price and limits.
+                    target = next(c for c in iter_configs if c['type'] == 'chat' and c['model'] == actual)
+                    new_config = dict(target, model=config['model'])
+                    new_config.pop('is_default', None)
             _sanitize_model_config(new_config)
             new_config['vendor'] = vendor
             new_config['is_custom_vendor'] = False
@@ -1162,6 +1169,9 @@ def get_vendor_by_model(model):
 def get_model_config(app_id, vendor, model, type, vendor_info=None):
     if vendor is None:
         vendor = get_vendor_by_model(model)
+    requested_model = model
+    if type == 'chat':
+        model = lanying_openai_compat.resolve_chat_model(vendor, model)
     if vendor in vendor_to_module:
         module = vendor_to_module.get(vendor)
         if module:
@@ -1172,6 +1182,8 @@ def get_model_config(app_id, vendor, model, type, vendor_info=None):
                     if model == now_model:
                         new_config = copy.deepcopy(config)
                         new_config['vendor'] = vendor
+                        if requested_model != model:
+                            new_config['requested_model'] = requested_model
                         new_config['is_custom_vendor'] = False
                         new_config['api_key_type'] = 'share'
                         if new_config['type'] == 'chat':

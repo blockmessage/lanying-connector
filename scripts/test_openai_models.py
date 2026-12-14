@@ -25,7 +25,7 @@ def is_modern_reasoning_model(model):
         return True
     if model.startswith("o4-mini"):
         return True
-    return model.startswith("gpt-5")
+    return model.startswith(("gpt-5", "gpt-6"))
 
 
 def list_openai_chat_models(include_hidden):

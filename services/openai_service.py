@@ -476,6 +476,8 @@ def handle_request(request, request_type):
     if model_config is None:
         return {'result':'error', 'msg':'model not exist.', 'code':'invalid_model'}
     vendor = model_config['vendor']
+    if model_config.get('requested_model'):
+        model = preset['model'] = model_config['model']
     model_res = check_model_allow(model_config, model)
     if model_res['result'] == 'error':
         logging.info(f"check_model_allow deny: app_id={app_id}, msg={model_res['msg']}")
@@ -698,7 +700,9 @@ def forward_request(app_id, request, auth_info, force_no_stream, request_type, f
         if force_no_stream:
             stream = False
         drop_stream_usage_line = False
-        if 'model' in request_json and request_json['model'] != model:
+        if request.path == '/v1/chat/completions' and model in ('gpt-6-luna', 'gpt-6.2-sol'):
+            request_json = lanying_openai_compat.apply_openai_chat_model(request_json, model)
+        elif 'model' in request_json and request_json['model'] != model:
             request_json['model'] = model
         if stream:
             stream_options = request_json.get('stream_options') or {}
@@ -3857,6 +3861,9 @@ def add_message_statistic(app_id, config, preset, response, model_config, usage_
     try:
         # Enrich a local copy; callers may reuse attribution across model calls.
         usage_metadata = dict(usage_metadata) if usage_metadata is not None else None
+        if model_config.get('requested_model'):
+            usage_metadata = dict(usage_metadata or {}, requested_model=model_config['requested_model'])
+            preset = dict(preset, model=model_config['model'])
         api_key_type = model_config['api_key_type']
         model_type = model_config.get('type', '')
         vendor = model_config.get('vendor', '')

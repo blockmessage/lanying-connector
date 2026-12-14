@@ -3,6 +3,23 @@ import json
 import logging
 
 
+def resolve_chat_model(vendor, model):
+    if vendor == 'openai' and model == 'gpt-5-mini':
+        return 'gpt-6-luna'
+    return model
+
+
+def apply_openai_chat_model(preset, model):
+    # Keep saved presets unchanged, including the retired model's minimal effort.
+    preset = dict(preset, model=model)
+    if model == 'gpt-6-luna' and (preset.get('tools') or preset.get('reasoning_effort') == 'minimal'):
+        preset['reasoning_effort'] = 'none'
+    elif model == 'gpt-6.2-sol' and preset.get('reasoning_effort') == 'none':
+        # A chatbot switched from Luna may still carry its saved effort.
+        del preset['reasoning_effort']
+    return preset
+
+
 def chat_timeout_options(prepare_info):
     timeout = (prepare_info.get('auth_info') or {}).get('request_timeout_seconds')
     return {'timeout': timeout} if timeout else {}

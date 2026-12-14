@@ -111,10 +111,10 @@ def main():
         version = post(session, 'assist', dict(identity, tool='check'))['version']
         models = post(session, 'models', {'app_id': args.app_id})['models']
         model = model_choice('chat', models)
-        if model != ('openai', 'gpt-5-mini'):
-            parser.error(f'Expected openai/gpt-5-mini, found {model}')
+        if model not in (('openai', 'gpt-6-luna'), ('openai', 'gpt-5-mini')):
+            parser.error(f'Expected openai/gpt-6-luna, found {model}')
         session.headers['X-Lanying-AI-Config-Version'] = version
-        print(f'{PROMPT_VERSION} | openai/gpt-5-mini | context={args.context_file or "fixed sample"}', flush=True)
+        print(f'{PROMPT_VERSION} | openai/gpt-6-luna | context={args.context_file or "fixed sample"}', flush=True)
         passed = 0
         for trial in range(1, 6):
             rid = str(uuid.uuid4())

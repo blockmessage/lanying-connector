@@ -26,7 +26,7 @@ from lanying_logging import log_ai_io, log_assist_chat_input, omit_model_log_con
 
 PROMPT_VERSION = 'message-assist-v7'
 # Results cached under earlier eligibility rules may come from an unsupported adapter.
-MODEL_CAPABILITIES_VERSION = 2
+MODEL_CAPABILITIES_VERSION = 3
 DEFAULT_USER_MONTHLY_QUOTA = 300
 QUOTA_TIME_ZONE = timezone(timedelta(hours=8))
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
@@ -37,8 +37,8 @@ LANGUAGE_NAMES = {
 }
 LANGUAGES = os.getenv('LANYING_AI_ASSIST_LANGUAGES', ','.join(LANGUAGE_NAMES)).split(',')
 MODELS = {
-    'chat': os.getenv('LANYING_AI_ASSIST_CHAT_MODEL', 'gpt-5-mini'),
-    'vision': os.getenv('LANYING_AI_ASSIST_VISION_MODEL', 'gpt-5-mini'),
+    'chat': os.getenv('LANYING_AI_ASSIST_CHAT_MODEL', 'gpt-6-luna'),
+    'vision': os.getenv('LANYING_AI_ASSIST_VISION_MODEL', 'gpt-6-luna'),
     'transcribe': os.getenv('LANYING_AI_ASSIST_TRANSCRIBE_MODEL', 'whisper-1'),
     'synthesize': os.getenv('LANYING_AI_ASSIST_SYNTHESIZE_MODEL', 'tts-1'),
 }
@@ -319,7 +319,7 @@ def get_model(app_id, kind, overrides=None, providers=None):
         config = getter(app_id, vendor, model)
     if not config or not supports_model(kind, config, handler):
         raise AssistError(10027, 'AI 模型尚未配置或不可用')
-    return vendor, model, copy.deepcopy(config)
+    return vendor, config['model'] if config.get('requested_model') else model, copy.deepcopy(config)
 
 
 def authorize_model(app, config, model_config, timeout, vendor_info=None, before_auto_recharge=None):
@@ -604,6 +604,9 @@ def execute(data, expected_version=None, user_monthly_quota=None):
 
     trace = {key: metadata[key] for key in ('request_id', 'call_id', 'message_id', 'user_id', 'source') if key in metadata}
     trace.update(app_id=app, tool=tool, vendor=vendor, model=model)
+
+    if model_config.get('requested_model'):
+        trace['requested_model'] = model_config['requested_model']
 
     def authorize(vendor_info=None):
         with ExitStack() as admission:

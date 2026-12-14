@@ -424,14 +424,15 @@ class MessageAssistTest(unittest.TestCase):
             ('analyze_image', {}, {'text': 'A picture'}),
         )
         options = (
-            ('gpt-5', 'minimal'), ('gpt-5-nano', 'minimal'),
+            ('gpt-6.1-terra', 'none'), ('gpt-6.2-sol', None),
+            ('gpt-5-mini', 'none'), ('gpt-5', 'minimal'), ('gpt-5-nano', 'minimal'),
             ('gpt-5.1', 'none'), ('gpt-5.2', 'none'),
             ('gpt-5.4', 'none'), ('gpt-5.4-mini', 'none'), ('gpt-5.4-nano', 'none'),
             ('o1', 'low'), ('o3', 'low'), ('o4-mini', 'low'),
             ('gpt-4.1-mini', None),
         )
         with patch.dict(sys.modules, {'services': types.SimpleNamespace(openai_service=ai)}), \
-             patch.dict(assist.MODELS, {'chat': 'gpt-5-mini', 'vision': 'gpt-5-mini'}), \
+             patch.dict(assist.MODELS, {'chat': 'gpt-6-luna', 'vision': 'gpt-6-luna'}), \
              patch.object(lanying_config, 'get_message_assist_models', return_value={}) as overrides, \
              patch.object(assist, 'service_config', return_value={}), \
              patch.object(assist, 'authorize_model', return_value={}), \
@@ -442,8 +443,8 @@ class MessageAssistTest(unittest.TestCase):
                     chat.return_value = {'result': 'ok', 'reply': json.dumps(answer)}
                     assist.execute(dict(fields, tool=tool, app_id='app-A', user_id='16', target_language='en'))
                     preset = openai.format_preset(chat.call_args.args[3], chat.call_args.kwargs['model_config'])
-                    self.assertEqual('gpt-5-mini', preset['model'])
-                    self.assertEqual('minimal', preset['reasoning_effort'])
+                    self.assertEqual('gpt-6-luna', preset['model'])
+                    self.assertEqual('none', preset['reasoning_effort'])
 
             chat.return_value = {'result': 'ok', 'reply': '{"text":"Hello"}'}
             for model, effort in options:
@@ -454,13 +455,45 @@ class MessageAssistTest(unittest.TestCase):
                     preset = chat.call_args.args[3]
                     config = chat.call_args.kwargs['model_config']
                     outgoing = openai.format_preset(preset, config)
-                    self.assertEqual(model, outgoing['model'])
+                    if model == 'gpt-5-mini':
+                        self.assertEqual('gpt-6-luna', outgoing['model'])
+                        self.assertEqual(model, config['requested_model'])
+                        self.assertEqual(0.43, config['quota'])
+                        self.assertEqual(0.33, config['quota_without_content_security'])
+                    else:
+                        self.assertEqual(model, outgoing['model'])
                     if effort is None:
                         self.assertNotIn('reasoning_effort', preset)
                         self.assertNotIn('reasoning_effort', outgoing)
                     else:
                         self.assertEqual(effort, outgoing['reasoning_effort'])
                         self.assertNotIn('reasoning_effort', openai.format_preset({'model': model}, config))
+
+    def test_builtin_alias_lists_actual_quota_and_limits_without_becoming_default(self):
+        import lanying_vendor as vendor
+        records = vendor.list_models('app', custom_vendors=[])
+        models = {m['model']: m for m in records if m['vendor'] == 'openai' and m['type'] == 'chat'}
+        alias = models['gpt-5-mini']
+        actual = vendor.get_chat_model_config('app', 'openai', 'gpt-5-mini')
+        for field in ('quota', 'quota_without_content_security', 'token_limit', 'max_output_tokens',
+                      'support_vision', 'function_call', 'reasoning'):
+            self.assertEqual(actual[field], alias[field])
+        self.assertFalse(alias.get('is_default'))
+        self.assertTrue(models['gpt-6-luna']['is_default'])
+        self.assertNotIn('requested_model', alias)
+
+    def test_old_builtin_preset_uses_luna_without_rewriting_saved_model(self):
+        import lanying_vendor_openai as openai
+        saved = {'vision': {'vendor': 'openai', 'model': 'gpt-5-mini'}}
+        _, actual, config = assist.get_model('app', 'vision', saved)
+        self.assertEqual('gpt-6-luna', actual)
+        self.assertEqual('gpt-5-mini', saved['vision']['model'])
+        preset = {'model': 'gpt-5-mini', 'reasoning_effort': 'minimal'}
+        sent = openai.format_preset(preset, config)
+        self.assertEqual({'model': 'gpt-6-luna', 'reasoning_effort': 'none'}, sent)
+        self.assertEqual('gpt-5-mini', preset['model'])
+        with patch.dict(assist.MODELS, {'chat': 'openai/gpt-5-mini'}):
+            self.assertEqual(actual, assist.get_model('app', 'chat')[1])
 
     def test_custom_openai_endpoints_do_not_inherit_catalog_reasoning_effort(self):
         provider = 'custom_vendor_test'
@@ -472,6 +505,8 @@ class MessageAssistTest(unittest.TestCase):
                            ]}
                 overrides = {'chat': {'vendor': provider, 'model': model}}
                 _, _, config = assist.get_model('app-A', 'chat', overrides, {provider: profile})
+                self.assertEqual(model, config['model'])
+                self.assertNotIn('requested_model', config)
                 self.assertNotIn('message_assist_reasoning_effort', config)
 
     def test_no_prompt_identity_in_shared_translation(self):
@@ -627,7 +662,7 @@ class MessageAssistTest(unittest.TestCase):
         self.assertFalse(probe.verify(good))
         self.assertTrue(probe.verify(copied))
         self.assertTrue(probe.verify(broken_link))
-        responses = [{'version': 'test'}, {'models': {'chat': {'vendor': 'openai', 'model': 'gpt-5-mini'}}},
+        responses = [{'version': 'test'}, {'models': {'chat': {'vendor': 'openai', 'model': 'gpt-6-luna'}}},
                      copied, good, good, good, good]
         with patch.dict(probe.os.environ, {'LANYING_CONNECTOR_ACCESS_TOKEN': 'test'}), \
              patch.object(sys, 'argv', ['check_quote_translation', '--app-id', 'test', '--user-id', '16']), \

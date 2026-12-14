@@ -57,7 +57,7 @@ def _is_modern_reasoning_model(model):
         return True
     if model.startswith("o3-"):
         return True
-    if model.startswith("gpt-5"):
+    if model.startswith(("gpt-5", "gpt-6")):
         return True
     return model in ['o3', 'o4-mini']
 
@@ -133,13 +133,26 @@ def _sort_openai_model_configs(configs):
 def model_configs():
     return _sort_openai_model_configs([
         _priced_chat_model_config(
+            'gpt-6-luna', 0.43, 0.10, 0.50, 1050000, 128000,
+            is_default=True, support_vision=True, function_call=True, reasoning=True,
+            message_assist_reasoning_effort='none'
+        ),
+        _priced_chat_model_config(
+            'gpt-6.1-terra', 2.30, 1.00, 5.00, 1050000, 128000,
+            support_vision=True, function_call=True, reasoning=True,
+            message_assist_reasoning_effort='none'
+        ),
+        _priced_chat_model_config(
+            'gpt-6.2-sol', 4.37, 2.00, 10.00, 1050000, 128000,
+            input_token_limit=922000, support_vision=True, function_call=True, reasoning=True
+        ),
+        _priced_chat_model_config(
             'gpt-5-mini',
             0.94,
             0.25,
             2.0,
             400000,
             128000,
-            is_default=True,
             support_vision=True,
             function_call=True,
             reasoning=True,
@@ -734,6 +747,8 @@ def format_preset(preset, model_config):
     if not model_config.get('function_call', True):
         ret.pop('tools', None)
         ret.pop('tool_choice', None)
+    if model_config.get('is_origin_vendor') and model_config.get('model') in ('gpt-6-luna', 'gpt-6.2-sol'):
+        ret = lanying_openai_compat.apply_openai_chat_model(ret, model_config['model'])
     if 'stream' in ret and ret['stream'] == True:
         ret['stream_options'] = {
             'include_usage': True

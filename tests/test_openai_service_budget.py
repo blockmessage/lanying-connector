@@ -3700,6 +3700,55 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual('policy', preset['messages'][0]['content'])
             self.assertEqual(message, preset['messages'][-1])
 
+    def test_sol_forwarding_omits_inherited_none(self):
+        m = importlib.import_module('openai_service')
+        for stream in (True, False):
+            request = mock.Mock(path='/v1/chat/completions')
+            request.get_data.return_value = json.dumps({'model': 'openai/gpt-6.2-sol', 'messages': [],
+                                                        'stream': stream, 'reasoning_effort': 'none'})
+            with mock.patch.object(m.requests, 'post', create=True) as post:
+                m.forward_request('app', request, {}, False, 'json', None, 'gpt-6.2-sol')
+            sent = json.loads(post.call_args.kwargs['data'])
+            self.assertNotIn('reasoning_effort', sent)
+            self.assertEqual('gpt-6.2-sol', sent['model'])
+
+    def test_retired_mini_forwarding_and_usage(self):
+        m = importlib.import_module('openai_service')
+        config = {'model': 'gpt-6-luna', 'requested_model': 'gpt-5-mini',
+                  'vendor': 'openai', 'type': 'chat', 'api_key_type': 'share',
+                  'quota': 0.43, 'quota_without_content_security': 0.33}
+        for stream in (True, False):
+            with self.subTest(stream=stream), ExitStack() as stack:
+                self._mock_api_chat_access(stack, m, 'openai')
+                m.lanying_vendor.get_chat_model_config.return_value = config
+                post = stack.enter_context(mock.patch.object(m.requests, 'post', create=True))
+                post.return_value.status_code = 429
+                request = mock.Mock(path='/v1/chat/completions', headers={})
+                request.get_data.return_value = json.dumps({'model': 'openai/gpt-5-mini', 'messages': [],
+                                                            'stream': stream, 'reasoning_effort': 'minimal'})
+                m.handle_request(request, 'json')
+                sent = json.loads(post.call_args.kwargs['data'])
+                self.assertEqual('gpt-6-luna', sent['model'])
+                self.assertEqual('none', sent['reasoning_effort'])
+                self.assertEqual(stream, sent['stream'])
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=object(), create=True))
+            stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+            stack.enter_context(mock.patch.object(m, 'add_quota_used_statistic'))
+            stack.enter_context(mock.patch.object(m, 'maybe_trace_message_quota_usage'))
+            stack.enter_context(mock.patch.object(m, 'maybe_statistic_ai_capsule'))
+            log = stack.enter_context(mock.patch.object(m, 'add_message_quota_usage_log'))
+            for security, expected in [('off', 0.33), ('on', 0.43)]:
+                m.add_message_statistic('app', {'product_id': 1, 'chatbot': {'content_security': security}},
+                                        {'model': 'gpt-5-mini', 'messages': []},
+                                        {'usage': {'prompt_tokens': 20, 'completion_tokens': 12, 'total_tokens': 32}},
+                                        config, usage_metadata={'request_id': 'request-1'})
+                entry = log.call_args.args[0]
+                self.assertEqual(expected, entry['quota'])
+                self.assertEqual('gpt-6-luna', entry['model'])
+                self.assertEqual('gpt-5-mini', entry['extra_metadata']['requested_model'])
+                self.assertEqual('request-1', entry['extra_metadata']['request_id'])
+
     def test_add_message_statistic_writes_quota_usage_to_mysql(self):
         try:
             m = importlib.import_module('openai_service')

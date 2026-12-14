@@ -599,7 +599,7 @@ class VendorProtocolContractTests(unittest.TestCase):
         m = importlib.import_module('lanying_vendor_openai')
         chat_models = [item for item in m.model_configs() if item.get('type') == 'chat']
         self.assertTrue(len(chat_models) > 1)
-        self.assertEqual(chat_models[0].get('model'), 'gpt-5-mini')
+        self.assertEqual(chat_models[0].get('model'), 'gpt-6-luna')
         self.assertEqual(chat_models[0].get('is_default'), True)
         remaining_models = [item.get('model') for item in chat_models[1:]]
         gpt_models = [item for item in remaining_models if item.startswith('gpt')]
@@ -608,6 +608,33 @@ class VendorProtocolContractTests(unittest.TestCase):
         self.assertEqual(remaining_models, gpt_models + o_models + other_models)
         self.assertEqual(gpt_models, sorted(gpt_models, reverse=True))
         self.assertEqual(o_models, sorted(o_models, reverse=True))
+
+    def test_gpt6_chat_parameters_and_prices(self):
+        m = importlib.import_module('lanying_vendor_openai')
+        pricing = importlib.import_module('lanying_vendor_pricing')
+        models = {item['model']: item for item in m.model_configs()}
+        for model, inp, out in [('gpt-6-luna', 0.1, 0.5), ('gpt-6.1-terra', 1, 5), ('gpt-6.2-sol', 2, 10)]:
+            config = models[model]
+            self.assertTrue(config['support_vision'])
+            self.assertEqual((config['input_price'], config['output_price']), (inp, out))
+            self.assertEqual(config['quota'], pricing.calc_adjusted_points(inp, out))
+            preset = m.format_preset({'model': model, 'max_tokens': 512, 'temperature': 0.9,
+                                      'messages': [{'role': 'system', 'content': 'Translate'}]}, config)
+            self.assertEqual(preset['max_completion_tokens'], 512)
+            self.assertEqual(preset['messages'][0]['role'], 'developer')
+            self.assertNotIn('temperature', preset)
+        luna = {'model': 'gpt-6-luna', 'tools': [{'type': 'function', 'function': {'name': 'lookup'}}]}
+        self.assertEqual(m.format_preset(luna, models['gpt-6-luna'])['reasoning_effort'], 'none')
+
+    def test_sol_omits_inherited_none_without_changing_the_saved_preset(self):
+        m = importlib.import_module('lanying_vendor_openai')
+        config = next(c for c in m.model_configs() if c['model'] == 'gpt-6.2-sol')
+        preset = {'model': config['model'], 'reasoning_effort': 'none'}
+        self.assertNotIn('reasoning_effort', m.format_preset(preset, config))
+        self.assertEqual('none', preset['reasoning_effort'])
+        self.assertEqual('low', m.format_preset(dict(preset, reasoning_effort='low'), config)['reasoning_effort'])
+        custom = dict(config, is_origin_vendor=False)
+        self.assertEqual('none', m.format_preset(preset, custom)['reasoning_effort'])
 
     def test_openai_new_gpt_model_quotas_follow_pricing_formula(self):
         m = importlib.import_module('lanying_vendor_openai')
