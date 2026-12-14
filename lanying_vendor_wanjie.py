@@ -128,17 +128,7 @@ def chat(prepare_info, preset, model_config):
         response = requests.request("POST", url, headers=headers, json=final_preset, timeout=request_timeout)
         logging.info(f"wanjie chat_completion finish | code={response.status_code}")
         if response.status_code != 200:
-            response_json = {}
-            try:
-                response_json = response.json()
-            except Exception:
-                pass
-            return {
-                'result': 'error',
-                'reason': 'bad_status_code',
-                'status_code': response.status_code,
-                'response': response_json
-            }
+            return lanying_vendor_openai.chat_http_error(prepare_info, response)
         res = response.json()
         usage = res.get('usage', {})
         response_message = res['choices'][0]['message']

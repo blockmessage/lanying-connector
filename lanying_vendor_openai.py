@@ -545,6 +545,18 @@ def format_chat_request(prepare_info, preset, model_config):
     return final_preset
 
 
+def chat_http_error(prepare_info, response):
+    try:
+        body = response.json()
+    except Exception:
+        body = {}
+    result = {'result': 'error', 'reason': 'bad_status_code',
+              'status_code': response.status_code, 'response': body}
+    if 'assist_input_trace' in prepare_info:
+        result['upstream_request_id'] = response.headers.get('x-request-id')
+    return result
+
+
 def chat_exception_result(prepare_info, error):
     logging.error("chat adapter error | error_type:%s", type(error).__name__)
     result = {'result': 'error', 'reason': 'exception'}
@@ -639,17 +651,7 @@ def chat(prepare_info, preset, model_config):
                 record_reasoning_usage(result, usage)
                 return result
             else:
-                response_json = {}
-                try:
-                    response_json = response.json()
-                except Exception as e:
-                    pass
-                return {
-                    'result': 'error',
-                    'reason': 'bad_status_code',
-                    'status_code': response.status_code,
-                    'response': response_json
-                }
+                return chat_http_error(prepare_info, response)
     except Exception as e:
         return chat_exception_result(prepare_info, e)
 

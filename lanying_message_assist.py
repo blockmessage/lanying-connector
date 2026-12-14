@@ -337,10 +337,25 @@ def authorize_model(app, config, model_config, timeout, vendor_info=None, before
     return auth
 
 
-def log_model_error(trace, status=None, error_type=None):
-    # Adapter bodies and exception messages can contain credentials or media.
+def log_model_error(trace, status=None, error_type=None, *, body=None, upstream_id=None, api_key=None):
     if type(status) is int and 100 <= status <= 599:
-        log_ai_io('model_error', **trace, error_type='upstream_http_error', status_code=status)
+        # Only record bounded diagnostic fields, never headers or the full response.
+        details = {}
+        secrets = (api_key, os.getenv('LANYING_CONNECTOR_OPENAI_PROXY_API_KEY'))
+        if isinstance(upstream_id, str) and re.fullmatch(r'[a-zA-Z0-9._:-]{1,128}', upstream_id):
+            details['upstream_request_id'] = upstream_id
+        error = body.get('error') if isinstance(body, dict) else None
+        if isinstance(error, dict):
+            for key in ('code', 'type', 'message'):
+                value = error.get(key)
+                if type(value) is int or (isinstance(value, str) and 0 < len(value) <= 1024):
+                    details['upstream_error_' + key] = value
+        for field, value in details.items():
+            if isinstance(value, str):
+                for secret in secrets:
+                    if isinstance(secret, str) and secret:
+                        details[field] = details[field].replace(secret, '[REDACTED]')
+        log_ai_io('model_error', **trace, error_type='upstream_http_error', status_code=status, **details)
     else:
         if error_type not in ('timeout', 'connection', 'adapter_error'):
             error_type = 'provider_error'
@@ -362,7 +377,20 @@ def audio_request(auth, suffix, timeout, *, trace, **kwargs):
     with requests.post(url, headers=headers, timeout=(min(5, timeout), timeout), stream=True,
                        allow_redirects=False, **kwargs) as response:
         if response.status_code != 200:
-            log_model_error(trace, status=response.status_code)
+            body = None
+            if str(response.headers.get('Content-Type', '')).lower().startswith('application/json'):
+                try:
+                    raw = bytearray()
+                    for chunk in response.iter_content(8192):
+                        if len(raw) + len(chunk) > 8192:
+                            break
+                        raw.extend(chunk)
+                    else:
+                        body = json.loads(raw)
+                except (ValueError, requests.RequestException):
+                    pass
+            log_model_error(trace, status=response.status_code, body=body,
+                            upstream_id=response.headers.get('x-request-id'), api_key=auth.get('api_key'))
             raise AssistError(10027, 'AI 音频处理失败')
         chunks, size = [], 0
         deadline = time.monotonic() + timeout
@@ -686,7 +714,9 @@ def execute(data, expected_version=None, user_monthly_quota=None):
     ai.add_message_statistic(app, config, preset, response, model_config, usage_metadata=metadata,
                              provider_module=module)
     if response.get('result') == 'error':
-        log_model_error(trace, response.get('status_code'), response.get('error_type'))
+        log_model_error(trace, response.get('status_code'), response.get('error_type'),
+                        body=response.get('response'), upstream_id=response.get('upstream_request_id'),
+                        api_key=auth.get('api_key'))
     check_result(response)
     choices = response.get('choices') or []
     refusal = choices[0].get('message', {}).get('refusal') if choices else None

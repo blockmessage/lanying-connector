@@ -1025,6 +1025,11 @@ class MessageAssistLoggingTest(unittest.TestCase):
         data = {'app_id': 'app', 'user_id': '16', 'tool': 'translate', 'call_id': 'my-call',
                 'text': '你好', 'target_language': 'en', 'usage_context': {'request_id': 'my-request'}}
         cases = (
+            (MagicMock(status_code=404, headers={'x-request-id': 'req_123', 'cookie': 'private-header'},
+                       **{'json.return_value': {'error': {'code': 'model_not_found', 'type': 'invalid_request_error',
+                                                         'message': 'Model deprecated. Authorization: Bearer private-key',
+                                                         'detail': 'private-upstream-body'}}}),
+             'upstream_http_error', 404),
             (MagicMock(status_code=429, **{'json.return_value': {'detail': 'private-upstream-body'}}),
              'upstream_http_error', 429),
             (openai.requests.exceptions.ReadTimeout('private-upstream-timeout'), 'timeout', None),
@@ -1058,6 +1063,11 @@ class MessageAssistLoggingTest(unittest.TestCase):
                 self.assertNotIn('max_tokens', records[0])
                 self.assertEqual(error_type, records[1]['error_type'])
                 self.assertEqual(status, records[1].get('status_code'))
+                if status == 404:
+                    self.assertEqual('req_123', records[1]['upstream_request_id'])
+                    self.assertEqual('model_not_found', records[1]['upstream_error_code'])
+                    self.assertEqual('invalid_request_error', records[1]['upstream_error_type'])
+                    self.assertIn('Model deprecated', records[1]['upstream_error_message'])
                 self.assertNotIn('private-', str(records))
 
     def test_audio_provider_status_is_logged_for_transcription_and_synthesis(self):
@@ -1086,6 +1096,9 @@ class MessageAssistLoggingTest(unittest.TestCase):
             for status in (429, 502):
                 upstream = MagicMock(status_code=status, text='private-upstream-body')
                 upstream.__enter__.return_value = upstream
+                if status == 429:
+                    upstream.headers = {'Content-Type': 'application/json', 'x-request-id': 'req_audio'}
+                    upstream.iter_content.return_value = [b'{"error":', b'{"code":"rate_limit","message":"invalid private-key"}}']
                 with self.subTest(tool=tool, status=status), \
                      patch.dict(sys.modules, {'services': services, 'services.openai_service': ai}), \
                      patch.object(assist, 'service_config', return_value={'product_id': 1}), \
@@ -1109,7 +1122,11 @@ class MessageAssistLoggingTest(unittest.TestCase):
                 self.assertEqual(status, records[1]['status_code'])
                 self.assertNotIn('private-', str(records))
                 self.assertNotIn('synthetic-audio', str(records))
-                upstream.iter_content.assert_not_called()
+                if status == 429:
+                    self.assertEqual('req_audio', records[1]['upstream_request_id'])
+                    self.assertEqual('rate_limit', records[1]['upstream_error_code'])
+                else:
+                    upstream.iter_content.assert_not_called()
         ai.add_message_statistic.assert_not_called()
 
     def test_error_trace_is_omitted_and_context_restored(self):
