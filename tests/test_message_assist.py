@@ -1124,6 +1124,7 @@ class MessageAssistLoggingTest(unittest.TestCase):
         for tool, model, endpoint, params in (
             ('transcribe', 'whisper-1', 'transcriptions', {'media_base64': 'test'}),
             ('synthesize', 'tts-1', 'speech', {'text': 'hello', 'language': 'en'}),
+            ('synthesize', 'tts-1', 'speech', {'text': 'hello', 'language': 'auto'}),
         ):
             data = {'app_id': 'app', 'user_id': '16', 'tool': tool, 'call_id': 'audio-call',
                     'usage_context': {'request_id': 'audio-request'}, **params}

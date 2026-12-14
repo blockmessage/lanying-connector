@@ -43,7 +43,8 @@ class PrivateAssistTest(unittest.TestCase):
     def test_synthesize_requires_supported_language(self):
         request = {'tool': 'synthesize', 'app_id': 'app', 'user_id': '16', 'text': '你好'}
         assist.validate_private_input(dict(request, language='en'))
-        for invalid in (request, dict(request, language='auto')):
+        assist.validate_private_input(dict(request, language='auto'))
+        for invalid in (request, dict(request, language='unsupported')):
             with self.assertRaises(assist.AssistError) as error:
                 assist.validate_private_input(invalid)
             self.assertEqual(10002, error.exception.code)
