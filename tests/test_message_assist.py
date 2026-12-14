@@ -520,18 +520,25 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertIn(f'将 text 完整翻译成 {target} ({language})', system['content'])
                 self.assertIn('目标为简体或繁体中文时，使用指定字形', system['content'])
 
-    def test_translation_prompt_preserves_markdown_link_destinations(self):
-        source = ('请看[指南]、[指南][]、[详细说明][指南]以及[常见问题](https://example.invalid/faq)。'
-                  '\n\n[指南]: https://example.invalid/guide')
+    def test_translation_prompt_preserves_addresses_and_translates_link_labels(self):
+        url = 'https://example.invalid/使用指南?q=%E6%B5%8B%E8%AF%95&ID=A1#章节'
+        source = (f'访问 {url}，或打开 <{url}>。\n'
+                  f'请看[指南]、[指南][]、[详细说明][指南]和[下载](./定价表.xlsx)。\n'
+                  f'地址：[{url}]({url})，预览：![图片](./预览.png)\n\n'
+                  f'[指南]: {url}')
         system, user = assist.prompt({'tool': 'translate', 'text': source, 'target_language': 'ja'}, '16')
         self.assertEqual(source, json.loads(user['content'])['text'])
-        self.assertIn('原样保留链接目标（包括文件名）、引用标识和引用定义',
-                      system['content'])
-        self.assertIn('快捷或折叠式引用的标签译名发生变化时，写成 [译名][原标识]', system['content'])
+        instructions = system['content']
+        self.assertIn('所有网址和链接目标必须逐字照抄', instructions)
+        self.assertIn('裸网址、尖括号自动链接、Markdown 链接和图片的目标、相对路径和文件名', instructions)
+        self.assertIn('保留协议、域名、大小写、路径、查询参数、片段和百分号编码', instructions)
+        self.assertIn('链接的可见文字是普通说明时照常翻译，是网址时原样保留', instructions)
+        self.assertIn('原样保留引用标识和引用定义', instructions)
+        self.assertIn('快捷或折叠式引用的标签译名发生变化时，写成 [译名][原标识]', instructions)
 
     def test_previous_translation_prompt_has_a_different_cache_version(self):
         version = assist.configuration_version()
-        with patch.object(assist, 'PROMPT_VERSION', 'message-assist-v4'):
+        with patch.object(assist, 'PROMPT_VERSION', 'message-assist-v5'):
             self.assertNotEqual(version, assist.configuration_version())
 
     quote_ja = ('金額はコンソールの表示が基準です。こちらでは直接お見積もりできません。'

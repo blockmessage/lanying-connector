@@ -24,7 +24,7 @@ import lanying_redis
 import lanying_token_budget
 from lanying_logging import log_ai_io, log_assist_chat_input, omit_model_log_content
 
-PROMPT_VERSION = 'message-assist-v5'
+PROMPT_VERSION = 'message-assist-v6'
 # Results cached under earlier eligibility rules may come from an unsupported adapter.
 MODEL_CAPABILITIES_VERSION = 2
 DEFAULT_USER_MONTHLY_QUOTA = 300
@@ -411,8 +411,11 @@ def prompt(data, user):
                       '只根据 text 判断源语言，context 仅用于消歧。\n\n'
                       '如果全部正文已经符合目标语言及其书写形式，原样返回 text，包括拼写、标点和空白。'
                       '目标为简体或繁体中文时，使用指定字形。\n\n'
-                      '保留 Markdown 排版和代码。翻译链接的可见文字，原样保留链接目标（包括文件名）、'
-                      '引用标识和引用定义。快捷或折叠式引用的标签译名发生变化时，写成 [译名][原标识]。\n\n'
+                      '所有网址和链接目标必须逐字照抄，包括裸网址、尖括号自动链接、Markdown 链接和图片的目标、'
+                      '相对路径和文件名。保留协议、域名、大小写、路径、查询参数、片段和百分号编码。'
+                      '不要翻译、删减或规范化地址。保留 Markdown 排版和代码。'
+                      '链接的可见文字是普通说明时照常翻译，是网址时原样保留。'
+                      '原样保留引用标识和引用定义。快捷或折叠式引用的标签译名发生变化时，写成 [译名][原标识]。\n\n'
                       '只返回 JSON。text 为完整译文，source_language 为源语言的 BCP 47 代码，无法判断时为 null。'),
         'reply': ('Draft one message for the current user, identified as "self" even if they have not spoken in the context. '
                   'Read the conversation in order and respond to the relevant participant or participants. '
