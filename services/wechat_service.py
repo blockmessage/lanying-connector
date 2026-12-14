@@ -442,8 +442,13 @@ def transform_wechat_msg_to_im_chat_msg(config, app_id, wechat_msg_data, router_
             file_type = 104
             to_type = 1
             result = lanying_im_api.upload_chat_file(app_id, router_res['from'], "mp3", 'audio/mpeg', file_type, to_type, router_res['to'], mp3_audio_filename)
-            if result['result'] == 'ok':
-                attachment['url'] = result['url']
+            download_url = result.get('url')
+            if result['result'] != 'ok' or not download_url:
+                logging.warning(
+                    "wechat voice upload failed | app_id:%s new_msg_id:%s reason:%s",
+                    app_id, wechat_msg_data['newMsgId'], result.get('message', 'missing download URL'))
+                return
+            attachment['url'] = download_url
             extra = {
                 'attachment': attachment,
                 'ext': msg_ext
@@ -491,8 +496,13 @@ def transform_wechat_msg_to_im_groupchat_msg(config, app_id, wechat_msg_data, ro
             file_type = 104
             to_type = 2
             result = lanying_im_api.upload_chat_file(app_id, router_res['from'], "mp3", 'audio/mpeg', file_type, to_type, router_res['to'], mp3_audio_filename)
-            if result['result'] == 'ok':
-                attachment['url'] = result['url']
+            download_url = result.get('url')
+            if result['result'] != 'ok' or not download_url:
+                logging.warning(
+                    "wechat voice upload failed | app_id:%s new_msg_id:%s reason:%s",
+                    app_id, wechat_msg_data['newMsgId'], result.get('message', 'missing download URL'))
+                return
+            attachment['url'] = download_url
             extra = {
                 'attachment': attachment,
                 'config': msg_config,
@@ -1169,13 +1179,20 @@ def download_wechat_image(config, app_id, wechat_msg_data):
 def download_wechat_audio(config, app_id, wechat_msg_data):
     url =  lanying_wechat_chatbot.get_api_server() + "/getMsgVoice"
     headers = lanying_wechat_chatbot.get_headers(app_id)
-    wid = wechat_msg_data['wId']
-    msgId = wechat_msg_data['msgId']
+    voice_attributes = {}
+    try:
+        voice = ET.fromstring(wechat_msg_data.get('content') or '').find('voicemsg')
+        if voice is not None:
+            voice_attributes = voice.attrib
+    except ET.ParseError:
+        # Use the callback's download fields when voice XML is unavailable.
+        pass
+    xml_length = voice_attributes.get('length', '')
     data = {
-        "wId": wid,
-        "msgId": msgId,
-        "length": wechat_msg_data['length'],
-        "bufId": wechat_msg_data['bufId'],
+        "wId": wechat_msg_data['wId'],
+        "msgId": wechat_msg_data['newMsgId'],  # Eyun expects the server message ID.
+        "length": int(xml_length) if xml_length.isdecimal() else wechat_msg_data['length'],
+        "bufId": voice_attributes.get('bufid') or wechat_msg_data['bufId'],
         "fromUser": wechat_msg_data['fromUser']
     }
     logging.info(f"wechat_chatbot download_wechat_audio start | app_id:{app_id}, data:{data}")
