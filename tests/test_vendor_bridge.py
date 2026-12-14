@@ -237,6 +237,94 @@ class VendorBridgeTests(unittest.TestCase):
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0][1], "ai_chat_resp_failed_openai")
 
+    def test_chatbot_logs_actual_openai_payload_and_safe_stream_error(self):
+        import lanying_vendor_openai as adapter
+        auth = {'api_key': 'private-api', 'auth_info': {'single_attempt': True},
+                'chatbot_trace': dict(source='chatbot', message_id=42, request_id='42',
+                                      requested_model='gpt-5-mini')}
+        preset = {'model': 'gpt-5-mini', 'stream': True,
+                  'tools': [{'type': 'function', 'function': {'name': 'search'}}],
+                  'messages': [{'role': 'user', 'content': [
+                      {'type': 'text', 'text': '保留正文'},
+                      {'type': 'image_url', 'image_url': {'url': 'private-photo'}}]}]}
+        upstream = mock.Mock(status_code=404, headers={'x-request-id': 'req_123'})
+        upstream.json.return_value = {'error': {'code': 'model_not_found', 'message': 'missing private-api https://example.test/private-photo'}}
+        with mock.patch.object(adapter.requests, 'request', return_value=upstream) as post, self.assertLogs('lanying.ai_io') as logs:
+            result = lanying_vendor.chat('app', 'openai', auth, preset, module=adapter,
+                                         model_config={'model': 'gpt-6-luna', 'is_origin_vendor': True})
+        self.assertEqual(404, result['status_code'])
+        sent = post.call_args.kwargs['json']
+        request, error = [json.loads(r.getMessage()) for r in logs.records]
+        self.assertEqual(('model_input', 'model_error'), (request['event'], error['event']))
+        self.assertEqual(request['call_id'], error['call_id'])
+        self.assertEqual('gpt-5-mini', request['requested_model'])
+        self.assertEqual('gpt-6-luna', request['model'])
+        self.assertEqual(sent['model'], request['model'])
+        self.assertEqual(sent['tools'], request['tools'])
+        self.assertIn('保留正文', str(request))
+        self.assertNotIn('private-', str(logs.output))
+        self.assertEqual('req_123', error['upstream_request_id'])
+        self.assertEqual('model_not_found', error['upstream_error_code'])
+
+    def test_chatbot_keeps_safe_sse_error_details_with_partial_reply(self):
+        import lanying_vendor_openai as adapter
+        prepared = {'api_key': 'private-key', 'chatbot_trace': {'source': 'chatbot', 'message_id': 42}}
+        preset = {'model': 'gpt-6-luna', 'stream': True, 'messages': []}
+        error = {'code': 'rate_limit', 'type': 'quota', 'extra': 'private-extra',
+                 'message': 'retry later private-key https://example.test/private-file'}
+        for partial in (False, True):
+            frames = [{'choices': [{'delta': {'content': '已有正文'}}]}] if partial else []
+            frames.append({'error': error})
+            upstream = mock.Mock(status_code=200)
+            upstream.iter_content.return_value = [('data: ' + json.dumps(frame) + '\n\n').encode() for frame in frames]
+            with self.subTest(partial=partial), mock.patch.object(
+                    adapter.requests, 'request', return_value=upstream), self.assertLogs('lanying.ai_io') as logs:
+                result = lanying_vendor.chat('app', 'openai', prepared, preset, module=adapter,
+                                             model_config={'model': preset['model']})
+                chunks = list(lanying_vendor.lanying_openai_compat.checked_chat_chunks(result['reply_generator'], 1))
+                self.assertEqual(error, chunks[-1][2])
+                if partial:
+                    self.assertEqual('已有正文', chunks[0][0][0][1]['content'])
+                trace, _ = result['_chatbot_trace']
+                self.assertEqual('rate_limit', trace['upstream_error_code'])
+                self.assertEqual('quota', trace['upstream_error_type'])
+                self.assertEqual('retry later [REDACTED] [REDACTED]', trace['upstream_error_message'])
+                self.assertNotIn('private-', str(trace))
+                self.assertEqual(['model_input'], [json.loads(r.getMessage())['event'] for r in logs.records])
+
+    def test_chatbot_logs_real_model_sent_by_alias_adapters(self):
+        for vendor in ('volcengine', 'ppinfra', 'siliconflow', 'azure'):
+            adapter = getattr(lanying_vendor, 'lanying_vendor_' + vendor)
+            config = {'model': 'alias', 'real_model': 'upstream-id', 'url': 'https://example.test'}
+            preset = {'model': 'alias', 'messages': [], 'stream': True}
+            prepared = {'api_key': 'local', 'chatbot_trace': {'source': 'chatbot', 'requested_model': 'alias'}}
+            with self.subTest(vendor=vendor), mock.patch.object(
+                    adapter.requests, 'request', return_value=mock.Mock(status_code=200)) as post, self.assertLogs(level='INFO') as logs:
+                result = lanying_vendor._chat_attempt(adapter, vendor, prepared, preset, config)
+                record, = [json.loads(r.getMessage()) for r in logs.records if r.name == 'lanying.ai_io']
+                self.assertEqual('alias', record['requested_model'])
+                self.assertEqual('upstream-id', post.call_args.kwargs['json']['model'])
+                self.assertEqual('upstream-id', record['model'])
+                self.assertEqual('upstream-id', result['_chatbot_trace'][0]['model'])
+                self.assertIn('chat request | model:upstream-id', str(logs.output))
+
+    def test_chatbot_retries_keep_message_id_and_separate_attempts(self):
+        prepared = {'chatbot_trace': dict(source='chatbot', message_id=42, requested_model='m')}
+        module = mock.Mock()
+        module.chat.side_effect = [{'result': 'error', 'status_code': 503}, {'result': 'ok', 'reply': 'hi'}]
+        rules = [{'vendor': 'legacy', 'type': 'status_code', 'status_code': '503', 'sleep_time': 0}]
+        preset = {'model': 'm', 'messages': [], 'functions': [
+            {'name': 'f', 'parameters': {}, 'headers': {'X-Key': 'private-header'}}]}
+        with mock.patch.object(lanying_vendor, 'chat_same_model_retry_rules', return_value=rules), self.assertLogs('lanying.ai_io') as logs:
+            result = lanying_vendor.chat_with_same_model_retry(module, 'legacy', prepared, preset, {})
+        first, failure, second = [json.loads(r.getMessage()) for r in logs.records]
+        self.assertEqual(first['call_id'], failure['call_id'])
+        self.assertNotEqual(first['call_id'], second['call_id'])
+        self.assertEqual(second['call_id'], result['_chatbot_trace'][0]['call_id'])
+        self.assertEqual(first['message_id'], second['message_id'])
+        self.assertEqual('f', first['functions'][0]['name'])
+        self.assertNotIn('private-header', str(logs.output))
+
     def test_echoed_image_url_is_kept_out_of_chat_logs_and_retry_alert(self):
         from lanying_ai_chat_pipeline import Prompt, invoke_chat_model
         import lanying_vendor_openai as adapter

@@ -1,4 +1,5 @@
 import lanying_vendor_openai
+from lanying_logging import log_assist_chat_input, log_model_error, trace_chat_stream
 import lanying_vendor_minimax
 import lanying_vendor_baidu
 import lanying_vendor_zhipuai
@@ -1343,6 +1344,36 @@ def normalize_chat_response(resp):
             resp['reply_generator'] = wrapped_generator()
     return resp
 
+def _chat_attempt(module, vendor, prepare_info, preset, model_config):
+    if not isinstance(prepare_info, dict) or 'chatbot_trace' not in prepare_info:
+        return module.chat(prepare_info, preset, model_config)
+
+    prepared = dict(prepare_info)
+    trace = dict(prepared.pop('chatbot_trace'), call_id=uuid.uuid4().hex,
+                 vendor=vendor, model=model_config.get('real_model') or model_config.get('model') or preset.get('model'))
+    if module in (lanying_vendor_openai, lanying_vendor_wanjie):
+        prepared['assist_input_trace'] = trace
+    else:
+        log_assist_chat_input(trace, preset)
+    started = time.monotonic()
+    try:
+        response = module.chat(prepared, preset, model_config)
+    except Exception:
+        log_model_error(dict(trace, duration_ms=round((time.monotonic() - started) * 1000)))
+        raise
+    api_key = prepared.get('api_key') or (prepared.get('auth_info') or {}).get('api_key')
+    if response.get('result') == 'ok':
+        response['_chatbot_trace'] = (trace, started)
+        if response.get('reply_generator') is not None:
+            response['reply_generator'] = trace_chat_stream(response['reply_generator'], trace, api_key)
+    else:
+        log_model_error(dict(trace, duration_ms=round((time.monotonic() - started) * 1000)),
+                        response.get('status_code'), response.get('error_type'),
+                        body=response.get('response'), upstream_id=response.get('upstream_request_id'),
+                        api_key=api_key)
+    return response
+
+
 def chat_with_same_model_retry(module, vendor, prepare_info, preset, model_config):
     # Also covers direct callers, continuations and backup models whose output
     # limit may be smaller than the original model's.
@@ -1352,7 +1383,7 @@ def chat_with_same_model_retry(module, vendor, prepare_info, preset, model_confi
     try_times = 1 if auth_info.get('validation_mode') is True or single_attempt else 3
     for i in range(try_times):
         try:
-            resp = module.chat(prepare_info, preset, model_config)
+            resp = _chat_attempt(module, vendor, prepare_info, preset, model_config)
             if 'result' in resp and resp['result'] == 'ok':
                 return resp
         except Exception as e:
@@ -1450,6 +1481,8 @@ def do_chat_retry(vendor, prepare_info, preset, resp, unique_id):
                         logging.info(f"chat backup start | app_id:{app_id}, vendor:{vendor}, model:{model}, new_vendor:{new_vendor}, new_model:{new_model}")
                         new_auth_info = lanying_config.get_lanying_connector_share_auth_info(new_vendor)
                         new_prepare_info = prepare_chat(app_id, new_vendor, new_auth_info, new_preset)
+                        if 'chatbot_trace' in prepare_info:
+                            new_prepare_info['chatbot_trace'] = prepare_info['chatbot_trace']
                         new_module = get_module(app_id, new_vendor)
                         new_resp = chat_with_same_model_retry(new_module, new_vendor, new_prepare_info, new_preset, new_model_config)
                         if 'result' in new_resp and new_resp['result'] == 'ok':

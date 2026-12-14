@@ -200,15 +200,19 @@ python3 scripts/replay_chat_completions.py
 服务启动成功，就可以在页面上看到收发消息的基本情况了：[http://127.0.0.1:5000](http://127.0.0.1:5000)，祝玩得开心~🚀
 
 
-## AI 助手排障日志
+## AI 排障日志
 
-Connector 默认将通过校验的文本消息回调、同步消息及 AI 助手调用写入
-`log/<主机名>/ai-message.log`。文件按天轮转，保留 7 份压缩归档，当前文件和压缩归档的权限均为 `0600`。
+Connector 默认将通过校验的文本消息回调、同步消息、普通 Chatbot 及 AI 助手调用写入
+`log/<主机名>/info.log` 和容器标准日志（`kubectl logs`）。本地文件按天轮转，保留 365 份压缩归档，新文件和压缩归档权限为 `0600`。
+日志包含对话正文，请限制容器日志和集中采集系统的访问权限。旧独立日志不会迁移或自动删除。
+普通 Chatbot 按 IM 消息 ID 查 `"source":"chatbot"` 的记录，`call_id` 区分重试和工具续问。
+`requested_model` 是请求模型，`model` 是实际调用模型。流式回复在结束时记录 IM 选中的完整回答、工具调用、耗时及用量（可能为估算值），中断时记录已接收的部分。
+
 AI 助手模型输入含提示词、消息正文和有序前文。OpenAI 和万界聊天适配器记录实际发送的消息角色、输出预算和推理档位。
 聊天类工具记录模型回答、`finish_reason` 和解析结果。OpenAI 返回拒答说明时，记录在同一请求的 `model_output.refusal`。
 聊天供应商调用失败时，可用同一请求的 `model_error` 查错误类别及可用的上游 HTTP 状态码。转写和朗读也通过 `model_error` 记录上游非 200 状态码。
 日志保留普通正文的空白和标点，遮盖可识别的凭据和内嵌媒体。
 语音和图片只记文本及元信息。鉴权成功且已取得请求 ID 后，限流、参数校验和执行失败均记录 `assist_error`。
 按客户端 `request_id` 查 AI 调用，按 `call_id` 区分步骤，按 `message_id` 查消息。
-例如在日志目录执行 `zgrep -hF '<request_id>' ai-message.log*`。
+例如在日志目录执行 `zgrep -hF '<request_id>' info.log*`。
 Ratel 缓存命中时不会产生新的 Connector 模型调用记录。

@@ -132,7 +132,7 @@ def chat(prepare_info, preset, model_config):
         url = model_config['url']
         headers = {"Content-Type": "application/json", "api-key": prepare_info['api_key']}
     try:
-        logging.info("azure chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
+        logging.info("azure chat request | model:%s, stream:%s", final_preset.get("model"), final_preset.get("stream", False))
         stream = final_preset.get("stream", False)
         request_timeout = get_request_timeout(prepare_info)
         if stream:

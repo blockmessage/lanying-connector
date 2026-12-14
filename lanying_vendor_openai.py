@@ -554,7 +554,10 @@ def record_reasoning_usage(result, usage):
 def format_chat_request(prepare_info, preset, model_config):
     final_preset = format_preset(preset, model_config)
     if 'assist_input_trace' in prepare_info:
-        log_assist_chat_input(prepare_info['assist_input_trace'], final_preset)
+        trace = prepare_info['assist_input_trace']
+        if trace.get('source') == 'chatbot':
+            trace['model'] = final_preset.get('model', trace['model'])
+        log_assist_chat_input(trace, final_preset)
     return final_preset
 
 
@@ -587,7 +590,7 @@ def chat(prepare_info, preset, model_config):
     api_base, headers = get_api_base_and_headers(prepare_info)
     url = api_base + '/chat/completions'
     final_preset = format_chat_request(prepare_info, preset, model_config)
-    logging.info("openai chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
+    logging.info("openai chat request | model:%s, stream:%s", final_preset.get("model"), final_preset.get("stream", False))
     try:
         stream = final_preset.get("stream", False)
         request_timeout = get_request_timeout(prepare_info)
@@ -617,19 +620,7 @@ def chat(prepare_info, preset, model_config):
                     }
                 }
                 return result
-            else:
-                logging.warning("chat stream request failed | status:%s", response.status_code)
-                response_json = {}
-                try:
-                    response_json = response.json()
-                except Exception as e:
-                    pass
-                return {
-                    'result': 'error',
-                    'reason': 'bad_status_code',
-                    'status_code': response.status_code,
-                    'response': response_json
-                }
+            return chat_http_error(prepare_info, response)
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset, timeout=request_timeout)
             logging.info(f"openai chat_completion finish | code={response.status_code}")

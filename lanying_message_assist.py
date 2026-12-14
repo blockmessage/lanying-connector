@@ -22,7 +22,7 @@ from redis.exceptions import RedisError, WatchError
 import lanying_openai_compat
 import lanying_redis
 import lanying_token_budget
-from lanying_logging import log_ai_io, log_assist_chat_input, omit_model_log_content
+from lanying_logging import log_ai_io, log_model_error, log_assist_chat_input, omit_model_log_content
 
 PROMPT_VERSION = 'message-assist-v7'
 # Results cached under earlier eligibility rules may come from an unsupported adapter.
@@ -335,31 +335,6 @@ def authorize_model(app, config, model_config, timeout, vendor_info=None, before
         raise AssistError(10027, 'AI 模型尚未配置')
     auth.update(single_attempt=True, validation_timeout_seconds=timeout, request_timeout_seconds=timeout)
     return auth
-
-
-def log_model_error(trace, status=None, error_type=None, *, body=None, upstream_id=None, api_key=None):
-    if type(status) is int and 100 <= status <= 599:
-        # Only record bounded diagnostic fields, never headers or the full response.
-        details = {}
-        secrets = (api_key, os.getenv('LANYING_CONNECTOR_OPENAI_PROXY_API_KEY'))
-        if isinstance(upstream_id, str) and re.fullmatch(r'[a-zA-Z0-9._:-]{1,128}', upstream_id):
-            details['upstream_request_id'] = upstream_id
-        error = body.get('error') if isinstance(body, dict) else None
-        if isinstance(error, dict):
-            for key in ('code', 'type', 'message'):
-                value = error.get(key)
-                if type(value) is int or (isinstance(value, str) and 0 < len(value) <= 1024):
-                    details['upstream_error_' + key] = value
-        for field, value in details.items():
-            if isinstance(value, str):
-                for secret in secrets:
-                    if isinstance(secret, str) and secret:
-                        details[field] = details[field].replace(secret, '[REDACTED]')
-        log_ai_io('model_error', **trace, error_type='upstream_http_error', status_code=status, **details)
-    else:
-        if error_type not in ('timeout', 'connection', 'adapter_error'):
-            error_type = 'provider_error'
-        log_ai_io('model_error', **trace, error_type=error_type)
 
 
 def audio_request(auth, suffix, timeout, *, trace, **kwargs):

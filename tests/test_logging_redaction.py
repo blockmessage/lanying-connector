@@ -1,4 +1,5 @@
 import gzip
+import io
 import json
 import os
 from pathlib import Path
@@ -70,9 +71,37 @@ class LoggingRedactionTests(unittest.TestCase):
         self.assertEqual(expected, json.loads(records[2]['messages'][0]['content'])['text'])
         self.assertEqual(expected, records[3]['text'])
 
+    def test_ai_records_reach_info_and_console_once_under_model_log_filter(self):
+        root = logging.getLogger()
+        console = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(root, 'handlers', []), \
+                mock.patch.object(lanying_logging.socket, 'gethostname', return_value='test'), \
+                mock.patch.object(lanying_logging.os, 'getcwd', return_value=folder), \
+                mock.patch.object(lanying_logging.os, 'makedirs'), mock.patch('sys.stderr', console):
+            directory = Path(folder, 'log', 'test')
+            directory.mkdir(parents=True)
+            levels = {logger: logger.level for logger in (root, lanying_logging._ai_io,
+                      logging.getLogger('urllib3.connectionpool'), logging.getLogger('anthropic'), logging.getLogger('openai'))}
+            try:
+                lanying_logging.init_logging()
+                with lanying_logging.omit_model_log_content():
+                    logging.info('private-sdk-trace')
+                    lanying_logging.log_ai_io('model_output', text='Basic English: 你好', api_key='private-key')
+            finally:
+                for handler in root.handlers:
+                    handler.close()
+                for logger, level in levels.items():
+                    logger.setLevel(level)
+            self.assertEqual(['info.log'], [f.name for f in directory.glob('*.log')])
+            for output in (console.getvalue(), (directory / 'info.log').read_text()):
+                self.assertNotIn('private-', output)
+                line, = [line for line in output.splitlines() if 'model_output' in line]
+                self.assertEqual('Basic English: 你好', json.loads(line[line.index('{'):])['text'])
+
     def test_diagnostic_rollover_creates_private_readable_archive(self):
         with tempfile.TemporaryDirectory() as folder:
-            handler = lanying_logging._diagnostic_handler(folder)
+            handler = lanying_logging._info_handler(folder)
+            handler.setFormatter(lanying_logging.RedactingFormatter('%(message)s'))
             source = Path(handler.baseFilename)
             try:
                 body = ('正文\nCookie: session="cookie-secret"; other=value\r\n'
@@ -85,6 +114,10 @@ class LoggingRedactionTests(unittest.TestCase):
                         "或用 `curl -b'sid=secret-attached' https://example.test` 后面的文字\n"
                         "或用 `curl --cookie=\"sid=secret-equals\" https://example.test` 后面的文字\n"
                         "```sh\ncurl --cookie \\\n  \"sid=secret-continuation\" --cookie-jar cookies.txt https://example.test\n```\n"
+                        '示例：`curl -u alice:demo --user "alice:demo" https://example.test` 保留正文\n'
+                        "示例：`curl -u'alice:demo' --user=alice:demo` 保留正文\n"
+                        '示例：`curl -U alice:demo --proxy-user=alice:demo` 保留正文\n'
+                        '示例：`curl --user-agent agent --data "普通正文 -u 示例"` 保留正文\n'
                         '`curl --cookie cookies.txt https://example.test` 保留文件名\n'
                         '`curl --data "文档里写着 --cookie name=value" https://example.test` 保留正文\n'
                         '```json\n{ "headers" : {"Cookie":"sid=secret-fenced"}, "note":"原样保留" }\n````\n'
@@ -102,6 +135,10 @@ class LoggingRedactionTests(unittest.TestCase):
                             "或用 `curl -b'[REDACTED]' https://example.test` 后面的文字\n"
                             "或用 `curl --cookie=\"[REDACTED]\" https://example.test` 后面的文字\n"
                             "```sh\ncurl --cookie \\\n  \"[REDACTED]\" --cookie-jar cookies.txt https://example.test\n```\n"
+                            '示例：`curl -u [REDACTED] --user "[REDACTED]" https://example.test` 保留正文\n'
+                            "示例：`curl -u'[REDACTED]' --user=[REDACTED]` 保留正文\n"
+                            '示例：`curl -U [REDACTED] --proxy-user=[REDACTED]` 保留正文\n'
+                            '示例：`curl --user-agent agent --data "普通正文 -u 示例"` 保留正文\n'
                             '`curl --cookie cookies.txt https://example.test` 保留文件名\n'
                             '`curl --data "文档里写着 --cookie name=value" https://example.test` 保留正文\n'
                             '```json\n{ "headers" : {"Cookie":"[REDACTED]"}, "note":"原样保留" }\n````\n'
@@ -474,23 +511,15 @@ class LoggingRedactionTests(unittest.TestCase):
             mock.patch.object(lanying_logging.logging, 'StreamHandler')
                 as stream_handler_class,
             mock.patch.object(root_logger, 'addHandler'),
-            mock.patch.object(lanying_logging._ai_io, 'addHandler') as add_diagnostic_handler,
         ):
             lanying_logging.init_logging()
 
-        file_handler_class.assert_any_call(
-            filename=mock.ANY,
-            when='midnight',
-            interval=1,
-            backupCount=365,
-            use_gzip=True,
-            encoding='utf-8')
-        file_handler_class.return_value.setLevel.assert_called_once_with(
-            logging.DEBUG)
-        file_handler_class.assert_any_call(
-            filename=mock.ANY, when='midnight', backupCount=7, use_gzip=True, encoding='utf-8', chmod=0o600)
-        add_diagnostic_handler.assert_called_once_with(file_handler_class.return_value)
-        self.assertFalse(lanying_logging._ai_io.propagate)
+        file_handler_class.assert_called_once_with(
+            filename=mock.ANY, when='midnight', interval=1, backupCount=365,
+            use_gzip=True, encoding='utf-8', chmod=0o600)
+        self.assertTrue(file_handler_class.call_args.kwargs['filename'].endswith('/info.log'))
+        file_handler_class.return_value.setLevel.assert_called_once_with(logging.DEBUG)
+        self.assertTrue(lanying_logging._ai_io.propagate)
         stream_handler_class.return_value.setLevel.assert_called_once_with(
             logging.DEBUG)
         for logger in client_loggers:

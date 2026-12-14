@@ -49,7 +49,7 @@ def chat(prepare_info, preset, model_config):
     api_key = prepare_info["api_key"]
     headers = {"Content-Type": "application/json", "Authorization": f'Bearer {api_key}'}
     try:
-        logging.info("siliconflow chat request | model:%s, stream:%s", preset.get("model"), preset.get("stream", False))
+        logging.info("siliconflow chat request | model:%s, stream:%s", final_preset.get("model"), final_preset.get("stream", False))
         stream = final_preset.get("stream", False)
         if stream:
             response = requests.request("POST", url, headers=headers, json=final_preset, stream=True,

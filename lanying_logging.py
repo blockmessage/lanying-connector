@@ -278,14 +278,15 @@ def omit_model_log_content():
 
 class RedactingFormatter(logging.Formatter):
     def format(self, record):
+        # Already sanitized before JSON serialization. Rewriting the serialized
+        # line can corrupt JSON or hide ordinary text such as "Basic English".
+        if record.name == _ai_io.name:
+            return super().format(record)
         if _omit_model_log_content.get():
             return f'{record.levelname} {record.pathname}:{record.lineno} (model request content omitted)'
         return redact_sensitive_log_value(super().format(record))
 
-# Only explicit message/model text goes to this short-lived log. Never forward
-# vendor SDK records, headers, attachments, or configuration to this handler.
 _ai_io = logging.getLogger('lanying.ai_io')
-_ai_io.propagate = False
 
 
 # These rules apply to diagnostic text, not to arbitrary SDK log arguments.
@@ -311,8 +312,8 @@ _CURL_COMMAND = re.compile(r'\bcurl(?:\.exe)?(?=[ \t]|\\\r?\n)(?:\\\r?\n|[^\r\n\
 _SHELL_SPACE = r'(?:[ \t]|\\\r?\n)'
 _SHELL_WORD = r"""(?:"(?:\\[\s\S]|[^"\\])*"|'[^']*'|\\(?:\r?\n|[^\r\n])|[^\s"'\\\x60;&|<>()])+"""
 # Consume other shell words whole so an option written inside a quoted payload stays intact.
-_CURL_COOKIE = re.compile(
-    rf'(?<!\S)(?P<option>--cookie(?:=|{_SHELL_SPACE}+)|-b{_SHELL_SPACE}*)'
+_CURL_CREDENTIAL = re.compile(
+    rf'(?<!\S)(?P<option>--(?:cookie|user|proxy-user)(?:=|{_SHELL_SPACE}+)|-[buU]{_SHELL_SPACE}*)'
     rf'(?P<value>{_SHELL_WORD})|{_SHELL_WORD}')
 _COOKIE_HEADER = r'\b(?:set-)?cookie[ \t]*:[ \t]*'
 _MARKDOWN_CODE_OR_COOKIE = re.compile(
@@ -376,10 +377,10 @@ def _redact_fenced_json(match):
     return match['opening'] + clean + match['closing']
 
 
-def _redact_curl_cookie(match):
+def _redact_curl_credential(match):
     value = match['value']
     # With no equals sign curl reads a cookie file.
-    if value is None or '=' not in value:
+    if value is None or (match['option'].startswith(('-b', '--cookie')) and '=' not in value):
         return match[0]
     quote = value[0] if value[0] in "'\"" and value[-1] == value[0] else ''
     return match['option'] + quote + '[REDACTED]' + quote
@@ -392,7 +393,7 @@ def _diagnostic_text(text):
     if '\x60\x60\x60' in text or '~~~' in text:
         text = _MARKDOWN_FENCE.sub(_redact_fenced_json, text)
     if 'curl' in text.lower():
-        text = _CURL_COMMAND.sub(lambda cmd: _CURL_COOKIE.sub(_redact_curl_cookie, cmd[0]), text)
+        text = _CURL_COMMAND.sub(lambda cmd: _CURL_CREDENTIAL.sub(_redact_curl_credential, cmd[0]), text)
     text = _PEM_PRIVATE_KEY.sub('[REDACTED]', text)
     text = _QUOTED_MEDIA.sub(r'\1[REDACTED]\2', text)
     text = _INLINE_MEDIA.sub('[REDACTED]', text)
@@ -412,7 +413,7 @@ def _diagnostic_value(value):
     return _diagnostic_text(value) if isinstance(value, str) else value
 
 
-def _rotate_diagnostic_log(source, dest):
+def _rotate_info_log(source, dest):
     # concurrent-log-handler opens dest.gz with "wb" after rotating. Reserve
     # that file with owner-only permissions before it can receive any bytes.
     if os.path.exists(source):
@@ -428,6 +429,46 @@ def log_ai_io(event, **fields):
         logging.warning('Failed to write AI message diagnostic | event:%s', event)
 
 
+def _model_error_details(body, api_key, upstream_id=None):
+    # Only record bounded diagnostic fields, never headers or the full response.
+    details = {}
+    secrets = (api_key, os.getenv('LANYING_CONNECTOR_OPENAI_PROXY_API_KEY'))
+    if isinstance(upstream_id, str) and re.fullmatch(r'[a-zA-Z0-9._:-]{1,128}', upstream_id):
+        details['upstream_request_id'] = upstream_id
+    error = body.get('error') if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        for key in ('code', 'type', 'message'):
+            value = error.get(key)
+            if type(value) is int or (isinstance(value, str) and 0 < len(value) <= 1024):
+                details['upstream_error_' + key] = value
+    for field, value in details.items():
+        if isinstance(value, str):
+            # Providers may echo a private attachment URL in an error.
+            details[field] = re.sub(r'https?://\S+', '[REDACTED]', value, flags=re.I)
+            for secret in secrets:
+                if isinstance(secret, str) and secret:
+                    details[field] = details[field].replace(secret, '[REDACTED]')
+    return details
+
+
+def trace_chat_stream(deltas, trace, api_key):
+    # Keep the provider error on this attempt for the single end-of-stream log.
+    for delta in deltas:
+        if isinstance(delta, dict) and delta.get('error'):
+            trace.update(_model_error_details(delta, api_key))
+        yield delta
+
+
+def log_model_error(trace, status=None, error_type=None, *, body=None, upstream_id=None, api_key=None):
+    if type(status) is int and 100 <= status <= 599:
+        details = _model_error_details(body, api_key, upstream_id)
+        log_ai_io('model_error', **trace, error_type='upstream_http_error', status_code=status, **details)
+    else:
+        if error_type not in ('timeout', 'connection', 'adapter_error'):
+            error_type = 'provider_error'
+        log_ai_io('model_error', **trace, error_type=error_type)
+
+
 def log_im_text(event, app_id, message, **fields):
     if isinstance(message, dict) and message.get('ctype') == 'TEXT' and isinstance(message.get('content'), str):
         log_ai_io(event, app_id=app_id, message_id=message.get('msgId', message.get('msg_id')),
@@ -438,16 +479,21 @@ def log_assist_chat_input(trace, preset):
     fields = {key: preset[key] for key in
               ('messages', 'stream', 'reasoning_effort', 'max_tokens', 'max_completion_tokens')
               if key in preset}
+    if preset.get('tools'):
+        fields['tools'] = preset['tools']
+    elif preset.get('functions'):
+        # Legacy definitions can also carry private HTTP execution settings.
+        fields['functions'] = [{k: f[k] for k in ('name', 'description', 'parameters') if k in f}
+                               for f in preset['functions'] if isinstance(f, dict)]
     log_ai_io('model_input', **trace, **fields)
 
 
-def _diagnostic_handler(logdir):
-    diagnostics = ConcurrentTimedRotatingFileHandler(
-        filename=f'{logdir}/ai-message.log', when='midnight', backupCount=7,
-        use_gzip=True, encoding='utf-8', chmod=0o600)
-    diagnostics.rotator = _rotate_diagnostic_log
-    diagnostics.setFormatter(logging.Formatter('%(asctime)s %(message)s'))
-    return diagnostics
+def _info_handler(logdir):
+    handler = ConcurrentTimedRotatingFileHandler(
+        filename=f'{logdir}/info.log', when='midnight', interval=1,
+        backupCount=HTTP_LOG_FILE_BACKUP_COUNT, use_gzip=True, encoding='utf-8', chmod=0o600)
+    handler.rotator = _rotate_info_log
+    return handler
 
 
 def init_logging():
@@ -455,16 +501,9 @@ def init_logging():
     os.makedirs(logdir, exist_ok=True)
     logger = logging.getLogger()
     logger.setLevel(logging.DEBUG)
-    fh = ConcurrentTimedRotatingFileHandler(
-        filename=f'{logdir}/info.log',
-        when='midnight',
-        interval=1,
-        backupCount=HTTP_LOG_FILE_BACKUP_COUNT,
-        use_gzip=True,
-        encoding='utf-8')
+    fh = _info_handler(logdir)
     fh.setLevel(logging.DEBUG)
     _ai_io.setLevel(logging.INFO)
-    _ai_io.addHandler(_diagnostic_handler(logdir))
     ch = logging.StreamHandler()
     ch.setLevel(logging.DEBUG)
     formatter = RedactingFormatter(

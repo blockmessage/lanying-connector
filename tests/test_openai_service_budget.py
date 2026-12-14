@@ -2381,6 +2381,61 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     self.assertEqual(expected, (usage['prompt_tokens'], usage['completion_tokens'], usage['total_tokens']))
                     self.assertEqual((input_calls, output_calls), (inputs.call_count, outputs.call_count))
 
+    def test_chatbot_logs_selected_reply_once_after_stream_and_on_failure(self):
+        m = importlib.import_module('openai_service')
+        model = {'model': 'gpt-6-luna', 'type': 'chat', 'token_limit': 40000}
+        preset = {'model': 'gpt-5-mini', 'messages': []}
+        prompt = m.Prompt(preset, False, {})
+        usage = dict(prompt_tokens=10, completion_tokens=2, total_tokens=12)
+        for mode in ('stream', 'nonstream', 'partial', 'empty'):
+            with self.subTest(mode=mode), ExitStack() as stack:
+                def chat(app, vendor, prepared, request):
+                    trace = prepared['chatbot_trace']
+                    trace.update(call_id='attempt', vendor=vendor, model=model['model'])
+                    response = dict(result='ok', _chatbot_trace=(trace, time.monotonic()), reply='')
+                    if mode == 'nonstream':
+                        response.update(reply='你好', usage=usage, finish_reason='stop')
+                    else:
+                        frames = [] if mode == 'empty' else [{'content': '你'}]
+                        if mode == 'stream':
+                            frames.append(dict(content='好', finish_reason='stop', usage=usage))
+                        else:
+                            frames.append({'error': {'code': 'limit', 'type': 'quota', 'message': 'retry later private-key'}})
+                        from lanying_logging import trace_chat_stream
+                        response['reply_generator'] = trace_chat_stream(iter(frames), trace, 'private-key')
+                    return response
+
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'get_chat_model_config', return_value=model, create=True))
+                stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', side_effect=chat, create=True))
+                stack.enter_context(mock.patch.object(m, 'calcMessagesTokens', return_value=10))
+                stack.enter_context(mock.patch.object(m, 'calcMessageTokens', return_value=1))
+                stack.enter_context(mock.patch.object(m, 'add_message_statistic'))
+                stack.enter_context(mock.patch.object(m, 'build_openclaw_reply_ext', return_value={}))
+                config = {'request_msg_id': 42}
+                with self.assertLogs('lanying.ai_io') as logs:
+                    result = m.invoke_chat_model('app', config, 'openai', {}, model, prompt)
+                    result = m.run_chat_tools('app', config, 'openai', {}, model, prompt,
+                                              result, {}, {}, 'share', {}, {})
+                record, = [json.loads(r.getMessage()) for r in logs.records]
+                self.assertNotIn('_chatbot_trace', result.response)
+                self.assertEqual(('42', 42, 'gpt-5-mini', 'gpt-6-luna'), tuple(record[k] for k in
+                                 ('request_id', 'message_id', 'requested_model', 'model')))
+                self.assertGreaterEqual(record['duration_ms'], 0)
+                if mode in ('partial', 'empty'):
+                    self.assertEqual('model_error', record['event'])
+                    self.assertEqual('你' if mode == 'partial' else '', record['text'])
+                    self.assertEqual('stream_error', record['error_type'])
+                    self.assertEqual('limit', record['upstream_error_code'])
+                    self.assertEqual('quota', record['upstream_error_type'])
+                    self.assertEqual('retry later [REDACTED]', record['upstream_error_message'])
+                    self.assertNotIn('private-key', str(logs.output))
+                    self.assertEqual('stream_error', result.response['code'])
+                else:
+                    self.assertEqual('model_output', record['event'])
+                    self.assertEqual('你好', record['text'])
+                    self.assertEqual('stop', record['finish_reason'])
+                    self.assertEqual(12, record['usage']['total_tokens'])
+
     def test_partial_usage_reaches_quota_from_model_response(self):
         m = importlib.import_module('openai_service')
         model = {'model': 'gpt-5-mini', 'type': 'chat', 'vendor': 'openai',
@@ -3850,7 +3905,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         self.assertEqual(409, conflict['code'])
         update.assert_called_once_with('app', {'vision': None})
 
-    def test_message_assist_hides_real_transcription_statistics_logs_but_records_usage(self):
+    def test_message_assist_logs_transcript_without_credentials_or_audio_and_records_usage(self):
         import io
         import logging
         import base64
@@ -3891,7 +3946,9 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual({'unit': 'seconds', 'quantity': 62, 'unit_size': 60,
                 'unit_quota': 2.25, 'rounding': 'ceil', 'minimum_units': 1, 'billed_units': 2},
                 entry['extra_metadata']['billing'])
-            self.assertNotIn('private-', output.getvalue())
+            self.assertIn('"text":"private-transcription"', output.getvalue())
+            self.assertNotIn('private-api-key', output.getvalue())
+            self.assertNotIn(base64.b64encode(b'input audio').decode(), output.getvalue())
             self.assertIn('model request content omitted', output.getvalue())
             logging.info('after-real-statistics')
             self.assertIn('after-real-statistics', output.getvalue())

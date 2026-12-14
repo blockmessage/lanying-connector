@@ -54,7 +54,7 @@ import lanying_agent_tools
 import lanying_operational_storage
 import lanying_gift_quota
 import lanying_paige
-from lanying_logging import log_im_text, omit_model_log_content
+from lanying_logging import log_ai_io, log_im_text, omit_model_log_content
 from lanying_ai_chat_pipeline import (
     ChatHandlerResult, ModelResponse, PresetResolution, Prompt, ReplyResult,
     ToolRunResult,
@@ -1595,6 +1595,21 @@ def invoke_chat_model(app_id, config, vendor, prepare_info, model_config,
         lanying_openai_compat.normalize_vendor_response,
     )
 
+def _log_chatbot_output(response, text, failed=False):
+    attempt = response.pop('_chatbot_trace', None)
+    if not attempt:
+        return
+    trace, started = attempt
+    fields = dict(trace, duration_ms=round((time.monotonic() - started) * 1000),
+                  text=text, finish_reason=response.get('finish_reason'), usage=response.get('usage'))
+    if response.get('tool_calls'):
+        fields['tool_calls'] = response['tool_calls']
+    if failed:
+        log_ai_io('model_error', **fields, error_type='stream_error')
+    else:
+        log_ai_io('model_output', **fields)
+
+
 def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                    model_response, preset_ext, lc_ext, api_key_type,
                    function_names, msg):
@@ -1698,6 +1713,7 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
             if stream_msg_id > 0:
                 stream_turn_texts.append(reply)
             if stream_failed and not accounting.has_work():
+                _log_chatbot_output(response, reply, failed=True)
                 break
             stream_response = accounting.response(app_id, model_response.preset, vendor,
                                                   response.get('_estimated_prompt_tokens'), completed=not stream_failed)
@@ -1712,6 +1728,7 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                     response['tool_calls'] = stream_response['tool_calls']
         elif not response.get('reply') and response.get('choices'):
             response['reply'] = response['choices'][0]['message'].get('refusal') or ''
+        _log_chatbot_output(response, reply if is_stream else response.get('reply'), stream_failed)
         add_message_statistic(
             app_id, config, prompt.preset, response, model_config)
         if is_stream:
@@ -7421,8 +7438,11 @@ def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset):
                         app_id, vendor, model, input_tokens, input_limit)
         return {'result': 'error', 'code': 'message_too_long',
                 'msg': lanying_config.get_message_too_long(app_id)}
+    message_id = config.get('request_msg_id')
+    trace = dict(source='chatbot', app_id=app_id, message_id=message_id,
+                 request_id=str(message_id or uuid.uuid4().hex), requested_model=model)
     response = lanying_openai_compat.normalize_vendor_response(
-        lanying_vendor.chat(app_id, vendor, prepare_info, preset))
+        lanying_vendor.chat(app_id, vendor, dict(prepare_info, chatbot_trace=trace), preset))
     if 'reply_generator' in response:
         # Reuse this request's input estimate if the stream omits usage. Tool
         # continuations have a different prompt from the initial model call.
