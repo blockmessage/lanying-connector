@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 import types
@@ -103,7 +104,8 @@ class AgentToolsTest(unittest.TestCase):
         self.redis = FakeRedis()
 
     def template_catalog(self):
-        root = pathlib.Path(__file__).resolve().parents[2] / "seenical-skills"
+        root = pathlib.Path(os.environ.get(
+            "SEENICAL_SKILLS_TEST_ROOT", pathlib.Path(__file__).resolve().parents[2] / "seenical-skills"))
         manifest = (root / ".seenical/manifest.json").read_text()
         paths = sorted(path for path in (root / "skills").rglob("*") if path.is_file())
         files = {
@@ -225,6 +227,84 @@ class AgentToolsTest(unittest.TestCase):
             detail = self.module.public_skill_detail("seenical-api")
         self.assertEqual("ok", detail["result"])
         self.assertIn("name: seenical-api", detail["data"]["skill_markdown"])
+
+    def test_writing_template_is_not_installable_and_invalid_sync_keeps_previous_catalog(self):
+        m = self.module
+        root = pathlib.Path(os.environ.get(
+            "SEENICAL_SKILLS_TEST_ROOT", pathlib.Path(__file__).resolve().parents[2] / "seenical-skills"))
+        # The public Skill fixtures can still be from before the template rollout.
+        paths = {".seenical/manifest.json"}
+        paths.update(p.relative_to(root).as_posix() for p in (root / "skills").rglob("*") if p.is_file())
+        template = {m.WRITING_TEMPLATE_ROOT + name: "# fixture" for name in m.WRITING_TEMPLATE_FILES}
+        entry = "templates/writing/SKILL.md.template"
+        guide = "templates/writing/references/writing.md"
+        template[entry] = (
+            "---\nname: {{skill_id}}\ndescription: {{description}}\n---\n\n# {{skill_name}}\n"
+            "[config](references/writing-config.json) [ontology](references/ontology.md#sources)")
+        template[guide] = (
+            "[publish](publishing.md) [external](https://example.org/) [here](#here)\n"
+            "示例 `* [文章](wiki/product.md)` 和 `[示例](example.md)`\n"
+            "```md\n* [文章](wiki/product.md)\n* [示例](example.md)\n````\n"
+            "~~~~md\n~~~\n* [示例](example.md)\n~~~~~\n"
+            "\n    * [示例](example.md)\n\n")
+        paths.update(template)
+        config = dict(owner="maxim-top", repo="seenical-skills", ref="main",
+                      repository_url="https://github.com/maxim-top/seenical-skills",
+                      manifest_path=".seenical/manifest.json")
+
+        def read(owner, repo, path, ref, token, limit):
+            self.assertEqual(commit.return_value, ref)
+            return (template[path] if path in template else (root / path).read_text()), "sha"
+
+        with mock.patch.object(m, "_public_repository_config", return_value=config), \
+                mock.patch.object(m, "_redis", return_value=self.redis), \
+                mock.patch.object(m, "_github_commit", return_value="a" * 40) as commit, \
+                mock.patch.object(m, "_github_tree", return_value=paths) as tree, \
+                mock.patch.object(m, "_github_file", side_effect=read):
+            old = self.template_catalog()
+            old.update(repository_url=config["repository_url"], ref=config["ref"])
+            old.pop("writing_template", None)
+            self.redis.set(m.PUBLIC_CATALOG_CACHE_KEY, json.dumps(old))
+            self.assertEqual("ok", m.sync_public_catalog()["result"])
+            catalog = m.public_catalog_view()
+            self.assertEqual(3, len(catalog["skills"]))
+            self.assertEqual("error", m.public_skill_detail("seenical-authoring")["result"])
+            self.assertEqual(set(m.WRITING_TEMPLATE_FILES), set(catalog["writing_template"]["files"]))
+            self.assertTrue(m.sync_public_catalog()["unchanged"])
+            tree.assert_called_once()
+            commit.return_value = "b" * 40
+            for path, extra in ((entry, "{{session_title}}"), (entry, "[typo](references/ontolgy.md)"),
+                                (guide, "[typo](publish.md)"),
+                                (guide, "```md\nabc\n````\n[typo](publish.md)\n```md\ntext\n```\n")):
+                with self.subTest(extra=extra), mock.patch.dict(template, {path: template[path] + extra}):
+                    result = m.sync_public_catalog()
+                    self.assertEqual("error", result["result"])
+                    self.assertIn("invalid writing template", result["message"])
+                    self.assertEqual(catalog, m.public_catalog_view())
+            for missing in ({"templates/writing/references/ontology.md"},
+                            {p for p in paths if p.startswith("templates/")}):
+                tree.return_value = paths - missing
+                self.assertEqual("error", m.sync_public_catalog()["result"])
+                self.assertEqual(catalog, m.public_catalog_view())
+
+    def test_writing_template_requires_trusted_source_and_fixed_files(self):
+        m = self.module
+        config = dict(owner="maxim-top", repo="seenical-skills", ref="main")
+        paths = {m.WRITING_TEMPLATE_ROOT + name for name in m.WRITING_TEMPLATE_FILES}
+        for override in ({"owner": "other"}, {"repo": "other"}, {"ref": "feature"}):
+            with self.assertRaisesRegex(ValueError, "untrusted"):
+                m._read_writing_template({**config, **override}, "a"*40, paths, 1000)
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            m._read_writing_template(config, "a"*40, paths | {"templates/writing/.env"}, 1000)
+        with mock.patch.object(m, "_github_file", return_value=("def broken(", "sha")):
+            with self.assertRaisesRegex(ValueError, "invalid writing template script"):
+                m._read_writing_template(config, "a"*40, paths, 1000)
+        with mock.patch.object(m.requests, "get", create=True) as get:
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = {"tree": [
+                {"path": "templates/writing/scripts/prepare-materials.py", "type": "blob", "mode": "120000"}]}
+            with self.assertRaisesRegex(ValueError, "links"):
+                m._github_tree("maxim-top", "seenical-skills", "a"*40, "")
 
     def test_runtime_rejects_absolute_urls_headers_and_weakened_risk(self):
         runtime = json.dumps({

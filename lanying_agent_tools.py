@@ -13,6 +13,7 @@ import ipaddress
 import json
 import logging
 import os
+import posixpath
 import re
 import time
 import uuid
@@ -42,6 +43,12 @@ RESULT_TTL_SECONDS = 24 * 3600
 MAX_SKILL_BYTES = 256 * 1024
 MAX_SKILL_TOTAL_BYTES = 512 * 1024
 MAX_SKILL_REPOSITORY_FILES = 256
+WRITING_TEMPLATE_ROOT = 'templates/writing/'
+WRITING_TEMPLATE_FILES = (
+    'SKILL.md.template', 'references/workspace.md', 'references/materials.md',
+    'references/ontology.md', 'references/writing.md', 'references/publishing.md',
+    'scripts/prepare-materials.py', 'scripts/update-navigation.py',
+)
 MAX_MANIFEST_BYTES = 128 * 1024
 MAX_LOCAL_RESULT_BYTES = 64 * 1024
 MAX_TOOL_ARGUMENT_BYTES = 64 * 1024
@@ -2145,7 +2152,8 @@ def _github_tree(owner, repo, revision, token):
             or path.startswith('skills/') or path == 'agents'
             or path.startswith('agents/') or path == 'references'
             or path.startswith('references/') or path == 'scripts'
-            or path.startswith('scripts/'))
+            or path.startswith('scripts/') or path in ('templates', 'templates/writing')
+            or path.startswith(WRITING_TEMPLATE_ROOT))
         if not relevant:
             continue
         entry_type = str(item.get('type', ''))
@@ -2154,6 +2162,8 @@ def _github_tree(owner, repo, revision, token):
             continue
         if entry_type != 'blob' or mode == '120000':
             raise ValueError('public Skill repository contains links or submodules')
+        if path.startswith(WRITING_TEMPLATE_ROOT) and mode not in ('100644', '100755'):
+            raise ValueError('invalid writing template file mode')
         if int(item.get('size', 0) or 0) > MAX_SKILL_BYTES:
             raise ValueError('public Skill repository file is too large')
         public_files.add(_validate_repo_path(path))
@@ -2411,6 +2421,70 @@ def _public_repository_config():
     }
 
 
+def _writing_markdown_links(name, content):
+    # Navigation examples inside code blocks and inline code are not package links.
+    fence = ''
+    for line in content.splitlines():
+        if line.startswith(('    ', '\t')):
+            continue
+        line = line.lstrip(' ')
+        if fence:
+            # A closing fence uses the same marker, at least as many times.
+            if line.startswith(fence) and not line.rstrip().strip(fence[0]):
+                fence = ''
+            continue
+        opening = re.match(r'`{3,}|~{3,}', line)
+        if opening and not (line.startswith('`') and '`' in line[opening.end():]):
+            fence = opening.group()
+            continue
+        prose = re.sub(r'(`+)[^`]+\1', '', line)
+        for target in re.findall(r'\]\(([^)]+)\)', prose):
+            link = urlparse(target)
+            if not link.scheme and not link.netloc and link.path:
+                yield posixpath.normpath(posixpath.join(posixpath.dirname(name), link.path))
+
+
+def _read_writing_template(config, source_commit, paths, remaining_bytes):
+    # These two Python files are distributed as text, never run on the server.
+    if (config['owner'].lower(), config['repo'].lower(), config['ref']) != (
+            'maxim-top', 'seenical-skills', 'main'):
+        raise ValueError('untrusted writing template source')
+    if not re.fullmatch(r'[0-9a-f]{40}', source_commit):
+        raise ValueError('invalid writing template revision')
+    if paths != {WRITING_TEMPLATE_ROOT + name for name in WRITING_TEMPLATE_FILES}:
+        raise ValueError('incomplete or unsupported writing template files')
+    files = {}
+    for name in WRITING_TEMPLATE_FILES:
+        content, _ = _github_file(config['owner'], config['repo'], WRITING_TEMPLATE_ROOT + name,
+                                  source_commit, '', min(MAX_SKILL_BYTES, remaining_bytes))
+        remaining_bytes -= len(content.encode('utf-8'))
+        if not content.strip() or '\x00' in content or remaining_bytes < 0:
+            raise ValueError('invalid writing template file: ' + name)
+        if name.endswith('.py'):
+            try:
+                compile(content, name, 'exec')
+            except SyntaxError as error:
+                raise ValueError('invalid writing template script: ' + name) from error
+        files[name] = content
+    entry = files['SKILL.md.template']
+    if not entry.startswith('---\nname: {{skill_id}}\ndescription: {{description}}\n---\n'):
+        raise ValueError('invalid writing template header')
+    if set(re.findall(r'{{(.*?)}}', entry)) != {'skill_id', 'description', 'skill_name'}:
+        raise ValueError('invalid writing template placeholders')
+    # Check local Markdown links against the final ZIP, including Console-generated files.
+    packaged = (set(files) - {'SKILL.md.template'}) | {
+        'SKILL.md', 'README.md', 'references/writing-config.json',
+        'references/material-source.json', 'references/output-config.json',
+    }
+    for name, content in files.items():
+        if not name.endswith(('.md', '.md.template')):
+            continue
+        for path in _writing_markdown_links(name, content):
+            if path not in packaged:
+                raise ValueError('invalid writing template link in ' + name)
+    return {'schema_version': 1, 'files': files}
+
+
 def _normalize_public_skill_catalog(config, source_commit, manifest_text,
                                     manifest_sha, repository_files=None):
     manifest = json.loads(manifest_text)
@@ -2537,10 +2611,16 @@ def _normalize_public_skill_catalog(config, source_commit, manifest_text,
         'skills': sorted(skills, key=lambda value: value['skill_id']),
         'synced_at': int(time.time()),
     }
+    # Keep the template outside skills: it has no install path, tools or binding.
+    template_paths = {p for p in repository_files or () if p.startswith(WRITING_TEMPLATE_ROOT)}
+    # Cache an absent template too, so legacy catalogs can keep the SHA fast path.
+    catalog['writing_template'] = _read_writing_template(
+        config, source_commit, template_paths, MAX_SKILL_TOTAL_BYTES - total_bytes
+    ) if template_paths else None
     catalog['revision'] = hashlib.sha256(
         _json(catalog).encode('utf-8')).hexdigest()
     if repository_files is not None:
-        expected_files = {config['manifest_path']}
+        expected_files = {config['manifest_path'], *template_paths}
         for skill in skills:
             expected_files.add(_skill_file_path(skill['path'], 'SKILL.md'))
             expected_files.update(
@@ -2579,6 +2659,8 @@ def get_public_catalog():
 
 def public_catalog_view(catalog=None):
     value = copy.deepcopy(catalog or get_public_catalog() or {})
+    if not value.get('writing_template'):
+        value.pop('writing_template', None)
     for skill in value.get('skills', []):
         skill['instructions_digest'] = hashlib.sha256(
             str(skill.get('instructions', '')).encode('utf-8')).hexdigest()
@@ -2606,7 +2688,11 @@ def sync_public_catalog():
         source_commit = _github_commit(
             config['owner'], config['repo'], config['ref'], '')
         current = get_public_catalog()
-        if current and str(current.get('source_commit', '')) == source_commit:
+        # A previous Connector may have cached this SHA before it knew about templates.
+        if (current and current.get('source_commit') == source_commit
+                and current.get('repository_url') == config['repository_url']
+                and current.get('ref') == config['ref']
+                and 'writing_template' in current):
             return {'result': 'ok', 'data': public_catalog_view(current), 'unchanged': True}
         repository_files = _github_tree(
             config['owner'], config['repo'], source_commit, '')
@@ -2616,6 +2702,10 @@ def sync_public_catalog():
         catalog = _normalize_public_skill_catalog(
             config, source_commit, manifest_text, manifest_sha,
             repository_files)
+        if (current and current.get('writing_template') and not catalog.get('writing_template')
+                and current.get('repository_url') == config['repository_url']
+                and current.get('ref') == config['ref']):
+            raise ValueError('writing template missing from repository')
         persisted = lanying_agent_tools_storage.save_public_skill_catalog(catalog)
         if persisted.get('result') != 'ok':
             return persisted
