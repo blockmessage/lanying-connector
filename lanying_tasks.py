@@ -778,11 +778,13 @@ def grow_ai_run_task(self, app_id, task_run_id, dispatch_id=None):
 
 global_grow_ai_deply_task_run_max_retries=5
 @slow_queue.task(bind=True, max_retries=global_grow_ai_deply_task_run_max_retries)
-def grow_ai_deply_task_run(self, app_id, task_run_id, adopt_seenical=False, auto_upgrade_site_id=None):
+def grow_ai_deply_task_run(self, app_id, task_run_id, adopt_seenical=False, auto_upgrade_site_id=None,
+                           replace_previews=None):
     has_retry_times = (self.request.retries != global_grow_ai_deply_task_run_max_retries)
     try:
         lanying_grow_ai.do_deploy_task_run(app_id, task_run_id, has_retry_times, adopt_seenical=adopt_seenical,
-                                           auto_upgrade_site_id=auto_upgrade_site_id)
+                                           auto_upgrade_site_id=auto_upgrade_site_id,
+                                           replace_previews=replace_previews)
     except Exception as e:
         raise self.retry(exc=e, countdown=10)
 

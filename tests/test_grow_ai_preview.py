@@ -541,7 +541,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         with patch.object(lanying_grow_ai, 'consume_preview_callback', return_value={
             'type': 'deploy_check', 'app_id': 'app', 'preview_id': 'p1'
         }), patch.object(lanying_grow_ai, 'get_preview', return_value={
-            'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1'
+            'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1', 'task_run_id': 'run'
         }), patch.object(lanying_grow_ai, 'get_site', return_value={
             'pending_preview_id': 'p2'
         }), patch.object(lanying_grow_ai.lanying_redis, 'get_redis_connection', return_value=redis), \
@@ -613,7 +613,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         self.assertEqual('failed', record.call_args.args[1])
         clear.assert_not_called()
 
-    def test_direct_deploy_discards_site_preview(self):
+    def test_direct_deploy_defers_preview_cleanup_until_batch_validation(self):
         redis = MagicMock()
         redis.lock.return_value = DummyLock()
         deploy_task = MagicMock()
@@ -635,8 +635,8 @@ class GrowAIPreviewTest(unittest.TestCase):
             result = lanying_grow_ai.deploy_task_run('app', 'run')
 
         self.assertEqual('ok', result['result'])
-        discard.assert_called_once()
-        deploy_task.apply_async.assert_called_once_with(args=['app', 'run'])
+        discard.assert_not_called()
+        deploy_task.apply_async.assert_called_once_with(args=['app', 'run'], kwargs={'replace_previews': ['p1']})
 
     def test_active_preview_discard_rejects_pending_preview_before_closing_pr(self):
         redis = MagicMock()

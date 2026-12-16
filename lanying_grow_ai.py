@@ -2196,12 +2196,11 @@ def deploy_task_run(app_id, task_run_id, adopt_seenical=False):
             if latest['deploy_status'] in ('pending', 'running', 'retry'):
                 return {'result': 'ok', 'data': {'success': True}}
             site = get_site(app_id, site_id)
-            if site and (site.get('active_preview_id', '') or site.get('pending_preview_id', '')):
-                discard_result = discard_site_previews_for_direct_publish(app_id, site)
-                if discard_result['result'] == 'error':
-                    return discard_result
+            # Only a manual publication may retire previews that existed at submission.
+            previews = site_preview_ids(site)
+            options = {'kwargs': {'replace_previews': previews}} if previews else {}
             update_task_run_field(app_id, task_run_id, 'publication_site_id', site_id)
-            enqueue_task_run_publication(app_id, task_run_id, deploy_args)
+            enqueue_task_run_publication(app_id, task_run_id, deploy_args, **options)
     else:
         return {'result': 'error', 'message': 'no site to deploy'}
     return {'result': 'ok', 'data':{
@@ -2209,12 +2208,13 @@ def deploy_task_run(app_id, task_run_id, adopt_seenical=False):
     }}
 
 
+def site_preview_ids(site):
+    return list(dict.fromkeys(site[key] for key in ('pending_preview_id', 'active_preview_id')
+                              if site and site.get(key)))
+
+
 def discard_site_previews_for_direct_publish(app_id, site):
-    preview_ids = []
-    for field in ['pending_preview_id', 'active_preview_id']:
-        preview_id = site.get(field, '')
-        if preview_id and preview_id not in preview_ids:
-            preview_ids.append(preview_id)
+    preview_ids = site_preview_ids(site)
     previews = [get_preview(app_id, preview_id) for preview_id in preview_ids]
     previews = [preview for preview in previews if preview is not None]
     if not previews:
@@ -2252,11 +2252,13 @@ def discard_site_previews_for_direct_publish(app_id, site):
     return {'result': 'ok', 'data': {'success': True}}
 
 @conversation_deletion.guarded('run')
-def do_deploy_task_run(app_id, task_run_id, has_retry_times, adopt_seenical=False, auto_upgrade_site_id=None):
+def do_deploy_task_run(app_id, task_run_id, has_retry_times, adopt_seenical=False, auto_upgrade_site_id=None,
+                       replace_previews=None):
     try:
         update_task_run_field(app_id, task_run_id, "deploy_status", "running")
         result = do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, adopt_seenical=adopt_seenical,
-                                             auto_upgrade_site_id=auto_upgrade_site_id)
+                                             auto_upgrade_site_id=auto_upgrade_site_id,
+                                             replace_previews=replace_previews)
         if result['result'] == 'error':
             logging.info(f"do_deploy_task_run result | {result}")
             increase_task_run_field(app_id, task_run_id, "deploy_fail_times", 1)
@@ -2359,7 +2361,7 @@ def checked_publication_site(app_id, site, run):
 
 
 def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_branch=None, *,
-                                adopt_seenical=False, auto_upgrade_site_id=None):
+                                adopt_seenical=False, auto_upgrade_site_id=None, replace_previews=None):
     logging.info(f"deploy task_run start | app_id:{app_id}, task_run_id:{task_run_id}, has_retry_times:{has_retry_times}")
     timestr = datetime.now().strftime('%Y%m%d%H%M%S')
     task_run = get_task_run(app_id, task_run_id)
@@ -2645,6 +2647,17 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                 checked_publication_site(app_id, site, task_run)
             except ValueError as error:
                 return {'result': 'error', 'message': str(error), 'retry': False}
+        # Do not close a PR or clear the site before all files have passed validation.
+        # Recheck under the site lock; a replacement preview may have arrived in the queue.
+        if replace_previews and not preview_branch and auto_upgrade_site_id is None:
+            site_id = str(site['site_id'])
+            with redis.lock(f'lanying-connector-grow-ai-preview-site-lock:{app_id}:{site_id}', timeout=120):
+                current_site = get_site(app_id, site_id)
+                current_ids = site_preview_ids(current_site)
+                if current_ids and set(current_ids).issubset(replace_previews):
+                    discarded = discard_site_previews_for_direct_publish(app_id, current_site)
+                    if discarded['result'] == 'error':
+                        return {**discarded, 'retry': False}
         if preview_branch or commit_type == 'pull_request':
             # 创建新分支
             branch_data = {
@@ -2951,8 +2964,14 @@ def do_preview_task(app_id, preview_id):
     result = do_deploy_task_run_internal(app_id, preview['task_run_id'], False, preview['branch_name'],
                                          adopt_seenical=preview.get('adopt_seenical') == 'on')
     if result['result'] == 'error':
-        update_preview_field(app_id, preview_id, 'status', 'error')
-        update_preview_field(app_id, preview_id, 'error', result['message'])
+        site_id = preview['site_id']
+        redis = lanying_redis.get_redis_connection()
+        with redis.lock(f'lanying-connector-grow-ai-preview-site-lock:{app_id}:{site_id}', timeout=120):
+            site = get_site(app_id, site_id)
+            if site and site.get('pending_preview_id') == preview_id:
+                update_site_field(app_id, site_id, 'pending_preview_id', '')
+            update_preview_field(app_id, preview_id, 'status', 'error')
+            update_preview_field(app_id, preview_id, 'error', result['message'])
         return result
     data = result['data']
     update_preview_field(app_id, preview_id, 'base_commit_sha', data['base_commit_sha'])

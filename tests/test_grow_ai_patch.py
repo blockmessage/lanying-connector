@@ -1073,6 +1073,44 @@ class GrowAIPatchTest(unittest.TestCase):
                 github.patch.assert_not_called()
                 github.post.assert_not_called()
 
+    def test_manual_publish_finishes_cleanup_of_an_open_preview_pr(self):
+        grow = self.module
+        site = {'site_id': '58', 'active_preview_id': 'p1'}
+        preview = dict(preview_id='p1', site_id='58', status='pr_open', pr_number=33)
+        context = dict(result='ok', api_url='https://api.github.test/repos/org/site', headers={})
+        github = mock.Mock()
+        github.patch.return_value.status_code = 200
+        with mock.patch.object(grow, 'get_preview', return_value=preview), \
+                mock.patch.object(grow, 'get_preview_github_context', return_value=context), \
+                mock.patch.object(grow, 'requests', github), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.Mock()), \
+                mock.patch.object(grow, 'dispatch_clear_preview', return_value={'result': 'ok'}) as clear, \
+                mock.patch.object(grow, 'update_site_field') as update_site, \
+                mock.patch.object(grow, 'update_preview_field') as update_preview:
+            result = grow.discard_site_previews_for_direct_publish('app', site)
+        self.assertEqual('ok', result['result'])
+        github.patch.assert_called_once_with(context['api_url'] + '/pulls/33', headers={}, json={'state': 'closed'})
+        clear.assert_called_once_with(preview)
+        update_site.assert_any_call('app', '58', 'active_preview_id', '')
+        update_preview.assert_called_once_with('app', 'p1', 'status', 'clearing')
+
+    def test_failed_preview_releases_only_its_own_pending_slot(self):
+        grow = self.module
+        preview = dict(site_id='58', task_run_id='run', branch_name='preview-58', status='building')
+        failed = dict(result='error', retry=False, message='Publication stopped.')
+        for current in ('p1', 'replacement'):
+            with mock.patch.object(grow, 'get_preview', return_value=preview), \
+                    mock.patch.object(grow, 'get_site', return_value={'pending_preview_id': current}), \
+                    mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.MagicMock()), \
+                    mock.patch.object(grow, 'do_deploy_task_run_internal', return_value=failed), \
+                    mock.patch.object(grow, 'update_preview_field'), \
+                    mock.patch.object(grow, 'update_site_field') as update:
+                self.assertEqual(failed, grow.do_preview_task('app', 'p1'))
+                if current == 'p1':
+                    update.assert_called_once_with('app', '58', 'pending_preview_id', '')
+                else:
+                    update.assert_not_called()
+
     def test_managed_navigation_respects_shortcuts_comments_and_plain_groups(self):
         shortcut = ('* [Wiki](wiki/README.md)\n  * [Latest](news/latest/README.md) <!-- stable -->\n'
                     '  * [Archive](news/20261201/README.md)\n')
