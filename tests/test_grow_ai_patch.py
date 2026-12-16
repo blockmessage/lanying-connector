@@ -570,6 +570,13 @@ class GrowAIPatchTest(unittest.TestCase):
                 self.assertEqual([second], lists['lanying_connector:grow_ai:deploy_fifo:src'])
                 outcomes[1005] = 'success'
                 self.assertEqual('succeeded', grow.get_deployment_status(second))
+                # A completed receipt must still prove the original directory for a partial batch.
+                repo = mock.Mock()
+                repo.request.return_value = {'type': 'file', 'sha': 'article-blob'}
+                self.assertTrue(grow.can_extend_publication(
+                    redis, repo, 'owner/src', {'publication_receipt': second}, ('articles/old.md', 'article-blob')))
+                repo.request.assert_called_once_with('GET', 'contents/articles/old.md',
+                                                     params={'ref': sha_b}, missing_ok=True)
                 self.assertEqual('failed', sites[grow.get_site_key('app', 'src')]['deploy_result'])
                 self.assertEqual('1005', sites[grow.get_site_key('app', 'src')]['published_release'])
                 # A packaged release is accepted before its first branch lookup.
@@ -1187,6 +1194,29 @@ class GrowAIPatchTest(unittest.TestCase):
                                                   'news', 'news', 'en', 5), [])
         self.assertEqual(summary.to_markdown(), source)
 
+    def test_partial_batch_requires_the_same_article_in_the_previous_submission(self):
+        grow = self.module
+        redis, repo = mock.Mock(), mock.Mock()
+        redis.get.return_value = json.dumps({'source_sha': 'published-commit'})
+        kept = ('en/articles/old.md', 'original-blob')
+        run = {'publication_receipt': 'receipt'}
+        repo.request.return_value = {'type': 'file', 'sha': 'original-blob'}
+        self.assertTrue(grow.can_extend_publication(redis, repo, 'org/site', run, kept))
+        repo.request.assert_called_once_with('GET', 'contents/en/articles/old.md',
+                                             params={'ref': 'published-commit'}, missing_ok=True)
+        # An article copied to the new directory after publication is not proof.
+        repo.request.return_value = None
+        self.assertFalse(grow.can_extend_publication(redis, repo, 'org/site', run, ('en/wiki/old.md', 'original-blob')))
+        prior_pr = {'pr_url': 'https://github.com/org/site/pull/7'}
+        repo.request.side_effect = [{'merged': True, 'merge_commit_sha': 'merged-commit'},
+                                    {'type': 'file', 'sha': 'original-blob'}]
+        self.assertTrue(grow.can_extend_publication(redis, repo, 'org/site', prior_pr, kept))
+        repo.request.assert_called_with('GET', 'contents/en/articles/old.md',
+                                        params={'ref': 'merged-commit'}, missing_ok=True)
+        repo.request.reset_mock()
+        self.assertFalse(grow.can_extend_publication(redis, repo, 'other/site', prior_pr, kept))
+        repo.request.assert_not_called()
+
     def test_article_publication_keeps_template_patch_on_the_selected_branch(self):
         grow = self.module
         url = 'https://github.com/org/site'
@@ -1264,6 +1294,143 @@ class GrowAIPatchTest(unittest.TestCase):
                 else:
                     self.assertEqual('master', branch)
                 self.assertEqual(mode == 'pull_request', '/pulls' in posted)
+            self.assertFalse(any(call.args[1] == 'commits' for call in repo.request.call_args_list))
+            # A preview, a direct publish and a PR must all compare with the same base.
+            for mode, preview in [('branch', None), ('pull_request', None), ('branch', 'preview-58')]:
+                github.reset_mock()
+                site['commit_type'] = mode
+                repo.request.return_value = {'type': 'file', 'sha': 'edited-by-author'}
+                result = grow.do_deploy_task_run_internal('app', 'run', False, preview)
+                self.assertEqual('error', result['result'])
+                self.assertFalse(result['retry'])
+                self.assertIn('en/articles/article.md', result['message'])
+                repo.request.assert_called_with('GET', 'contents/en/articles/article.md',
+                                                params={'ref': 'base'}, missing_ok=True)
+                self.assertTrue(all(c.args[0].endswith('/git/blobs') for c in github.post.call_args_list))
+                github.patch.assert_not_called()
+            with zipfile.ZipFile(archive.name, 'w') as zipped:
+                zipped.writestr('first.md', '# New')
+                zipped.writestr('article.md', '# Article')
+            site.update(active_preview_id='other-preview')
+            with mock.patch.object(grow, 'discard_site_previews_for_direct_publish',
+                                   return_value={'result': 'ok'}) as discard:
+                for responses, message in [
+                        ([{'type': 'file', 'sha': 'edited'}], 'changed file'),
+                        ([{'type': 'file', 'sha': 'tip'}], 'Restore the unlisted article'),
+                        ([None, [{'sha': 'removed'}]], 'moved or deleted')]:
+                    for mode, preview, prior in [('branch', None, {'deploy_success_times': '1'}),
+                                                 ('pull_request', None, {'pr_url': 'https://github.com/org/site/pull/7'}),
+                                                 ('branch', 'preview-58', {'publication_receipt': 'published'})]:
+                        site['commit_type'] = mode
+                        repo.request.side_effect = [None, [], *responses]
+                        github.reset_mock()
+                        with mock.patch.dict(run, prior):
+                            result = grow.do_deploy_task_run_internal(
+                                'app', 'run', False, preview, replace_previews=['other-preview'] if not preview else None)
+                        self.assertFalse(result['retry'])
+                        self.assertIn(message, result['message'])
+                        self.assertIn('en/articles/article.md', result['message'])
+                        self.assertTrue(all(c.args[0].endswith('/git/blobs') for c in github.post.call_args_list))
+                        if message == 'moved or deleted':
+                            repo.request.assert_called_with('GET', 'commits', params={
+                                'sha': 'base', 'path': 'en/articles/article.md', 'per_page': 1})
+                        github.patch.assert_not_called()
+                        discard.assert_not_called()
+                run.update(pr_url='https://github.com/org/site/pull/7', deploy_success_times='1')
+                repo.request.side_effect = [None, ValueError('History unavailable')]
+                result = grow.do_deploy_task_run_internal('app', 'run', False, replace_previews=['other-preview'])
+                self.assertEqual('error', result['result'])
+                self.assertEqual('History unavailable', result['message'])
+                github.patch.assert_not_called()
+                discard.assert_not_called()
+                # A new directory has no path history, even for articles removed from the original one.
+                def changed_directory(method, path, **kwargs):
+                    if path == 'commits':
+                        self.assertTrue(kwargs['params']['path'].startswith('en/wiki/'))
+                        return []
+                    if path == 'pulls/7':
+                        return {'merged': True, 'merge_commit_sha': 'merged-commit'}
+                    if path == 'pulls/8':
+                        return {'merged': False, 'state': 'closed', 'head': {'sha': 'second-head'}}
+                    return None
+
+                repo.request.side_effect = changed_directory
+                with mock.patch.dict(read_task.return_value, target_dir='wiki'):
+                    # PR 7 was merged, then PR 8 was closed. The run only keeps the last PR.
+                    repeated = {'pr_url': 'https://github.com/org/site/pull/8', 'deploy_success_times': '2'}
+                    for mode, preview, queued, prior in [
+                            ('branch', None, None, repeated),
+                            ('pull_request', None, None, repeated),
+                            ('branch', 'preview-58', None, repeated),
+                            ('branch', None, None, {'publication_receipt': 'receipt'}),
+                            ('branch', 'preview-58', None, {'deploy_success_times': '1'}),
+                            ('pull_request', None, None, {'pr_url': run['pr_url']}),
+                            ('branch', None, '58', {'publication_receipt': 'receipt'})]:
+                        site['commit_type'] = mode
+                        github.reset_mock()
+                        with mock.patch.object(grow, 'get_task_run', return_value={
+                                **run, 'pr_url': '', 'deploy_success_times': '0', **prior}):
+                            result = grow.do_deploy_task_run_internal(
+                                'app', 'run', False, preview, auto_upgrade_site_id=queued,
+                                replace_previews=['other-preview'] if not preview and not queued else None)
+                        self.assertEqual('error', result['result'])
+                        self.assertFalse(result['retry'])
+                        self.assertIn('original article directory', result['message'])
+                        self.assertTrue(all(c.args[0].endswith('/git/blobs') for c in github.post.call_args_list))
+                        github.patch.assert_not_called()
+                        discard.assert_not_called()
+                    # Fresh LOOP batches can still use the new directory.
+                    repo.request.reset_mock()
+                    with mock.patch.dict(run, pr_url='', deploy_success_times='0'):
+                        result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id='58')
+                    self.assertEqual('ok', result['result'])
+                    self.assertFalse(any(c.args[1] == 'commits' for c in repo.request.call_args_list))
+                    self.assertTrue(any('en/wiki/first.md' == entry['path'] for c in github.post.call_args_list
+                                        if c.args[0].endswith('/git/trees') for entry in c.kwargs['json']['tree']))
+                # Repeated unmerged submissions can still retry the same batch in its original directory.
+                def retry_in_place(method, path, **kwargs):
+                    if path == 'pulls/8':
+                        return {'merged': False, 'state': 'closed', 'head': {'sha': 'second-head'}}
+                    if path == 'commits':
+                        return []
+                    if kwargs['params']['ref'] == 'second-head' and path.startswith('contents/en/articles/'):
+                        return {'type': 'file', 'sha': 'tip'}
+                    return None
+
+                repo.request.side_effect = retry_in_place
+                with mock.patch.dict(run, repeated):
+                    result = grow.do_deploy_task_run_internal('app', 'run', False)
+                    self.assertEqual('ok', result['result'])
+                    repo.request.assert_any_call('GET', 'contents/en/articles/first.md',
+                                                 params={'ref': 'second-head'}, missing_ok=True)
+                # A successful PR submission alone does not mean its files reached the base branch.
+                def unmerged(method, path, **kwargs):
+                    if path == 'pulls/7':
+                        return {'merged': False}
+                    return [] if path == 'commits' else None
+                repo.request.side_effect = unmerged
+                for expected in (None, ['superseded'], ['other-preview']):
+                    result = grow.do_deploy_task_run_internal('app', 'run', False, replace_previews=expected)
+                    self.assertEqual('ok', result['result'])
+                    self.assertEqual(expected == ['other-preview'], discard.called)
+                discard.assert_called_once_with('app', site)
+            del site['active_preview_id'], run['pr_url'], run['deploy_success_times']
+            with zipfile.ZipFile(archive.name, 'w') as zipped:
+                zipped.writestr('article.md', '# Article')
+            repo.request.side_effect = None
+            repo.request.return_value = {'type': 'file', 'sha': 'tip'}
+            original = b'# Summary\n* [Home](README.md)\n  * [Custom](articles/article.md#section)\n'
+            previous_get = github.get.side_effect
+            github.get.side_effect = lambda path, **kwargs: (
+                response(200, {'content': base64.b64encode(original)}) if '/contents/en/SUMMARY.md' in path
+                else previous_get(path, **kwargs))
+            github.reset_mock()
+            self.assertEqual('ok', grow.do_deploy_task_run_internal('app', 'run', False)['result'])
+            blobs = [base64.b64decode(call.kwargs['json']['content']) for call in github.post.call_args_list
+                     if call.args[0].endswith('/git/blobs')]
+            self.assertEqual(original, blobs[-1])
+            github.get.side_effect = previous_get
+            repo.request.return_value = None
             # Language-less batches keep their original language even after the primary changes.
             site.update(language='zh-hans', legacy_article_language='en')
             del run['article_language'], run['publish_language']

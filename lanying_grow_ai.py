@@ -2330,6 +2330,43 @@ def del_content_meta_key(content, key):
     pattern = r'^{}: (.*)\n?'.format(key)
     return re.sub(pattern, '', content, 1, re.MULTILINE)
 
+def can_extend_publication(redis, repository, repo_name, run, retained_article, first_new_article=None):
+    """A resumed batch may add new files only in its original article directory."""
+    article = retained_article
+    receipt = run.get('publication_receipt')
+    if receipt:
+        if not article:
+            return False
+        source = json.loads(redis.get(deployment_status_key(receipt) + ':run') or '{}')
+        commit = source.get('source_sha')
+    else:
+        # PR submission also increments deploy_success_times. An unmerged PR
+        # alone does not establish an earlier publication on the base branch.
+        match = re.fullmatch(r'https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9][0-9]*)', run.get('pr_url') or '')
+        if not match or match[1].lower() != repo_name.lower():
+            return False
+        pr = repository.request('GET', 'pulls/' + match[2], missing_ok=True)
+        if not pr:
+            return False
+        if pr.get('merged') is False:
+            if int(run.get('deploy_success_times') or 0) == 1:
+                return True
+            # Only the latest PR is recorded. Earlier ones may have merged.
+            # If none merged, the previous PR head can still prove an in-place retry.
+            commit = (pr.get('head') or {}).get('sha')
+            article = retained_article or first_new_article
+        else:
+            commit = pr.get('merge_commit_sha') if pr.get('merged') else None
+
+    # A partial generation can be published before its remaining articles finish.
+    if not commit or not article:
+        return False
+    path, sha = article
+    original = repository.request('GET', 'contents/' + quote(path, safe='/'),
+                                  params={'ref': commit}, missing_ok=True)
+    return isinstance(original, dict) and original.get('type') == 'file' and original.get('sha') == sha
+
+
 def missing_navigation_readmes(repository, commit_sha, pages):
     entries = []
     for path, title in pages:
@@ -2533,6 +2570,11 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         base_tree_sha = root_tree["sha"]
         tree = []
         summary = GitBookSummary(summary_text)
+        # A direct push, a promoted preview or a PR can precede a replay of this batch.
+        previous_submission = (task_run.get('publication_receipt') or task_run.get('pr_url')
+                               or int(task_run.get('deploy_success_times') or 0) > 0)
+        retained_article = None
+        first_new_article = None
         summary_link_list = []
         with zipfile.ZipFile(zip_filename, 'r') as zip_ref:
             file_list = zip_ref.namelist()
@@ -2563,12 +2605,36 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                     blob_sha = response.json()["sha"]
                     github_path = os.path.join(target_dir, filename)
                     link_path = os.path.join(target_relative_dir, filename)
-                    logging.info(f"blob data | filename:{filename}, github_path:{github_path}, sha:{blob_sha}")
-                    if filename.endswith(".md"):
-                        content = bytes.decode()
-                        title = find_title_from_content(content)
-                        summary_link_list.append({'title': title, 'link': link_path})
-                        # summary_link_list.append(f"    * [{title}]({link_path})")
+                    # Compare against the same commit that will parent the whole batch.
+                    # Uploading a blob does not change the branch or publish a preview.
+                    try:
+                        existing = repository.request('GET', 'contents/' + quote(github_path, safe='/'),
+                                                      params={'ref': commit_sha}, missing_ok=True)
+                        if existing is None and previous_submission and filename.endswith('.md'):
+                            # A missing path is a clean add to Git. Only base-branch history
+                            # distinguishes a removed article from an unmerged submission.
+                            history = repository.request('GET', 'commits', params={
+                                'sha': base_head, 'path': github_path, 'per_page': 1})
+                            if history:
+                                return {'result': 'error', 'retry': False,
+                                        'message': f'Publication stopped. This article was moved or deleted. To republish, restore the file and its SUMMARY.md entry first: {github_path}'}
+                    except (ValueError, requests.RequestException) as error:
+                        return {'result': 'error', 'message': str(error)}
+                    if existing is not None and (not isinstance(existing, dict) or
+                                                 existing.get('type') != 'file' or existing.get('sha') != blob_sha):
+                        return {'result': 'error', 'retry': False,
+                                'message': f'Publication stopped. Review the changed file in the repository: {github_path}'}
+                    if existing is not None:
+                        if filename.endswith('.md') and link_path not in summary.listed_articles:
+                            return {'result': 'error', 'retry': False,
+                                    'message': f'Publication stopped. Restore the unlisted article in SUMMARY.md before publishing: {github_path}'}
+                        if filename.endswith('.md') and retained_article is None:
+                            retained_article = (github_path, blob_sha)
+                        continue  # Preserve the existing entry and its file mode.
+                    if filename.endswith('.md'):
+                        if first_new_article is None:
+                            first_new_article = (github_path, blob_sha)
+                        summary_link_list.append({'title': find_title_from_content(bytes.decode()), 'link': link_path})
                     tree.append({
                         "path": github_path,
                         "mode": "100644",
@@ -2576,6 +2642,10 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                         "sha": blob_sha
                     })
         try:
+            if previous_submission and summary_link_list and not can_extend_publication(
+                    redis, repository, f'{github_owner}/{github_repo}', task_run, retained_article, first_new_article):
+                return {'result': 'error', 'retry': False,
+                        'message': 'Publication stopped. Check the original article directory for this batch or create a new batch.'}
             navigation_pages = summary.publish_articles(summary_link_list, target_summary_relative_dir,
                                                         target_summary_dir, language, max_latest_num)
             tree.extend(missing_navigation_readmes(repository, commit_sha, navigation_pages))
@@ -4910,6 +4980,8 @@ def record_deployment_result(receipt, final, status_key=None, failure_reason='de
                 pipe.zadd(DEPLOYMENT_VERIFICATION_QUEUE, {successor: time.time()})
             pipe.set(status_key, final)
             result = {'run_id': receipt.get('run_id')}
+            if receipt.get('source_sha'):
+                result['source_sha'] = receipt['source_sha']
             if receipt.get('build_run_id'):
                 result.update(build_run_id=receipt['build_run_id'], build_attempt=receipt.get('build_attempt', 0))
             if only_if_build:
