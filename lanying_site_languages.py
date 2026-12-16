@@ -44,6 +44,9 @@ COPY_FIELDS = ('title', 'meta_keywords', 'copyright', 'footer_note', 'hook_sente
 URL_FIELDS = {'hook_sentence_image', 'official_website_url', 'lanying_link'}
 # Only build tooling is copied when the administrator explicitly adds a language.
 TEMPLATE_API = 'https://api.github.com/repos/maxim-top/seenical-gitbook'
+# Flat-site upgrades copy a fixed file list. Keep that builder and its workflow
+# together at the last compatible revision before the eight-section template.
+LEGACY_TEMPLATE_REF = 'd75451318b6f59abd44a62fda0d10d4d7fcc2489'
 # Official build.yml before and after the deployment-wait change.
 LEGACY_WORKFLOW_SHA256 = '64e2d51eb76f81357df9cd3d8a812cce493a0c849187d93eb30c4928cca2cc3b'
 GITHUB_WAIT_WORKFLOW_SHA256 = '77b689a22915a53587eb1d50b42c6689d9defd4bb31d5ab395b62915080a2548'
@@ -518,7 +521,7 @@ def adopt_growai_repository(repository, parent, branch, site, layout, layout_pat
     primary = site['language']
     changes = {}
     if layout is None:
-        entries = legacy_upgrade_entries(repository, parent, primary, branch, 'master', adopt=True)
+        entries = legacy_upgrade_entries(repository, parent, primary, branch, adopt=True)
         layout = layout_for(primary, {'default_language': primary, 'overrides': {}}, primary)
         changes['LANGS.md'] = f'* [{LANGUAGES[primary]}]({primary}/)\n'.encode()
         changes[f'{primary}/book.json'] = json_bytes({'language': primary})
@@ -804,7 +807,7 @@ def entry(path, sha, mode='100644'):
     return {'path': path, 'mode': mode, 'type': 'blob', 'sha': sha}
 
 
-def legacy_upgrade_entries(repository, parent, primary, branch, template_ref, *, adopt=False):
+def legacy_upgrade_entries(repository, parent, primary, branch, *, adopt=False):
     template = Repository(TEMPLATE_API, repository.headers)
     if repository.read('LANGS.md', parent, optional=True) is not None:
         raise ValueError('This repository already uses a custom language layout.')
@@ -845,9 +848,9 @@ def legacy_upgrade_entries(repository, parent, primary, branch, template_ref, *,
     for path in ('.bookignore', 'Makefile', 'scripts/language_layout.py',
                  'scripts/subdirectory_summary.py', 'scripts/subdirectory_summary.html',
                  'scripts/subdirectory_summary_link.html', '.github/workflows/build.yml'):
-        data = template.read(path, template_ref)
+        data = template.read(path, LEGACY_TEMPLATE_REF)
         if path == 'Makefile' and b'python3 scripts/build_languages.py' in data:
-            helper = template.read(NATIVE_BUILD_SCRIPT, template_ref)
+            helper = template.read(NATIVE_BUILD_SCRIPT, LEGACY_TEMPLATE_REF)
             if NATIVE_BUILD_SCRIPT in paths and repository.read(NATIVE_BUILD_SCRIPT, parent) != helper:
                 raise ValueError(f'The site uses a customized {NATIVE_BUILD_SCRIPT}. Review it before upgrading.')
             entries[NATIVE_BUILD_SCRIPT] = entry(NATIVE_BUILD_SCRIPT, repository.blob(helper))
@@ -1181,7 +1184,7 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     current_languages = (current or {}).get('languages', {})
     enabled_languages = {primary, *settings['overrides']}
     root_language = current_root
-    entries = legacy_upgrade_entries(repository, parent, primary, branch, template_ref) if upgrade else {}
+    entries = legacy_upgrade_entries(repository, parent, primary, branch) if upgrade else {}
     removed = current_languages.keys() - enabled_languages
     if removed and removed.issubset(delete_languages):
         for code in removed:

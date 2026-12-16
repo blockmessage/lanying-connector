@@ -959,7 +959,7 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.json.return_value = {'language': 'zh-hans'}
         repo.request.return_value = {'tree': [{'path': 'en/assets', 'type': 'tree'}]}
         with self.assertRaisesRegex(ValueError, 'path already exists: en'):
-            languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', 'master')
+            languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master')
         repo.blob.assert_not_called()
 
     @patch.object(languages, 'Repository')
@@ -972,7 +972,8 @@ class SiteLanguagesTest(unittest.TestCase):
             languages.entry(path, path) for path in ['README.md', 'SUMMARY.md', 'en/wiki/page.md']]}
         template.return_value.read.return_value = b'template'
         with patch.object(languages, 'FLAT_WORKFLOWS', {hashlib.sha256(workflow).hexdigest()}):
-            entries = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', 'master', adopt=True)
+            entries = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', adopt=True)
+        self.assertEqual({languages.LEGACY_TEMPLATE_REF}, {call.args[1] for call in template.return_value.read.call_args_list})
         self.assertEqual('en/wiki/page.md', entries['zh-hans/en/wiki/page.md']['sha'])
         current = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}}, 'zh-hans')
         self.assertEqual('/', current['languages']['zh-hans']['public_path'])
@@ -992,8 +993,13 @@ class SiteLanguagesTest(unittest.TestCase):
             {'path': name, 'sha': f'sha-{name}', 'mode': '100644', 'type': 'blob'}
             for name in ['README.md', 'SUMMARY.md', 'articles/guide.md', 'assets/logo.png', 'scripts/helper.py']
         ]}
-        template.return_value.read.return_value = b'template'
-        changes = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', 'master')
+        def read_template(path, ref):
+            self.assertEqual('d75451318b6f59abd44a62fda0d10d4d7fcc2489', ref)
+            return b'python3 scripts/build_languages.py' if path == 'Makefile' else b'template'
+
+        template.return_value.read.side_effect = read_template
+        changes = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master')
+        self.assertIn('scripts/build_languages.py', changes)
         self.assertIsNone(changes['articles/guide.md']['sha'])
         self.assertEqual('sha-articles/guide.md', changes['zh-hans/articles/guide.md']['sha'])
         self.assertEqual('sha-assets/logo.png', changes['zh-hans/assets/logo.png']['sha'])

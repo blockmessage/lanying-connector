@@ -1311,7 +1311,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'managed_site_repository', return_value=(repo, 'org', 'site')), \
                 mock.patch.object(languages, 'legacy_upgrade_entries', return_value={}) as prepare:
             result = grow.sync_hosted_languages(old, site, allow_upgrade=True, before_publish=persist)
-        prepare.assert_called_once_with(repo, 'base', 'zh-hans', 'release', 'master')
+        prepare.assert_called_once_with(repo, 'base', 'zh-hans', 'release')
         persist.assert_called_once_with('')
         self.assertEqual({'upgrade_url': ''}, result)
         self.assertEqual(('release', ''), repo.commit.call_args.args[2:])
