@@ -1073,6 +1073,82 @@ class GrowAIPatchTest(unittest.TestCase):
                 github.patch.assert_not_called()
                 github.post.assert_not_called()
 
+    def test_managed_navigation_respects_shortcuts_comments_and_plain_groups(self):
+        shortcut = ('* [Wiki](wiki/README.md)\n  * [Latest](news/latest/README.md) <!-- stable -->\n'
+                    '  * [Archive](news/20261201/README.md)\n')
+        category = '* [News](news/README.md)\n  * [Latest](news/latest/README.md) <!-- stable -->\n'
+        old = '    * [Old](articles/20261201-old.md)\n'
+        tail = '* Other\n  * [Pinned](docs/pinned.md)\n'
+        summary = self.module.GitBookSummary(shortcut + category + old + tail)
+        pages = summary.publish_articles([dict(title='New', link='articles/new.md')], 'news', 'en/news', 'en', 1)
+        self.assertEqual([('en/news/20261201/README.md', 'News/20261201')], pages)
+        self.assertEqual(shortcut + category + '    * [New](articles/new.md)\n'
+                         '  * [20261201](news/20261201/README.md)\n' + old + tail, summary.to_markdown())
+
+    def test_archive_uses_existing_child_under_the_selected_parent(self):
+        shortcuts = '* [Help](help.md)\n  * [Link](news/20261201/README.md)\n'
+        news = ('* [News](news/README.md)\n  * [Latest](news/latest/README.md)\n'
+                '    * [Old](articles/20261201-old.md)\n  * [Saved](news/20261201/README.md) <!-- note -->\n')
+        summary = self.module.GitBookSummary(shortcuts + news)
+        self.assertEqual(summary.publish_articles([dict(title='New', link='articles/new.md')],
+                                                  'news', 'en/news', 'en', 1), [])
+        result = summary.to_markdown()
+        self.assertTrue(result.startswith(shortcuts + '* [News]'))
+        self.assertTrue(result.endswith('<!-- note -->\n    * [Old](articles/20261201-old.md)\n'))
+
+    def test_publish_after_local_section_keeps_blank_lines_headings_and_labels(self):
+        title = '    * [Learn [GitBook](https://example.org)](articles/20261201-first.md)'
+        tail = '\n\n## Other\n\n* [About](about.md)\n'
+        source = '* [News](news/README.md)\n  * [Latest](news/latest/README.md)\n' + title + tail
+        summary = self.module.GitBookSummary(source)
+        self.assertEqual(source, summary.to_markdown())
+        entries = [{'title': 'New [article]', 'link': 'articles/20261202-new.md'}]
+        summary.publish_articles(entries, 'news', 'en/news', 'en', 1)
+        result = summary.to_markdown()
+        self.assertIn(r'* [New \[article\]](articles/20261202-new.md)', result)
+        self.assertIn('  * [20261201](news/20261201/README.md)\n' + title, result)
+        self.assertTrue(result.endswith('## Other\n\n* [About](about.md)\n'))
+        self.assertEqual([], summary.publish_articles(entries, 'news', 'en/news', 'en', 1))
+        self.assertEqual(result, summary.to_markdown())
+
+    def test_local_category_indent_and_legacy_links(self):
+        source = ('- [Updates](./中文 栏目/README.md)\r\n'
+                  '    - [Pinned](articles/pinned.md)\r\n'
+                  '<!--\r\n* [Example](articles/new.md)\r\n-->\r\n'
+                  '~~~\r\n* [Example](articles/new.md)\r\n~~~\r\n')
+        summary = self.module.GitBookSummary(source)
+        pages = summary.publish_articles([{'title': 'New', 'link': 'articles/new.md'}],
+                                         '中文 栏目', 'en/中文 栏目', 'en', 1)
+        self.assertEqual([('en/中文 栏目/latest/README.md', '中文 栏目/latest')], pages)
+        result = summary.to_markdown()
+        self.assertIn('\r\n    * [Latest](中文 栏目/latest/README.md)', result)
+        self.assertTrue(result.endswith(source[source.index('    - [Pinned]'):]))
+        self.assertNotIn('[2026', result)
+        self.assertNotIn('\n', result.replace('\r\n', ''))
+
+    def test_encoded_latest_and_archive_keep_other_occurrences_and_subtrees(self):
+        folder = '中文'
+        encoded = self.module.quote(folder)
+        item = '    - [Old](articles/20261201-first.md)\n'
+        other = '* [Other](docs/README.md)\n  * [Intro](docs/intro.md)\n' + item
+        branch = item + '      * [More](articles/more.md)\n'
+        source = (other + f'- [News]({encoded}/README.md)\n  - [Latest]({encoded}/latest/README.md)\n'
+                  + branch + f'  - [Archive]({encoded}/20261201/README.md)\n')
+        summary = self.module.GitBookSummary(source)
+        pages = summary.publish_articles([{'title': 'New', 'link': 'articles/new.md'}], folder, folder, 'en', 1)
+        self.assertEqual(pages, [])
+        result = summary.to_markdown()
+        self.assertTrue(result.startswith(other))
+        self.assertTrue(result.endswith(branch))
+        self.assertEqual(result.count('/latest/README.md'), 1)
+
+    def test_republish_preserves_anchored_custom_entry_in_its_original_place(self):
+        source = '* [Custom](<./articles/user%20guide.md#intro>)\n'
+        summary = self.module.GitBookSummary(source)
+        self.assertEqual(summary.publish_articles([{'title': 'New', 'link': 'articles/user guide.md'}],
+                                                  'news', 'news', 'en', 5), [])
+        self.assertEqual(summary.to_markdown(), source)
+
     def test_article_publication_keeps_template_patch_on_the_selected_branch(self):
         grow = self.module
         url = 'https://github.com/org/site'

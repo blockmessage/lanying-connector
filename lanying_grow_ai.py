@@ -33,7 +33,7 @@ import lanying_domain_proof as domain_proof
 import lanying_cert
 import lanying_slack
 import lanying_google_analytics
-from urllib.parse import urlparse,urlunparse,quote
+from urllib.parse import urlparse, urlunparse, quote, unquote
 import lanying_baidu
 import lanying_google
 import lanying_oss
@@ -2530,6 +2530,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         root_tree = response.json()
         base_tree_sha = root_tree["sha"]
         tree = []
+        summary = GitBookSummary(summary_text)
         summary_link_list = []
         with zipfile.ZipFile(zip_filename, 'r') as zip_ref:
             file_list = zip_ref.namelist()
@@ -2572,43 +2573,9 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                         "type": "blob",
                         "sha": blob_sha
                     })
-        navigation_pages = []
-        target_link = os.path.join(target_summary_relative_dir, "README.md")
-        summary = GitBookSummary(summary_text = summary_text)
-        if not summary.has_link(target_link):
-            summary.append_summary(target_summary_relative_dir, target_link)
-            navigation_pages.append((os.path.join(target_summary_dir, "README.md"),
-                                     target_summary_dir.capitalize()))
-        target_summary = summary.get_summary_by_link(target_link)
-        latest = 'latest'
-        latest_title = 'Latest' if language == 'en' else '最新'
-        latest_link = os.path.join(target_summary_relative_dir, latest, "README.md")
-        if not summary.has_link(latest_link):
-            summary.add_summary_link_after_parent(latest_title, latest_link, target_summary)
-            navigation_pages.append((os.path.join(target_summary_dir, latest, "README.md"),
-                                     os.path.join(target_summary_relative_dir, latest_title).capitalize()))
-        latest_summary = summary.get_summary_by_link(latest_link)
-        summary.add_summary_link_list_after_parent(summary_link_list, latest_summary)
-        truncate_list = summary.truncate_summary(latest_summary, max_latest_num)
-        if len(truncate_list) > 0:
-            datestr = None
-            for truncate_summary in truncate_list:
-                truncate_summary_link = truncate_summary['link']
-                date_pattern = re.compile(r'(?<!\d)(\d{8})(?!\d)')
-                match = date_pattern.search(truncate_summary_link)
-                if match:
-                    datestr = match.group(1)
-                    break
-            if datestr is None:
-                datestr = datetime.now().strftime('%Y%m%d')
-            datestr_link = os.path.join(target_summary_relative_dir, datestr, "README.md")
-            if not summary.has_link(datestr_link):
-                summary.add_summary_link_after_brother(datestr, datestr_link, latest_summary)
-                navigation_pages.append((os.path.join(target_summary_dir, datestr, "README.md"),
-                                         os.path.join(target_summary_relative_dir, datestr).capitalize()))
-            datestr_summary = summary.get_summary_by_link(datestr_link)
-            summary.add_summary_link_list_after_parent(truncate_list, datestr_summary)
         try:
+            navigation_pages = summary.publish_articles(summary_link_list, target_summary_relative_dir,
+                                                        target_summary_dir, language, max_latest_num)
             tree.extend(missing_navigation_readmes(repository, commit_sha, navigation_pages))
         except (ValueError, requests.RequestException) as error:
             return {'result': 'error', 'message': str(error)}
@@ -7008,116 +6975,144 @@ def all_task():
                 print(task)
 
 class GitBookSummary:
+    """Edit the managed lists in place. Leave authored Markdown and labels intact."""
     def __init__(self, summary_text: str):
-        self.next_id = 0
+        self.newline = '\r\n' if '\r\n' in summary_text else '\n'
+        self.trailing = self.newline if summary_text.endswith('\n') else ''
         self.summary_list = []
+        fence = ''
+        comment = False
         for line in summary_text.splitlines():
-            self.summary_list.append(self.parse_line(line))
-    
-    def set_summary_list(self, summary_list):
-        self.summary_list = summary_list
+            stripped = line.lstrip()
+            if fence:
+                if re.fullmatch(re.escape(fence[0]) + '{' + str(len(fence)) + r',}\s*', stripped):
+                    fence = ''
+            elif comment or stripped.startswith('<!--'):
+                comment = '-->' not in stripped
+            elif opening := re.match(r'(\x60{3,}|~{3,})', stripped):
+                fence = opening[1]
+            else:
+                self.summary_list.append(self.parse_line(line))
+                continue
+            self.summary_list.append({'type': 'line', 'line': line})
+        self.listed_articles = {self.destination(row, article=True) for row in self.summary_list
+                                if row['type'] == 'link'}
 
     def parse_line(self, line):
-        pattern = r'(\s*)\*\s*\[\s*(.+?)\s*\]\s*\(\s*(.+?)\s*\)'
-        match = re.match(pattern, line)
-        if match:
-            space = match.group(1)
-            title = match.group(2).strip()
-            link = match.group(3).strip()
-            return self.make_summary(space, title, link)
-        else:
-            self.next_id += 1
-            return {'type': 'line', 'line': line, 'id': self.next_id}
+        # Keep a trailing comment out of the destination, even if it contains links.
+        body, marker, note = line.partition('<!--')
+        match = re.fullmatch(r'([ \t]*)([*-]\s*\[(.+)\]\(\s*)(.+?)(\s*\)\s*)', body)
+        if match and (not marker or note.rstrip().endswith('-->')):
+            space, prefix, title, link, suffix = match.groups()
+            return dict(type='link', space=space, prefix=prefix, title=title, link=link, suffix=suffix + marker + note)
+        # A list label without a URL still starts a sibling or parent group.
+        group = re.match(r'([ \t]*)(?:[*+-]|\d+\.)\s+', line)
+        if group:
+            return dict(type='group', space=group[1], line=line)
+        return {'type': 'line', 'line': line, 'heading': line.lstrip().startswith('#')}
 
-    def make_summary(self, space, title, link):
-        self.next_id += 1
-        return {'type': 'link', 'space': space, 'title': title, 'link': link, 'id': self.next_id}
-    
-    def has_link(self, link):
-        return self.get_summary_by_link(link) is not None
-    
-    def get_summary_by_link(self, link):
-        for summary in self.summary_list:
-            if summary['type'] == 'link' and summary['link'] == link:
-                return summary
-    
-    def append_summary(self, title, link):
-        self.summary_list.append(self.make_summary('', title, link))
-    
-    def add_summary_link_after_parent(self, title, link, parent_summary):
-        self.add_summary_link_list_after_parent([{'title':title, 'link':link}], parent_summary)
-    
-    def add_summary_link_list_after_parent(self, summary_link_list, parent_summary):
-        new_summary_list = []
-        for summary in self.summary_list:
-            new_summary_list.append(summary)
-            if summary['id'] == parent_summary['id']:
-                space = summary['space']
-                for summary_link in summary_link_list:
-                    title = summary_link['title']
-                    link = summary_link['link']
-                    new_summary_list.append(self.make_summary(f'  {space}', title, link))
-        self.summary_list = new_summary_list
+    @staticmethod
+    def make_summary(space, title, link):
+        # Legacy GitBook resolves literal paths, including Chinese and spaces.
+        label = re.sub(r'([\\\[\]])', r'\\\1', title)
+        return dict(type='link', space=space, prefix=f'* [{label}](', title=title,
+                    link=link, suffix=')')
 
-    def add_summary_link_after_brother(self, title, link, brother_summary):
-        new_summary_list = []
-        found = False
-        finish = False
-        brother_space = brother_summary['space']
-        for summary in self.summary_list:
-            if not found:
-                if summary['id'] == brother_summary['id']:
-                    found = True
-            elif not finish:
-                type = summary['type']
-                if type == 'link':
-                    if len(summary['space']) <= len(brother_space):
-                        new_summary_list.append(self.make_summary(brother_space, title, link))
-                        finish = True
-            new_summary_list.append(summary)
-        if found and not finish:
-            new_summary_list.append(self.make_summary(brother_space, title, link))
-        self.summary_list = new_summary_list
+    @staticmethod
+    def destination(item, *, article=False):
+        link = item['link'].strip('<>')
+        if link.startswith(('#', '//')) or re.match(r'^[a-zA-Z][\w+.-]*:', link):
+            return None
+        if article:
+            link = link.partition('#')[0]
+        return os.path.normpath(unquote(link).lstrip('/'))
 
-    def truncate_summary(self, parent_summary, truncate_num):
-        new_summary_list = []
-        truncate_list = []
-        found = False
-        finish = False
-        summary_count = 0
-        parent_space = parent_summary['space']
-        for summary in self.summary_list:
-            if not found:
-                if summary['id'] == parent_summary['id']:
-                    found = True
-                new_summary_list.append(summary)
-            elif not finish:
-                if len(summary['space']) <= len(parent_space):
-                    finish = True
-                    new_summary_list.append(summary)
-                else:
-                    summary_count += 1
-                    if summary_count <= truncate_num:
-                        new_summary_list.append(summary)
-                    else:
-                        truncate_list.append(summary)
+    def get_summary_by_link(self, link, parent=None):
+        rows = self.summary_list
+        if parent is not None:
+            start, end = self.child_range(parent)
+            space = self.child_space(parent)
+            rows = (row for row in rows[start:end] if row.get('space') == space)
+        matches = [row for row in rows if row['type'] == 'link' and self.destination(row) == link]
+        # Prefer the actual top-level category over a nested shortcut.
+        return min(matches, key=lambda row: len(row['space']), default=None)
+
+    def child_range(self, parent):
+        start = next(i for i, row in enumerate(self.summary_list) if row is parent) + 1
+        end = start
+        while end < len(self.summary_list):
+            row = self.summary_list[end]
+            if row.get('heading') or ('space' in row and len(row['space']) <= len(parent['space'])):
+                break
+            end += 1
+        return start, end
+
+    def child_space(self, parent):
+        start, end = self.child_range(parent)
+        return next((row['space'] for row in self.summary_list[start:end] if 'space' in row),
+                    parent['space'] + '  ')
+
+    def publish_articles(self, articles, folder, repo_folder, language, limit):
+        pending = [article for article in articles if article['link'] not in self.listed_articles]
+        if not pending:
+            return []
+        pages = []
+        rows = self.summary_list
+
+        def section(name, label, parent=None, after=None):
+            relative = os.path.join(name, 'README.md')
+            link = os.path.join(folder, relative)
+            existing = self.get_summary_by_link(link, parent)
+            if existing is not None:
+                return existing
+            space = self.child_space(parent) if parent else ''
+            row = self.make_summary(space, label, link)
+            if after:
+                position = self.child_range(after)[1]
+            elif parent:
+                position = self.child_range(parent)[0]
             else:
-                new_summary_list.append(summary)
-        self.summary_list = new_summary_list
-        return truncate_list
+                position = len(rows)
+            rows.insert(position, row)
+            title = os.path.join(folder, label) if parent else repo_folder
+            pages.append((os.path.join(repo_folder, relative), title.capitalize()))
+            return row
+
+        category = section('', folder or 'Articles')
+        latest = section('latest', 'Latest' if language == 'en' else '最新', category)
+        space = self.child_space(latest)
+        start, end = self.child_range(latest)
+        incoming = [self.make_summary(space, article['title'], article['link']) for article in pending]
+        rows[start:start] = incoming
+        self.listed_articles.update(article['link'] for article in pending)
+        end += len(incoming)
+        # Only direct children count. A moved article keeps its own descendants.
+        children = [i for i in range(start, end) if rows[i]['type'] == 'link' and rows[i]['space'] == space]
+        limit = max(0, limit)
+        if len(children) > limit:
+            dates = (re.search(r'(?<!\d)(\d{8})(?!\d)', rows[i]['link']) for i in children[limit:])
+            day = next((match[1] for match in dates if match), datetime.now().strftime('%Y%m%d'))
+            first = children[limit]
+            while rows[end - 1]['type'] == 'line':
+                end -= 1
+            overflow = rows[first:end]
+            del rows[first:end]
+            archive = section(day, day, category, after=latest)
+            indent = self.child_space(archive)
+            for row in overflow:
+                if row['type'] == 'link':
+                    row['space'] = indent + row['space'][len(space):]
+            position = self.child_range(archive)[0]
+            rows[position:position] = overflow
+        return pages
 
     def to_markdown(self):
-        lines = []
-        for summary in self.summary_list:
-            type = summary['type']
-            if type == 'link':
-                space = summary['space']
-                title = summary['title']
-                link = summary['link']
-                lines.append(f'{space}* [{title}]({link})')
-            elif type == 'line':
-                lines.append(summary['line'])
-        return '\n'.join(lines)
+        return self.newline.join(
+            row['line'] if row['type'] != 'link' else
+            row['space'] + row['prefix'] + row['link'] + row['suffix']
+            for row in self.summary_list
+        ) + self.trailing
+
 
 def check_domain_owner(app_id, site_id, domain_name, tenement_id, scope):
     if is_domain_name_reserved(domain_name):
