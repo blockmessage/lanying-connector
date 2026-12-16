@@ -39,6 +39,16 @@ TEMPLATE_PATCH_MESSAGE = 'Update Seenical site template'
 SEENICAL_PLUGIN = 'seenical@^1.0.2'
 LANGUAGES = {'zh-hans': '简体中文', 'zh-hant': '繁體中文', 'en': 'English', 'ja': '日本語'}
 SEENICAL_HOME_LABELS = {'zh-hans': '首页', 'zh-hant': '首頁', 'en': 'Home', 'ja': 'ホーム'}
+KB_SECTIONS = {
+    'wiki': {'zh-hans': '产品百科', 'zh-hant': '產品百科', 'en': 'Wiki', 'ja': '製品情報'},
+    'compare': {'zh-hans': '方案比较', 'zh-hant': '方案比較', 'en': 'Compare', 'ja': '比較'},
+    'pricing': {'zh-hans': '定价与配额', 'zh-hant': '定價與配額', 'en': 'Pricing', 'ja': '料金'},
+    'qa': {'zh-hans': '选型问答', 'zh-hant': '選型問答', 'en': 'Q&A', 'ja': 'よくある質問'},
+    'integrations': {'zh-hans': '生态集成', 'zh-hant': '生態整合', 'en': 'Integrations', 'ja': '連携'},
+    'solutions': {'zh-hans': '解决方案', 'zh-hant': '解決方案', 'en': 'Solutions', 'ja': 'ソリューション'},
+    'glossary': {'zh-hans': '术语表', 'zh-hant': '術語表', 'en': 'Glossary', 'ja': '用語集'},
+    'news': {'zh-hans': '产品动态', 'zh-hant': '產品動態', 'en': 'News', 'ja': 'お知らせ'},
+}
 COPY_FIELDS = ('title', 'meta_keywords', 'copyright', 'footer_note', 'hook_sentence_slogan',
                'hook_sentence_image', 'official_website_url', 'lanying_link')
 URL_FIELDS = {'hook_sentence_image', 'official_website_url', 'lanying_link'}
@@ -47,6 +57,14 @@ TEMPLATE_API = 'https://api.github.com/repos/maxim-top/seenical-gitbook'
 # Flat-site upgrades copy a fixed file list. Keep that builder and its workflow
 # together at the last compatible revision before the eight-section template.
 LEGACY_TEMPLATE_REF = 'd75451318b6f59abd44a62fda0d10d4d7fcc2489'
+# Official zh-hans subtree IDs, not commit IDs. A retry can cross a template
+# release, but must never remove a directory containing a customer's edits.
+KNOWN_CHINESE_SEEDS = {
+    '5b62660d932483bc3669ab33bf47d00645563d93',  # 502dcee
+    'fc0831633f71b065734f8e77fe7d52cfe616d6f2',  # 0205398
+    '834dc729533ed0bc4893b91676859e01ec24750c',  # d754513
+    'f5f5f7a8226df51883562b63d290193db43f0e39',  # KB template v1
+}
 # Official build.yml before and after the deployment-wait change.
 LEGACY_WORKFLOW_SHA256 = '64e2d51eb76f81357df9cd3d8a812cce493a0c849187d93eb30c4928cca2cc3b'
 GITHUB_WAIT_WORKFLOW_SHA256 = '77b689a22915a53587eb1d50b42c6689d9defd4bb31d5ab395b62915080a2548'
@@ -864,11 +882,24 @@ def legacy_upgrade_entries(repository, parent, primary, branch, *, adopt=False):
     return entries
 
 
-def replace_chinese_seed(repository, parent, primary):
+def replace_chinese_seed(repository, parent, primary, *, seenical_ref=None):
     """Keep the template assets when a new site starts in another language."""
     tree = repository.request('GET', f'git/trees/{parent}', params={'recursive': '1'})
     if tree.get('truncated'):
         raise ValueError('Could not check the initial site template.')
+    if seenical_ref:
+        # Only an unchanged official seed can be removed. A tree SHA covers all
+        # paths, file modes and contents, including edits to README or assets.
+        def chinese_tree(data):
+            return next((item['sha'] for item in data['tree']
+                         if item['path'] == 'zh-hans' and item['type'] == 'tree'), None)
+
+        actual = chinese_tree(tree)
+        if actual not in KNOWN_CHINESE_SEEDS:
+            template = Repository(TEMPLATE_API, repository.headers)
+            original = template.request('GET', f'git/trees/{seenical_ref}')
+            if not actual or original.get('truncated') or actual != chinese_tree(original):
+                raise ValueError('The Chinese language directory differs from the official site template.')
     entries = {}
     for item in tree['tree']:
         path = item['path']
@@ -876,7 +907,8 @@ def replace_chinese_seed(repository, parent, primary):
             continue
         relative = path.removeprefix('zh-hans/')
         if item['type'] != 'blob' or item['mode'] != '100644' or (
-                relative not in ('README.md', 'SUMMARY.md', 'book.json') and not relative.startswith('assets/')):
+                not seenical_ref and relative not in ('README.md', 'SUMMARY.md', 'book.json')
+                and not relative.startswith('assets/')):
             raise ValueError('The Chinese language directory already has published content.')
         entries[path] = entry(path, None)
         if relative.startswith('assets/'):
@@ -1171,7 +1203,9 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
     if current and current.get('version') != 2:
         raise ValueError('This repository uses a custom language layout.')
     primary = site['language']
-    if current and layout_path == 'seenical.json' and not site.get('site_languages'):
+    initial_seed = (site.get('site_language_seed_pending') == 'on' and primary != 'zh-hans'
+                    and current and current['languages'].keys() == {'zh-hans'})
+    if current and layout_path == 'seenical.json' and not site.get('site_languages') and not initial_seed:
         # A legacy repository may be bilingual before the Console has saved any language settings.
         site = {**site, 'site_languages': {'default_language': current['default_language'],
                                           'overrides': {code: {} for code in current['languages'] if code != primary}}}
@@ -1194,10 +1228,10 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         if current_root in removed or current['default_language'] != settings['default_language']:
             root_language = settings['default_language']
     elif removed:
-        if (site.get('site_language_seed_pending') != 'on' or primary not in LANGUAGES or primary == 'zh-hans'
-                or current_root not in ('', 'zh-hans') or current_languages.keys() != {'zh-hans'}):
+        if not initial_seed or primary not in LANGUAGES or current_root not in ('', 'zh-hans'):
             raise ValueError('Existing site languages cannot be removed.')
-        entries = replace_chinese_seed(repository, parent, primary)
+        seenical = site.get('site_template') == 'seenical' or (manifest or {}).get('template') == 'seenical'
+        entries = replace_chinese_seed(repository, parent, primary, seenical_ref=template_ref if seenical else None)
         if current_root:
             root_language = primary
     elif upgrade or current['default_language'] != settings['default_language']:
@@ -1297,7 +1331,15 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
                 homepage = Repository(TEMPLATE_API, repository.headers).read(seed, template_ref)
             else:
                 homepage = f'# {label}\n'.encode()
-            for filename, content in ((home, homepage), (summary, f'# Summary\n\n* [{label}](README.md)\n'.encode())):
+            navigation = f'# Summary\n\n* [{label}](README.md)\n'
+            if plugin_key == 'seenical' and (manifest or {}).get('kb_template_version') == 1:
+                # The target language directory was checked absent above.
+                for section, titles in KB_SECTIONS.items():
+                    title = titles[code]
+                    name = path(f'{code}/{section}/README.md')
+                    entries[name] = entry(name, repository.blob(f'# {title}\n'.encode()))
+                    navigation += f'* [{title}]({section}/README.md)\n'
+            for filename, content in ((home, homepage), (summary, navigation.encode())):
                 if repository.read(path(filename), parent, optional=True) is not None:
                     raise ValueError(f'The language directory already exists: {code}')
                 put(filename, content)

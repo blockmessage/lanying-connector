@@ -1090,6 +1090,109 @@ class SiteLanguagesTest(unittest.TestCase):
                 self.assertEqual('logo', entries[f'{primary}/assets/logo.png']['sha'])
                 self.assertIsNone(entries['zh-hans/README.md']['sha'])
 
+    def seenical_repo(self, codes, *, kb=True):
+        layout = languages.layout_for(codes[0], {'default_language': codes[0],
+                                                'overrides': {code: {} for code in codes[1:]}}, codes[0])
+        manifest = {'template': 'seenical', 'repository_version': 1, 'patch_level': 2,
+                    **{key: value for key, value in layout.items() if key != 'version'}}
+        if kb:
+            manifest['kb_template_version'] = 1
+        files = {'seenical.json': json.dumps(manifest).encode(),
+                 'book.json': b'{"pluginsConfig":{"seenical":{},"edit-link":{"base":"github"}}}'}
+        for code in codes:
+            files[f'{code}/README.md'] = b'# Home'
+            files[f'{code}/SUMMARY.md'] = b'# Summary\n\n* [Home](README.md)\n'
+            files[f'{code}/assets/logo.png'] = b'logo'
+            if kb:
+                for section in languages.KB_SECTIONS:
+                    files[f'{code}/{section}/README.md'] = f'# {section}'.encode()
+        repo = Mock()
+        set_repository_files(repo, files)
+        repo.request.return_value['tree'].append({'type': 'tree', 'path': codes[0], 'sha': 'original'})
+        repo.json.side_effect = lambda path, *args, **kwargs: json.loads(files[path]) if path in files else None
+        repo.blob.side_effect = lambda content: content
+        return repo
+
+    def sync_seenical_repo(self, repo, primary, pending=True):
+        site = {'language': primary, 'site_template': 'seenical', 'name': 'Docs'}
+        if pending:
+            site['site_language_seed_pending'] = 'on'
+        layout, path, manifest = languages.read_site_layout(repo, 'initial', site)
+        languages.sync(repo, 'master', '', 'initial', layout, site, lambda _site, book, changed: book,
+                       None, layout_path=path, manifest=manifest)
+        return repo.commit.call_args.args[1]
+
+    @patch.object(languages, 'Repository')
+    def test_seenical_initial_language_uses_requested_root_and_versioned_sections(self, template):
+        template.return_value.request.return_value = {
+            'tree': [{'type': 'tree', 'path': 'zh-hans', 'sha': 'original'}]}
+        template.return_value.read.return_value = b'# Localized home'
+        for code, first, kb in [('en', 'Wiki', True), ('zh-hant', '產品百科', True),
+                                ('ja', '製品情報', True), ('en', None, False)]:
+            with self.subTest(code=code, kb=kb):
+                repo = self.seenical_repo(['zh-hans'], kb=kb)
+                entries = self.sync_seenical_repo(repo, code)
+                manifest = json.loads(entries['seenical.json']['sha'])
+                self.assertEqual(code, manifest['default_language'])
+                self.assertEqual(code, manifest['legacy_root_language'])
+                self.assertEqual({code: {'source_dir': code, 'public_path': '/'}}, manifest['languages'])
+                self.assertEqual(b'logo', entries[f'{code}/assets/logo.png']['sha'])
+                self.assertIsNone(entries['zh-hans/README.md']['sha'])
+                summary = entries[f'{code}/SUMMARY.md']['sha'].decode()
+                if kb:
+                    self.assertEqual(8, summary.count('/README.md)'))
+                    self.assertIn(f'* [{first}](wiki/README.md)', summary)
+                    for section in ('wiki', 'compare', 'pricing', 'qa', 'integrations', 'solutions', 'glossary', 'news'):
+                        self.assertIsNone(entries[f'zh-hans/{section}/README.md']['sha'])
+                        self.assertIn(f'{code}/{section}/README.md', entries)
+                else:
+                    self.assertNotIn('en/wiki/README.md', entries)
+                    self.assertNotIn('wiki/', summary)
+
+    @patch.object(languages, 'Repository')
+    def test_retry_accepts_original_seed_after_official_template_changes(self, template):
+        template.return_value.read.return_value = b'# Home'
+        template.return_value.request.return_value = {
+            'tree': [{'type': 'tree', 'path': 'zh-hans', 'sha': 'new-template'}]}
+        for kb, seed in [(False, '834dc729533ed0bc4893b91676859e01ec24750c'),
+                         (True, 'f5f5f7a8226df51883562b63d290193db43f0e39')]:
+            with self.subTest(kb=kb):
+                repo = self.seenical_repo(['zh-hans'], kb=kb)
+                tree = repo.request.return_value['tree']
+                next(item for item in tree if item['path'] == 'zh-hans')['sha'] = seed
+                entries = self.sync_seenical_repo(repo, 'en')
+                self.assertEqual('en', json.loads(entries['seenical.json']['sha'])['default_language'])
+                self.assertEqual(kb, 'en/wiki/README.md' in entries)
+                self.assertIsNone(entries['zh-hans/README.md']['sha'])
+        template.return_value.request.assert_not_called()
+
+    @patch.object(languages, 'Repository')
+    def test_seenical_refuses_changed_seed_even_when_only_homepage_changed(self, template):
+        repo = self.seenical_repo(['zh-hans'])
+        tree = repo.request.return_value['tree']
+        next(item for item in tree if item['path'] == 'zh-hans/README.md')['sha'] = b'# My site'
+        next(item for item in tree if item['path'] == 'zh-hans')['sha'] = 'edited'
+        for original in ({'tree': [{'type': 'tree', 'path': 'zh-hans', 'sha': 'original'}]},
+                         {'tree': []}, {'tree': tree, 'truncated': True}):
+            with self.subTest(original=original):
+                template.return_value.request.return_value = original
+                with self.assertRaisesRegex(ValueError, 'differs from the official'):
+                    self.sync_seenical_repo(repo, 'en')
+                repo.commit.assert_not_called()
+                repo.blob.assert_not_called()
+
+    @patch.object(languages, 'Repository')
+    def test_seenical_existing_and_already_initialized_sites_keep_their_language_contents(self, template):
+        for codes, primary, pending in [(['zh-hans'], 'zh-hans', False), (['en'], 'en', True),
+                                        (['zh-hans', 'en'], 'en', False), (['zh-hans', 'en'], 'en', True)]:
+            with self.subTest(codes=codes, primary=primary, pending=pending):
+                repo = self.seenical_repo(codes)
+                entries = self.sync_seenical_repo(repo, primary, pending)
+                self.assertNotIn('seenical.json', entries)
+                self.assertNotIn('LANGS.md', entries)
+                self.assertFalse(any(name.endswith('.md') for name in entries))
+                template.assert_not_called()
+
     @patch.object(languages, 'Repository')
     def test_seenical_adds_localized_template_homepages(self, template):
         for primary, added, seed in (
