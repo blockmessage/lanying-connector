@@ -1,5 +1,6 @@
 import lanying_redis
 import lanying_site_languages as site_languages
+import lanying_site_template as site_template
 import logging
 from contextlib import nullcontext
 import time
@@ -5989,6 +5990,52 @@ def managed_site_repository(site):
     owner, name = parsed['github_owner'], parsed['github_repo']
     headers = {'Authorization': f'token {get_github_token()}', 'Accept': 'application/vnd.github+json'}
     return site_languages.Repository(f'https://api.github.com/repos/{owner}/{name}', headers), owner, name
+
+
+def configure_site_template(app_id, site_id, revision=None):
+    site = get_site(app_id, site_id)
+    if not site or not is_standard_hosted_site(site) or site.get('type') != 'gitbook':
+        return {'status': 'unsupported'}
+    if not site_repository_name(site['github_url']):
+        return {'status': 'unsupported'}
+    repo, owner, repo_name = managed_site_repository(site)
+    name = f'{owner}/{repo_name}'
+    redis = lanying_redis.get_redis_connection()
+    lock = redis.lock(f'lanying-connector-deploy-task-lock:{name}', timeout=1200, blocking_timeout=5,
+                      lock_class=SiteRepositoryLock) if revision is not None else nullcontext()
+
+    def current_site(latest):
+        return (latest and is_standard_hosted_site(latest) and
+                all(latest.get(k) == site.get(k) for k in (
+                    'github_url', 'github_base_branch', 'commit_type', 'type', 'language', 'create_time')) and
+                not latest.get('template_initialization') and latest.get('site_language_seed_pending') != 'on'
+                and latest.get('site_languages_sync_pending') != 'on'
+                and latest.get('site_languages_sync_status') != 'queued')
+
+    def can_publish():
+        latest = get_site(app_id, site_id)
+        return current_site(latest) and not site_preview_ids(latest)
+
+    def deployment(repository, branch, sha):
+        deployment_id = lanying_redis.redis_get(redis, site_build_key(repository, branch, sha))
+        return publication_stage(redis, deployment_id, follow_retries=True)
+
+    with lock:
+        latest = get_site(app_id, site_id)
+        if not current_site(latest):
+            return {'status': 'busy'}
+        info = github_repository_info(name, get_github_token())
+        key = get_site_key(app_id, site_id)
+        stored = lanying_redis.redis_hget(redis, key, 'github_repository_id')
+        if (not info or info['full_name'] != name
+                or (stored and lanying_redis.redis_hget(redis, key, 'github_repository_id_url') == site['github_url']
+                    and str(info['id']) != stored)):
+            return {'status': 'permission'}
+        try:
+            return site_template.upgrade(repo, site, info, revision, can_publish, deployment,
+                                         has_preview=lambda: bool(site_preview_ids(get_site(app_id, site_id))))
+        except site_languages.SiteLayoutError as error:
+            return {'status': 'conflict', 'conflicts': [error.filename]}
 
 
 def read_site_language_image(url):

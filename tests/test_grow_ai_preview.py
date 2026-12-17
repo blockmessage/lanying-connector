@@ -203,6 +203,23 @@ class GrowAIPreviewTest(unittest.TestCase):
             lanying_grow_ai.sync_queued_site_languages('app', '7')
             sync.assert_called_once_with(data, data, queued=True, adopt_seenical=True)
 
+    def test_template_upgrade_is_separate_from_settings_and_requires_revision(self):
+        client = self.create_grow_ai_app().test_client()
+        path = '/service/grow_ai/configure_site'
+        payload = dict(app_id='app', site_id='7', site_template='seenical', kb_template_action='check')
+        with patch.object(grow_ai_service, 'check_access_token_valid', return_value=True), \
+                patch.object(lanying_grow_ai, 'configure_site_template', return_value={'status': 'ready'}) as upgrade, \
+                patch.object(lanying_grow_ai, 'configure_site') as save:
+            self.assertEqual('ready', client.post(path, json=payload).get_json()['data']['status'])
+            for change in (dict(name='new'), dict(kb_template_revision='a' * 64), dict(site_template='other'),
+                           dict(kb_template_action='upgrade'), dict(retry_language_sync=True)):
+                self.assertEqual(400, client.post(path, json={**payload, **change}).get_json()['code'])
+            upgrade.assert_called_once_with('app', '7', None)
+            payload.update(kb_template_action='upgrade', kb_template_revision='a' * 64)
+            self.assertEqual(200, client.post(path, json=payload).get_json()['code'])
+            upgrade.assert_called_with('app', '7', 'a' * 64)
+            save.assert_not_called()
+
     def test_retry_language_upgrade_only_queues_the_saved_settings(self):
         client = self.create_grow_ai_app().test_client()
         payload = {'app_id': 'app', 'site_id': '7', 'site_template': 'seenical', 'retry_language_sync': True}

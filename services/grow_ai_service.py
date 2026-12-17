@@ -731,6 +731,18 @@ def configure_site():
     tenement_id = str(data.get('tenement_id', ''))
     site_id = str(data['site_id'])
     adopt = data.pop('site_template', None) == 'seenical'
+    if 'kb_template_action' in data or 'kb_template_revision' in data:
+        action = data.pop('kb_template_action', None)
+        revision = data.pop('kb_template_revision', None) if action == 'upgrade' else None
+        if (not adopt or action not in ('check', 'upgrade') or set(data) - {'app_id', 'site_id', 'tenement_id'}
+                or (action == 'upgrade' and (not isinstance(revision, str) or len(revision) != 64))):
+            return make_response({'code': 400, 'message': 'Check the template separately before upgrading.'})
+        try:
+            result = lanying_grow_ai.configure_site_template(app_id, site_id, revision)
+        except Exception as error:
+            logging.warning('Site template %s failed for %s/%s (%s)', action, app_id, site_id, type(error).__name__)
+            result = {'status': 'unconfirmed'}
+        return make_response({'code': 200, 'data': result})
     if 'retry_collaborator_invite' in data:
         if data['retry_collaborator_invite'] is not True or set(data) - {'site_id', 'app_id', 'tenement_id', 'retry_collaborator_invite'}:
             return make_response({'code': 400, 'message': 'Retry the invitation separately from saving site settings.'})
