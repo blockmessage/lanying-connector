@@ -1995,6 +1995,9 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     site_list = get_auto_deploy_site_list(app_id, task_id)
     if site_list:
         site_id = str(site_list[0]['site_id'])
+        # An empty snapshot means manual review. Older runs without one keep their original behavior.
+        if 'auto_publish_site_ids' in task_run and site_id not in task_run['auto_publish_site_ids']:
+            return {'result': 'ok'}
         update_task_run_field(app_id, task_run_id, 'publication_site_id', site_id)
         enqueue_task_run_publication(app_id, task_run_id, [app_id, task_run_id],
                                      kwargs={'auto_upgrade_site_id': site_id}, countdown=5)

@@ -200,7 +200,8 @@ class GrowAIPatchTest(unittest.TestCase):
 
     def test_manual_publication_remains_pending_until_worker_starts(self):
         grow = self.module
-        run = {'status': 'success', 'deploy_status': 'wait', 'zip_file': 'zip', 'task_id': 'loop'}
+        run = {'status': 'success', 'deploy_status': 'wait', 'zip_file': 'zip', 'task_id': 'loop',
+               'auto_publish_site_ids': []}
         queue = mock.Mock()
         def enqueue(**kwargs):
             self.assertEqual('pending', run['deploy_status'])
@@ -2282,6 +2283,14 @@ class GrowAIPatchTest(unittest.TestCase):
             targets.return_value = [{'site_id': 8}]
             self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
             job.apply_async.assert_called_with(args=['app', 'run'], kwargs={'auto_upgrade_site_id': '8'}, countdown=5)
+
+            # Re-enabling publication or switching sites cannot authorize an in-flight batch.
+            for initial, expected in [([], False), (['7'], False), (['8'], True)]:
+                with self.subTest(initial=initial):
+                    batch['auto_publish_site_ids'] = initial
+                    job.apply_async.reset_mock()
+                    self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
+                    self.assertEqual(expected, job.apply_async.called)
 
     def test_failed_queue_job_records_failure_for_its_revision(self):
         grow = self.module
