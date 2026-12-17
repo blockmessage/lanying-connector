@@ -65,7 +65,7 @@ def check_run(app_id, run_id):
     return run
 
 
-def guarded(kind):
+def guarded(kind, *, busy_message=None):
     """Protect task creation or a run writer; distinct runs remain concurrent.
 
     Applied only at entry points, not nested helpers, to avoid recursive locks.
@@ -86,6 +86,8 @@ def guarded(kind):
             lock_kind = 'task' if kind == 'task' else 'run'
             with operation_lock(app_id, lock_kind, run_id) as acquired:
                 if not acquired:
+                    if busy_message:
+                        return {'result': 'error', 'message': busy_message}
                     # Existing Celery retries can handle a temporarily busy run.
                     raise RuntimeError('conversation operation in progress')
                 try:

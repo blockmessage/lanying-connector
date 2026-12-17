@@ -165,6 +165,15 @@ class DeletionTest(unittest.TestCase):
         self.materials.release_owner.assert_any_call('a', 'plan', 'p')
         self.assertEqual(self.row()['status'], 'DELETED')
 
+    def test_busy_settings_return_an_error_without_changing_worker_retries(self):
+        self.locked.add(('a', 'task', 'p'))
+        write = mock.Mock()
+        save = deletion.guarded('task', busy_message='settings busy')(write)
+        self.assertEqual({'result': 'error', 'message': 'settings busy'}, save('a', 'p'))
+        with self.assertRaisesRegex(RuntimeError, 'conversation operation in progress'):
+            deletion.guarded('task')(write)('a', 'p')
+        write.assert_not_called()
+
     def test_stale_run_delivery_and_retry_cannot_write_after_acceptance(self):
         work = mock.Mock()
         guarded = deletion.guarded('run')(work)

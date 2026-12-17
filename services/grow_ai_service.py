@@ -227,17 +227,12 @@ def configure_task():
         'auto_deploy', 'site_id_list', 'target_dir', 'target_summary_dir',
         'commit_type', 'embedding_condition'
     }
+    guards = {key: data.pop(key) for key in ('expected_article_prompt', 'expected_keywords', 'expected_publication')
+              if key in data}
     if (not legacy_required.issubset(data) or 'reference_document_ids' in data
-            or 'expected_article_prompt' in data or 'conversation_language' in data or 'publish_language' in data):
-        changes = {
-            key: value for key, value in data.items()
-            if key not in ['app_id', 'task_id', 'expected_article_prompt']
-        }
-        if 'expected_article_prompt' in data:
-            result = lanying_grow_ai.patch_task(
-                app_id, task_id, changes, expected_article_prompt=data['expected_article_prompt'], adopt_seenical=adopt_seenical)
-        else:
-            result = lanying_grow_ai.patch_task(app_id, task_id, changes, adopt_seenical=adopt_seenical)
+            or guards or 'conversation_language' in data or 'publish_language' in data):
+        changes = {key: value for key, value in data.items() if key not in ('app_id', 'task_id')}
+        result = lanying_grow_ai.patch_task(app_id, task_id, changes, adopt_seenical=adopt_seenical, **guards)
         if result['result'] == 'error':
             return make_response({
                 'code': 400,
@@ -323,7 +318,8 @@ def run_task():
     data = json.loads(text)
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
-    result = lanying_grow_ai.run_task(app_id, task_id, adopt_seenical=data.get('site_template') == 'seenical')
+    result = lanying_grow_ai.run_task(app_id, task_id, adopt_seenical=data.get('site_template') == 'seenical',
+                                      expected_run_revision=data.get('expected_run_revision'))
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:

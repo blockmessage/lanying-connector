@@ -205,6 +205,14 @@ def handle_schedule(schedule_info):
             else:
                 logging.info(f"not run task for no schedule: app_id:{app_id}, task_id:{task_id}")
 
+def _write_task_fields(redis, task_key, fields):
+    # A scheduler and an editor can read the same revision. Increment it at commit.
+    with redis.pipeline(transaction=True) as pipe:
+        pipe.hmset(task_key, fields)
+        pipe.hincrby(task_key, 'revision', 1)
+        return pipe.execute()[-1]
+
+
 def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seenical=False):
     logging.info(f"change task schedule {schedule} | app_id:{app_id}, task_id:{task_id}, message:{message}")
     task_info = get_task(app_id, task_id)
@@ -217,14 +225,12 @@ def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seen
         _save_task_revision(
             app_id, task_id, current_revision,
             _task_revision_snapshot(task_info), '')
-        lanying_redis.get_redis_connection().hmset(
-            get_task_key(app_id, task_id), {
-                'schedule': schedule,
-                'schedule_template': 'seenical' if adopt_seenical else 'growai',
-                'schedule_message': message,
-                'revision': current_revision + 1,
-                'update_time': int(time.time())
-            })
+        _write_task_fields(lanying_redis.get_redis_connection(), get_task_key(app_id, task_id), {
+            'schedule': schedule,
+            'schedule_template': 'seenical' if adopt_seenical else 'growai',
+            'schedule_message': message,
+            'update_time': int(time.time())
+        })
     elif schedule == 'on':
         lanying_redis.get_redis_connection().hmset(get_task_key(app_id, task_id), {
             'schedule_message': message, 'schedule_template': 'seenical' if adopt_seenical else 'growai'})
@@ -480,7 +486,10 @@ def configure_task(task_id, task_setting: TaskSetting, *, adopt_seenical=False):
     return _configure_task_guarded(task_setting.app_id, task_id, task_setting, adopt_seenical=adopt_seenical)
 
 
-@conversation_deletion.guarded('task')
+TASK_WRITE_BUSY = 'Loop settings are busy. Reload and try again.'
+
+
+@conversation_deletion.guarded('task', busy_message=TASK_WRITE_BUSY)
 def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
@@ -601,6 +610,8 @@ TASK_PATCH_FIELDS = (
 LEGACY_WRITING_PROMPT = re.compile(
     r'(?:^|\n\n)自定义提示词（(?:由完整历史会话整理，优先遵循|兼容旧数据)）：\n')
 WRITING_PREFERENCES_CONFLICT = 'Writing preferences changed. Reload and try again.'
+TITLE_POOL_CONFLICT = 'Loop title pool changed. Reload and try again.'
+PUBLICATION_CONFLICT = 'Loop publishing settings changed. Reload and try again.'
 
 
 def split_legacy_writing_prompt(prompt):
@@ -742,9 +753,10 @@ def _save_task_revision(app_id, task_id, revision, snapshot, request_id):
         return {'result': 'error'}
 
 
-@conversation_deletion.guarded('task')
+@conversation_deletion.guarded('task', busy_message=TASK_WRITE_BUSY)
 def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
-               operational_changes=None, expected_article_prompt=None, adopt_seenical=False):
+               operational_changes=None, expected_article_prompt=None, adopt_seenical=False,
+               expected_keywords=None, expected_publication=None):
     """Patch a task without changing omitted fields or enabling its schedule.
 
     The existing configure_task API intentionally keeps its historical full
@@ -758,6 +770,24 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     if normalized_result['result'] == 'error':
         return normalized_result
     normalized = normalized_result['data']
+    # The switch and its destination are one decision, even on a partial save.
+    if expected_publication is not None:
+        publication = {
+            'auto_deploy': task_info['auto_deploy'],
+            'site_id_list': task_info['site_id_list'],
+            'target_dir': task_info['target_dir'],
+            'publish_language': site_languages.publication_language(task_info, 'auto'),
+        }
+        if normalized.get('cycle_type') == 'cycle':
+            # Starting a timer also authorizes its cadence, batch size and title pool.
+            publication['revision'] = task_info.get('revision', 0)
+        if expected_publication != publication:
+            return {'result': 'error', 'message': PUBLICATION_CONFLICT}
+    if expected_keywords is not None:
+        if not isinstance(expected_keywords, str) or not isinstance(changes.get('keywords'), str):
+            return {'result': 'error', 'message': 'Invalid title pool update'}
+        if task_info.get('keywords', '') != expected_keywords:
+            return {'result': 'error', 'message': TITLE_POOL_CONFLICT}
     if expected_article_prompt is not None:
         if (not isinstance(expected_article_prompt, str) or len(expected_article_prompt) > 5000
                 or 'article_prompt' not in normalized or not isinstance(changes['article_prompt'], str)):
@@ -804,7 +834,6 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
         if field == 'reference_document_ids':
             continue
         redis_fields[field] = all_fields[field]
-    redis_fields['revision'] = next_revision
     redis_fields['update_time'] = int(time.time())
     if operational_changes:
         redis_fields.update(operational_changes)
@@ -819,23 +848,25 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
         redis_fields[article_cursor_field(legacy_language, 'on')] = task_info.get('article_cursor', 0)
 
     snapshot = _task_revision_snapshot(task_info)
-    # Revisions are retained for audit and rollback only. They must not turn
-    # an otherwise valid partial POST into a distributed-lock dependency.
-    # Concurrent requests intentionally use last-write-wins per supplied field.
+    # Keep audit snapshots best-effort and legacy partial edits last-write-wins.
     _save_task_revision(app_id, task_id, current_revision, snapshot, request_id)
 
     def persist_task():
-        if expected_article_prompt is None:
-            redis.hmset(task_key, redis_fields)
+        nonlocal next_revision
+        if expected_article_prompt is None and expected_keywords is None and expected_publication is None:
+            next_revision = _write_task_fields(redis, task_key, redis_fields)
             return
         with redis.pipeline() as pipe:
             pipe.watch(task_key)
             stored = lanying_redis.redis_hgetall(pipe, task_key)
+            if expected_keywords is not None and stored.get('keywords', '') != expected_keywords:
+                raise WatchError(TITLE_POOL_CONFLICT)
             if ('create_time' not in stored or int(stored.get('revision', 0)) != current_revision
                     or stored.get('prompt', '') != task_info.get('prompt', '')
                     or stored.get('article_prompt', '') != task_info.get('article_prompt', '')):
                 raise WatchError(WRITING_PREFERENCES_CONFLICT)
             pipe.multi()
+            redis_fields['revision'] = next_revision
             pipe.hmset(task_key, redis_fields)
             pipe.execute()
 
@@ -850,7 +881,10 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
         else:
             persist_task()
     except WatchError:
-        return {'result': 'error', 'message': WRITING_PREFERENCES_CONFLICT}
+        if expected_publication is not None:
+            return {'result': 'error', 'message': PUBLICATION_CONFLICT}
+        conflict = TITLE_POOL_CONFLICT if expected_keywords is not None else WRITING_PREFERENCES_CONFLICT
+        return {'result': 'error', 'message': conflict}
 
     new_task_info = get_task(app_id, task_id)
     title_inputs = {'prompt', 'article_prompt', 'article_language', 'keywords', 'file_list'}
@@ -1146,6 +1180,7 @@ def get_task(app_id, task_id):
                 dto[key] = json.loads(value)
             else:
                 dto[key] = value
+        dto.setdefault('revision', 0)
         if 'schedule' not in info:
             dto['schedule'] = 'on'
         if 'file_list' not in info:
@@ -1544,11 +1579,13 @@ def record_run_material_availability(app_id, task_run_id, run, requested_count, 
 
 
 @conversation_deletion.guarded('task')
-def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False):
+def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run_revision=None):
     logging.info(f"run task start | app_id:{app_id}, task_id:{task_id}")
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if expected_run_revision is not None and task_info.get('revision', 0) != expected_run_revision:
+        return {'result': 'error', 'message': 'Loop changed before run. Reload and try again.'}
     import lanying_seenical_materials as materials
     task_run_id = None
     dispatch_id = uuid.uuid4().hex

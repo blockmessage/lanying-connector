@@ -16,6 +16,8 @@ _SENSITIVE_KEYS = {
     'access-token',
     'article_prompt',
     'expected_article_prompt',
+    'expected_keywords',
+    'keywords',
     'api_key',
     'api-key',
     'client_secret',

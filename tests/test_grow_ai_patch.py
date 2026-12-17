@@ -37,20 +37,22 @@ class FakePipeline:
     def hmset(self, key, values):
         self.hmset_calls.append((key, dict(values)))
 
+    def hincrby(self, key, field, amount):
+        assert key == self.hmset_calls[-1][0] and field == 'revision' and amount == 1
+        self.revision += amount
+
     def execute(self):
-        return []
+        return [True, self.revision]
 
 
 class FakeRedis:
     def __init__(self, revision):
         self.pipeline_value = FakePipeline(revision)
-        self.hmset_calls = []
+        self.hmset_calls = self.pipeline_value.hmset_calls
 
     def pipeline(self, transaction=True):
-        return self.pipeline_value
-
-    def hmset(self, key, values):
-        self.hmset_calls.append((key, dict(values)))
+        assert transaction
+        return nullcontext(self.pipeline_value)
 
 
 def load_grow_ai():
@@ -60,7 +62,7 @@ def load_grow_ai():
     stubs = {
         # These tests isolate patching/material logic; deletion lifecycle has its own suite.
         "lanying_seenical_deletion": types.SimpleNamespace(
-            guarded=lambda kind: lambda fn: fn, Cancelled=type('Cancelled', (Exception,), {}),
+            guarded=lambda kind, **kwargs: lambda fn: fn, Cancelled=type('Cancelled', (Exception,), {}),
             check_run=lambda *args: None, deleting_task_ids=lambda app: set()),
         "lanying_redis": types.SimpleNamespace(get_redis_connection=lambda: None),
         "lanying_chatbot": empty,
@@ -2623,6 +2625,135 @@ class GrowAIPatchTest(unittest.TestCase):
             self.module.do_run_task_internal('app', 'run', False)
         self.assertEqual(find.call_args.args[4], 'on')
 
+    def test_publication_edit_checks_switch_and_destination_together(self):
+        module = self.module
+        current = dict(task(), site_id_list=['A'], publish_language='auto')
+        expected = dict(auto_deploy='off', site_id_list=['A'], target_dir='/articles', publish_language='zh-hans')
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        stored = dict(current, create_time='1')
+        changes = {'target_dir': '/wiki'}
+        with mock.patch.object(module, 'get_task', return_value=current), \
+                mock.patch.object(module.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(module.lanying_redis, 'redis_hgetall', create=True, return_value=stored), \
+                mock.patch.object(module, 'validate_task_chatbot', return_value={'result': 'ok'}):
+            for key, value in [('auto_deploy', 'on'), ('site_id_list', ['B']),
+                               ('target_dir', '/qa'), ('publish_language', 'en')]:
+                stale = module.patch_task('app', 'task', changes, expected_publication={**expected, key: value})
+                self.assertEqual(module.PUBLICATION_CONFLICT, stale['message'])
+            redis.pipeline.assert_not_called()
+            stored['revision'] += 1
+            raced = module.patch_task('app', 'task', changes, expected_publication=expected)
+            self.assertEqual(module.PUBLICATION_CONFLICT, raced['message'])
+            pipe.hmset.assert_not_called()
+            stored['revision'] = current['revision']
+            result = module.patch_task('app', 'task', changes, expected_publication=expected)
+            self.assertEqual('ok', result['result'])
+            pipe.execute.assert_called_once()
+            fields = pipe.hmset.call_args.args[1]
+            self.assertEqual('/wiki', fields['target_dir'])
+            self.assertFalse({'expected_publication', 'auto_deploy', 'site_id_list', 'keywords'} & fields.keys())
+
+    def test_cycle_start_checks_revision_before_creating_a_timer(self):
+        current = dict(task(5), cycle_type='none', cycle_interval=3600, schedule='on')
+        original = dict(auto_deploy='off', site_id_list=[], target_dir='/articles', publish_language='zh-hans')
+        changed = dict(current, cycle_type='cycle', revision=6)
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        with mock.patch.object(self.module, 'get_task', side_effect=[current, current, current, changed, changed]), \
+                mock.patch.object(self.module, 'validate_task_chatbot', return_value={'result': 'ok'}), \
+                mock.patch.object(self.module.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(self.module.lanying_redis, 'redis_hgetall', create=True, return_value=dict(current, create_time='1')), \
+                mock.patch.object(self.module, 'lanying_schedule') as scheduler:
+            for stale in (original, dict(original, revision=4)):
+                result = self.module.patch_task('app', 'task', {'cycle_type': 'cycle'}, expected_publication=stale)
+                self.assertEqual(self.module.PUBLICATION_CONFLICT, result['message'])
+            pipe.execute.assert_not_called()
+            scheduler.create_schedule.assert_not_called()
+            result = self.module.patch_task('app', 'task', {'cycle_type': 'cycle'},
+                                            expected_publication=dict(original, revision=5))
+            self.assertEqual('ok', result['result'])
+            pipe.execute.assert_called_once()
+            scheduler.create_schedule.assert_called_once_with(3600, 'lanying_grow_ai', {'app_id': 'app', 'task_id': 'task'})
+
+    def test_pause_and_partial_edit_from_same_revision_advance_twice(self):
+        current = task(revision=4, schedule='on')
+        redis = FakeRedis(4)
+        with mock.patch.object(self.module, 'get_task', return_value=current), \
+                mock.patch.object(self.module, 'validate_task_chatbot', return_value={'result': 'ok'}), \
+                mock.patch.object(self.module.lanying_redis, 'get_redis_connection', return_value=redis):
+            self.module.set_task_schedule('app', 'task', 'off')
+            self.assertEqual(5, redis.pipeline_value.revision)
+            result = self.module.patch_task('app', 'task', {'article_count': 25})
+            self.assertEqual(6, result['data']['revision'])
+            self.assertEqual('off', redis.hmset_calls[0][1]['schedule'])
+            self.assertEqual(25, redis.hmset_calls[1][1]['article_count'])
+            for _, fields in redis.hmset_calls:
+                self.assertNotIn('revision', fields)
+
+    def test_save_and_run_rejects_edits_after_console_refresh(self):
+        with mock.patch.object(self.module, 'get_task', return_value=task(revision=5)), \
+                mock.patch.object(self.module, 'generate_task_run_id') as create:
+            result = self.module.run_task('app', 'task', expected_run_revision=4)
+            self.assertIn('Loop changed before run', result['message'])
+            create.assert_not_called()
+
+    def test_title_pool_checks_original_and_watched_values_before_saving(self):
+        from redis.exceptions import WatchError
+
+        module = self.module
+        original = dict(task(), keywords='A\r\nB ', file_list=[{'url': 'existing'}])
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        stored = dict(original, create_time='1')
+        changes = {'keywords': '', 'cycle_interval': 3600}
+        with mock.patch.object(module, 'get_task', return_value=original), \
+                mock.patch.object(module.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(module.lanying_redis, 'redis_hgetall', create=True, return_value=stored), \
+                mock.patch.object(module, 'validate_task_chatbot', return_value={'result': 'ok'}), \
+                mock.patch.object(module, 'update_task_field') as update:
+            for invalid in ({}, {'name': 'Edited'}, {'keywords': ['bad']}):
+                self.assertEqual('error', module.patch_task('app', 'task', invalid, expected_keywords='')['result'])
+            for previous in ('', 'A\nB ', 'A\r\nB', 'A'):
+                stale = module.patch_task('app', 'task', changes, expected_keywords=previous)
+                self.assertEqual(module.TITLE_POOL_CONFLICT, stale['message'])
+            redis.pipeline.assert_not_called()
+            stored['keywords'] = 'A\r\nB \nC'
+            raced = module.patch_task('app', 'task', changes, expected_keywords=original['keywords'])
+            self.assertEqual(module.TITLE_POOL_CONFLICT, raced['message'])
+            pipe.hmset.assert_not_called()
+            stored['keywords'] = original['keywords']
+            pipe.execute.side_effect = WatchError()
+            raced = module.patch_task('app', 'task', changes, expected_keywords=original['keywords'])
+            self.assertEqual(module.TITLE_POOL_CONFLICT, raced['message'])
+            update.assert_not_called()
+            redis.hmset.assert_not_called()
+
+    def test_guarded_title_edit_preserves_file_cursor_and_paused_schedule(self):
+        module = self.module
+        for before, after in (('', '新标题'), ('A\nB', ''), ('A', 'A\nB')):
+            current = dict(task(), keywords=before, file_list=[{'url': 'existing'}], article_cursor=1)
+            updated = dict(current, keywords=after)
+            redis = mock.MagicMock()
+            pipe = redis.pipeline.return_value.__enter__.return_value
+            with mock.patch.object(module, 'get_task', side_effect=[current, updated, updated]), \
+                    mock.patch.object(module.lanying_redis, 'get_redis_connection', return_value=redis), \
+                    mock.patch.object(module.lanying_redis, 'redis_hgetall', create=True, return_value=dict(current, create_time='1')), \
+                    mock.patch.object(module, 'validate_task_chatbot', return_value={'result': 'ok'}), \
+                    mock.patch.object(module, 'handle_task_file_list') as files, \
+                    mock.patch.object(module, 'update_task_field') as update:
+                result = module.patch_task('app', 'task', {'keywords': after}, expected_keywords=before)
+            self.assertEqual('ok', result['result'])
+            pipe.watch.assert_called_once()
+            pipe.execute.assert_called_once()
+            fields = pipe.hmset.call_args.args[1]
+            self.assertEqual(after, fields['keywords'])
+            self.assertFalse({'file_list', 'article_cursor', 'expected_keywords', 'schedule',
+                              'cycle_interval', 'auto_deploy', 'site_id_list'} & fields.keys())
+            files.assert_not_called()
+            update.assert_not_called()
+            redis.hmset.assert_not_called()
+
     def test_writing_preference_patch_rejects_races_and_clears_legacy_rules(self):
         from redis.exceptions import WatchError
 
@@ -2704,6 +2835,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 result = self.module.get_task('app', 'task')
                 self.assertEqual('', result['article_prompt'])
                 self.assertIs(saved, result['article_prompt_saved'])
+                self.assertEqual(0, result['revision'])
 
     def test_patch_only_writes_requested_fields_and_keeps_paused_schedule(self):
         current = task()
@@ -2720,7 +2852,8 @@ class GrowAIPatchTest(unittest.TestCase):
         self.assertEqual("ok", result["result"])
         written = redis.hmset_calls[0][1]
         self.assertEqual("New article prompt", written["article_prompt"])
-        self.assertEqual(5, written["revision"])
+        self.assertNotIn("revision", written)
+        self.assertEqual(5, result["data"]["revision"])
         self.assertNotIn("schedule", written)
         self.assertEqual("off", result["data"]["task"]["schedule"])
         update_field.assert_not_called()

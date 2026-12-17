@@ -277,8 +277,8 @@ class MaterialReferencesTest(unittest.TestCase):
         grow = load_grow_ai()
         m.set_references('a', 'plan', 'p', ['1-1'])
         self.queue.reset_mock()
-        redis = mock.Mock()
-        redis.hmset.side_effect = RuntimeError('Redis unavailable')
+        redis = mock.MagicMock()
+        redis.pipeline.return_value.__enter__.return_value.execute.side_effect = RuntimeError('Redis unavailable')
         with mock.patch.object(grow, 'get_task', return_value=task()), \
                 mock.patch.object(grow, 'validate_task_chatbot', return_value={'result': 'ok'}), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis):

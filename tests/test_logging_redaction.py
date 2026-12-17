@@ -389,13 +389,16 @@ class LoggingRedactionTests(unittest.TestCase):
                     response = app.test_client().post(path, query_string={'prompt': 'query-preference'}, json={
                         'article_prompt': 'proposed-preference',
                         'expected_article_prompt': 'previous-preference',
+                        'expected_keywords': 'original-title',
+                        'keywords': 'new-title',
                     })
                 self.assertEqual(200, response.status_code)
                 self.assertIn('legacy-preference', response.json['data']['list'][0]['prompt'])
                 logs = '\n'.join(captured.output)
                 self.assertIn(path, logs)
                 self.assertIn('status:200', logs)
-                for value in ('legacy-preference', 'proposed-preference', 'previous-preference', 'query-preference'):
+                for value in ('legacy-preference', 'proposed-preference', 'previous-preference', 'query-preference',
+                              'original-title', 'new-title'):
                     self.assertNotIn(value, logs)
 
     def test_http_logging_ignores_successful_root_health_checks(self):

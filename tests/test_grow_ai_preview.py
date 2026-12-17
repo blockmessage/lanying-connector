@@ -277,6 +277,24 @@ class GrowAIPreviewTest(unittest.TestCase):
                     else:
                         self.assertNotIn('baidu_token', fields)
 
+    def test_configure_title_guard_is_not_a_task_setting(self):
+        app = Flask(__name__)
+        payload = {'app_id': 'app', 'task_id': 'task', 'keywords': 'A', 'expected_keywords': '',
+                   'article_prompt': 'new', 'expected_article_prompt': 'old',
+                   'target_dir': '/wiki', 'expected_publication': {'auto_deploy': 'off', 'site_id_list': [],
+                                                                   'target_dir': '/qa', 'publish_language': 'en'}}
+        with app.test_request_context(json=payload), \
+                patch.object(grow_ai_service, 'check_access_token_valid', return_value=True), \
+                patch.object(lanying_grow_ai, 'patch_task', return_value={
+                    'result': 'error', 'message': lanying_grow_ai.TITLE_POOL_CONFLICT
+                }) as patch_task:
+            response = grow_ai_service.configure_task()
+        patch_task.assert_called_once_with('app', 'task', {'keywords': 'A', 'article_prompt': 'new', 'target_dir': '/wiki'},
+                                           adopt_seenical=False, expected_keywords='', expected_article_prompt='old',
+                                           expected_publication=payload['expected_publication'])
+        self.assertEqual(400, response.get_json()['code'])
+        self.assertEqual(lanying_grow_ai.TITLE_POOL_CONFLICT, response.get_json()['message'])
+
     def test_partial_configure_only_forwards_present_fields(self):
         app = Flask(__name__)
         payload = {
