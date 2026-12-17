@@ -4006,13 +4006,22 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         import lanying_message_assist as assist
         m = importlib.import_module('openai_service')
         package = types.ModuleType('services'); package.openai_service = m
-        for text, size, units, selection in [('hi', 2, 1, {}), ('你好a', 7, 2, {'voice': 'nova'})]:
-            with self.subTest(text=text), ExitStack() as stack:
-                model = {'vendor': 'openai', 'model': 'tts-1', 'api_key_type': 'share',
+        for model_name, text, spoken, size, units, selection in (
+            ('tts-1', 'hi', '[pause]\nhi', 2, 1, {}),
+            ('tts-1', '你好a', '[pause]\n你好a', 7, 2, {'voice': 'nova'}),
+            ('tts-1-hd', '使用 API', '[pause]\n使用 API', 10, 2, {}),
+            ('tts-1-hd', '你' * 30, '[pause]\n' + '你' * 30, 90, 15, {}),
+            ('tts-1', '你' * 31, '你' * 31, 93, 16, {}),
+            ('tts-1', '[pause]\nhi', '[pause]\nhi', 10, 2, {}),
+            ('tts-1-hd', '[pause]\r\n使用 API', '[pause]\r\n使用 API', 19, 4, {}),
+            ('other-tts', 'hi', 'hi', 2, 1, {}),
+        ):
+            with self.subTest(model=model_name, text=text), ExitStack() as stack:
+                model = {'vendor': 'openai', 'model': model_name, 'api_key_type': 'share',
                          'type': 'text_to_speech', 'quota': 2.25, 'quota_count_value': 6}
                 stack.enter_context(mock.patch.dict(sys.modules, {'services': package, 'services.openai_service': m}))
                 stack.enter_context(mock.patch.object(assist, 'service_config', return_value={'product_id': 1}))
-                stack.enter_context(mock.patch.object(assist, 'get_model', return_value=('openai', 'tts-1', model)))
+                stack.enter_context(mock.patch.object(assist, 'get_model', return_value=('openai', model_name, model)))
                 stack.enter_context(mock.patch.object(assist, 'authorize_model', return_value={}))
                 stack.enter_context(mock.patch.object(assist, 'audio_duration', return_value=7))
                 called = stack.enter_context(mock.patch.object(assist, 'audio_request', return_value=b'audio'))
@@ -4028,6 +4037,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 self.assertEqual('ja', result['language'])
                 self.assertNotIn('billing', result)
                 called.assert_called_once(); recorded.assert_called_once(); saved.assert_called_once()
+                self.assertEqual(spoken, called.call_args.kwargs['json']['input'])
                 self.assertEqual(selection.get('voice', assist.VOICE), called.call_args.kwargs['json']['voice'])
                 entry = saved.call_args.args[0]
                 self.assertEqual(size, entry['text_size'])

@@ -46,6 +46,7 @@ MODELS = {
 VISION_HANDLERS = frozenset({'openai', 'azure', 'aliyun', 'volcengine', 'moonshot',
                             'zhipuai', 'siliconflow', 'deepseek', 'wanjie'})
 VOICE = os.getenv('LANYING_AI_ASSIST_VOICE', 'alloy')
+SHORT_SPEECH_PREFIX = '[pause]\n'
 OPENAI_TTS_VOICES = ('alloy', 'ash', 'coral', 'echo', 'fable', 'onyx', 'nova', 'sage', 'shimmer')
 SYNTHESIS_VOICES = {
     ('openai', 'tts-1'): OPENAI_TTS_VOICES,
@@ -660,8 +661,14 @@ def execute(data, expected_version=None, user_monthly_quota=None):
         quota = ai.check_text_to_speech_quota(model_config, preset, usage_metadata=metadata)['quota']
         model_config['quota'] = config['quota_pre_check'] = quota
         auth = authorize()
-        log_ai_io('model_input', **trace, text=preset['input'], voice=preset['voice'], language=data['language'])
-        raw = audio_request(auth, 'speech', remaining(deadline), trace=trace, json=preset)
+        # Reduce clipped starts on short utterances. Keep the original preset for billing and usage records.
+        speech = preset
+        text = preset['input']
+        if (model in ('tts-1', 'tts-1-hd') and len(text) <= 30
+                and not text.startswith((SHORT_SPEECH_PREFIX, '[pause]\r\n'))):
+            speech = dict(preset, input=SHORT_SPEECH_PREFIX + text)
+        log_ai_io('model_input', **trace, text=speech['input'], voice=speech['voice'], language=data['language'])
+        raw = audio_request(auth, 'speech', remaining(deadline), trace=trace, json=speech)
         log_ai_io('model_output', **trace, mime_type='audio/mpeg', size_bytes=len(raw))
         ai.add_message_statistic(app, config, preset, {'result': 'ok'}, model_config, usage_metadata=metadata)
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:
