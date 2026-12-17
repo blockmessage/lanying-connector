@@ -426,11 +426,7 @@ def prompt(data, user):
                       '只返回 JSON。text 为完整译文，source_language 为源语言的 BCP 47 代码，无法判断时为 null。'),
         'reply': ('Draft one message for the current user, identified as "self" even if they have not spoken in the context. '
                   'Read the conversation in order and respond to the relevant participant or participants. '
-                  'Position 1 is the latest message. When instructions identify direct mentions by position_from_latest, '
-                  'prioritize those that are present and still need a reply. '
-                  'Use the optional instruction to guide the reply. Do not invent the current user\'s identity or role. '
-                  'Put only the ready-to-send message body in text, without a speaker label, user ID prefix, or preamble. '
-                  'Return {"text":string}. '),
+                  'Position 1 is the latest message. '),
         'summarize_unread': ('Summarize supplied messages only. '
                              'Include a todo only when it is supported by the supplied messages, and cite at least one '
                              'supporting message_id from those messages for each todo. Return an empty todos array if none qualify. '
@@ -441,6 +437,27 @@ def prompt(data, user):
     payload = {k: v for k, v in data.items() if k in ('text', 'context', 'messages', 'instruction')}
     if tool == 'reply':
         payload['context'] = reply_context(data['context'], user)
+        if payload['context'] and payload['context'][-1]['speaker'] == 'self':
+            system += (
+                'The latest message is from "self". Read any consecutive messages from "self" at the end together. '
+                'Continue as "self". Never answer your own question on behalf of another participant. '
+                'The user\'s explicit reply intent in "instruction" takes precedence over mention hints and other requests. '
+                'If no topic is specified, consider only messages that still need a reply from "self". '
+                'Prioritize direct mentions identified by position_from_latest that are still present, '
+                'then other requests addressed to "self". If none need a reply, write a brief, natural follow-up '
+                'that continues your intent. Avoid repeating prior answers or inventing facts or commitments. '
+            )
+        else:
+            system += (
+                'When instructions identify direct mentions by position_from_latest, '
+                'prioritize those that are present and still need a reply. '
+                'Use the optional instruction to guide the reply. '
+            )
+        system += (
+            'Do not invent the current user\'s identity or role. '
+            'Put only the ready-to-send message body in text, without a speaker label, user ID prefix, or preamble. '
+            'Return {"text":string}. '
+        )
     if tool != 'translate':
         system += 'Write in language ' + language + '.'
     content = json.dumps(payload, ensure_ascii=False)

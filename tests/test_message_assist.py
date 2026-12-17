@@ -750,6 +750,27 @@ class MessageAssistTest(unittest.TestCase):
         self.assertIn('without a speaker label, user ID prefix', system['content'])
         self.assertEqual(message['sender_id'], '6649010748912')
 
+    def test_reply_prompt_follows_up_when_self_spoke_last(self):
+        for turns in (
+            [('32', '这个产品多少钱？'), ('16', '100 元。')],
+            [('16', '你到了吗？')],
+            [('32', '请问发货了吗？'), ('16', '我来查一下。'), ('16', '麻烦提供一下订单号。')],
+        ):
+            with self.subTest(turns=turns):
+                data = {'tool': 'reply', 'target_language': 'zh-CN', 'context': [
+                    {'sender_id': sender, 'type': 'text', 'text': text} for sender, text in turns
+                ]}
+                system, content = assist.prompt(data, '16')
+                context = json.loads(content['content'])['context']
+                self.assertEqual([m['text'] for m in context], [text for _, text in turns])
+                self.assertEqual(context[-1]['speaker'], 'self')
+                self.assertIn('The latest message is from "self"', system['content'])
+                self.assertIn('Read any consecutive messages from "self" at the end together', system['content'])
+                self.assertIn('Never answer your own question on behalf of another participant', system['content'])
+                self.assertIn('Avoid repeating prior answers or inventing facts or commitments', system['content'])
+                self.assertIn('brief, natural follow-up', system['content'])
+                self.assertNotIn('The latest message is from "self"', assist.prompt(data, '48')[0]['content'])
+
     def test_reply_prompt_keeps_group_speakers_and_message_order(self):
         data = {'tool': 'reply', 'target_language': 'zh-CN', 'context': [
             {'message_id': '101', 'sender_id': '16', 'type': 'text', 'text': '什么时候发货？'},
@@ -770,6 +791,35 @@ class MessageAssistTest(unittest.TestCase):
         trimmed_prompt = assist.prompt({**data, 'context': data['context'][1:]}, '48')
         self.assertEqual([item['position_from_latest'] for item in json.loads(trimmed_prompt[1]['content'])['context']], [3, 2, 1])
         self.assertNotEqual(prompt, assist.prompt(data, '16'))
+
+    def test_reply_prompt_keeps_pending_group_mention_after_own_message(self):
+        data = {'tool': 'reply', 'target_language': 'zh-CN', 'context': [
+            {'sender_id': '32', 'type': 'text', 'text': '能确认一下发货时间吗？'},
+            {'sender_id': '48', 'type': 'text', 'text': '一共几件？'},
+            {'sender_id': '16', 'type': 'text', 'text': '一共三件。'},
+        ], 'instruction': 'Message at position_from_latest 3 directly mentions the current user.'}
+        own_system, own_content = assist.prompt(data, '16')
+        self.assertIn('The latest message is from "self"', own_system['content'])
+        self.assertIn('only messages that still need a reply from "self"', own_system['content'])
+        self.assertIn('Prioritize direct mentions identified by position_from_latest that are still present, '
+                      'then other requests addressed to "self"', own_system['content'])
+        payload = json.loads(own_content['content'])
+        self.assertEqual(payload['instruction'], data['instruction'])
+        self.assertEqual(payload['context'][0]['position_from_latest'], 3)
+
+    def test_reply_prompt_respects_explicit_intent_over_group_mentions_after_own_message(self):
+        instruction = ('Messages at positions 2 counted from the newest (position_from_latest, newest is 1) '
+                       'directly mention the current user. Prioritize those that are still present and need a reply.\n\n'
+                       '只提醒对方查看私信，不要谈发货日期。')
+        data = {'tool': 'reply', 'target_language': 'zh-CN', 'instruction': instruction, 'context': [
+            {'message_id': '101', 'sender_id': '32', 'type': 'text', 'text': '请确认发货日期。'},
+            {'message_id': '102', 'sender_id': '16', 'type': 'text', 'text': '地址我单独发给你。'},
+        ]}
+        system, content = assist.prompt(data, '16')
+        self.assertIn('explicit reply intent in "instruction" takes precedence over mention hints and other requests',
+                      system['content'])
+        self.assertNotIn('Address any outstanding direct mention first', system['content'])
+        self.assertEqual(json.loads(content['content'])['instruction'], instruction)
 
     def test_reply_removes_only_known_speaker_prefixes(self):
         order_lines = 'Order 1234 is due at 10:00.\n9999: remaining stock\nSee participant_1 in the instructions.'
