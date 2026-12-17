@@ -412,7 +412,7 @@ def vendor_reply_text(reply, model_config):
     return reply if model_config.get('preserve_reply_whitespace') else reply.strip()
 
 
-def normalize_vendor_response(response):
+def normalize_vendor_response(response, *, preserve_finish_reason=False):
     if not isinstance(response, dict):
         return response
     new_resp = response
@@ -424,7 +424,8 @@ def normalize_vendor_response(response):
         new_resp["usage"] = normalize_usage(new_resp.get("usage"))
     if "reply" in new_resp:
         new_resp["reply"] = _ensure_content(new_resp.get("reply"))
-    new_resp["finish_reason"] = normalize_finish_reason(new_resp.get("finish_reason"))
+    if not preserve_finish_reason:
+        new_resp["finish_reason"] = normalize_finish_reason(new_resp.get("finish_reason"))
     return new_resp
 
 

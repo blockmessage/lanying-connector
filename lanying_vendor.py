@@ -1300,7 +1300,7 @@ def prepare_chat(app_id, vendor, auth_info, preset, module=None):
         result['auth_info'] = auth_info
     return result
 
-def chat(app_id, vendor, prepare_info, preset, module=None, model_config=None):
+def chat(app_id, vendor, prepare_info, preset, module=None, model_config=None, *, preserve_finish_reason=False):
     if module is None:
         module = get_module(app_id, vendor)
     if model_config is None:
@@ -1314,7 +1314,7 @@ def chat(app_id, vendor, prepare_info, preset, module=None, model_config=None):
     single_attempt = auth_info.get('single_attempt') is True
     try:
         resp = chat_with_same_model_retry(module, vendor, prepare_info, vendor_preset, model_config)
-        resp = normalize_chat_response(resp)
+        resp = normalize_chat_response(resp, preserve_finish_reason=preserve_finish_reason)
         if single_attempt or ('result' in resp and resp['result'] == 'ok'):
             return resp
         return chat_retry(vendor, prepare_info, vendor_preset, resp)
@@ -1333,8 +1333,8 @@ def chat(app_id, vendor, prepare_info, preset, module=None, model_config=None):
             return resp
         return chat_retry(vendor, prepare_info, vendor_preset, resp)
 
-def normalize_chat_response(resp):
-    resp = lanying_openai_compat.normalize_vendor_response(resp)
+def normalize_chat_response(resp, *, preserve_finish_reason=False):
+    resp = lanying_openai_compat.normalize_vendor_response(resp, preserve_finish_reason=preserve_finish_reason)
     if isinstance(resp, dict) and 'reply_generator' in resp:
         old_generator = resp.get('reply_generator')
         if old_generator is not None:
