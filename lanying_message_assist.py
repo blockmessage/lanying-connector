@@ -424,9 +424,8 @@ def prompt(data, user):
                       '链接的可见文字是普通说明时照常翻译，是网址时原样保留。'
                       '原样保留引用标识和引用定义。快捷或折叠式引用的标签译名发生变化时，写成 [译名][原标识]。\n\n'
                       '只返回 JSON。text 为完整译文，source_language 为源语言的 BCP 47 代码，无法判断时为 null。'),
-        'reply': ('Draft one message for the current user, identified as "self" even if they have not spoken in the context. '
-                  'Read the conversation in order and respond to the relevant participant or participants. '
-                  'Position 1 is the latest message. '),
+        'reply': ('Draft one message as the current user, "self" even if they have not spoken. '
+                  'Read in order and address the relevant participants. Position 1 is newest. '),
         'summarize_unread': ('Summarize supplied messages only. '
                              'Include a todo only when it is supported by the supplied messages, and cite at least one '
                              'supporting message_id from those messages for each todo. Return an empty todos array if none qualify. '
@@ -440,12 +439,13 @@ def prompt(data, user):
         if payload['context'] and payload['context'][-1]['speaker'] == 'self':
             system += (
                 'The latest message is from "self". Read any consecutive messages from "self" at the end together. '
-                'Continue as "self". Never answer your own question on behalf of another participant. '
+                'Never answer your own question on behalf of another participant. '
                 'The user\'s explicit reply intent in "instruction" takes precedence over mention hints and other requests. '
+                'Do not restate what "self" already answered. '
                 'If no topic is specified, consider only messages that still need a reply from "self". '
                 'Prioritize direct mentions identified by position_from_latest that are still present, '
                 'then other requests addressed to "self". If none need a reply, write a brief, natural follow-up '
-                'that continues your intent. Avoid repeating prior answers or inventing facts or commitments. '
+                'that continues your intent. Do not invent facts or commitments. '
             )
         else:
             system += (
@@ -455,10 +455,11 @@ def prompt(data, user):
             )
         system += (
             'Do not invent the current user\'s identity or role. '
-            'Put only the ready-to-send message body in text, without a speaker label, user ID prefix, or preamble. '
-            'Return {"text":string}. '
+            'Return only {"text":"<reply>"} '
+            'without a speaker label, user ID prefix, or preamble. '
+            f'Write the entire reply in {target}, even if the conversation is in another language.'
         )
-    if tool != 'translate':
+    elif tool != 'translate':
         system += 'Write in language ' + language + '.'
     content = json.dumps(payload, ensure_ascii=False)
     if tool == 'analyze_image':
@@ -704,6 +705,15 @@ def execute(data, expected_version=None, user_monthly_quota=None):
         preset = translation_preset(data, preset, model_config)
     auth = authorize(vendor_info=vendor_info)
     prepare = lanying_vendor.prepare_chat(app, vendor, auth, preset, module=module)
+    if tool == 'reply' and vendor == 'openai' and model == 'gpt-6-luna':
+        prepare['assist_response_format'] = {
+            'type': 'json_schema',
+            'json_schema': {
+                'name': 'message_reply', 'strict': True,
+                'schema': {'type': 'object', 'properties': {'text': {'type': 'string'}},
+                           'required': ['text'], 'additionalProperties': False},
+            },
+        }
     input_trace = dict(trace, target_language=data.get('target_language'))
     handler = lanying_vendor.get_vendor_handler_vendor(vendor_info) if vendor_info is not None else vendor
     if handler in ('openai', 'wanjie'):

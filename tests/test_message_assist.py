@@ -411,6 +411,63 @@ class MessageAssistTest(unittest.TestCase):
         self.assertIs(module, ai.add_message_statistic.call_args.kwargs['provider_module'])
         self.assertEqual('done', result['text'])
 
+    def test_luna_reply_requires_structured_output_on_the_wire(self):
+        import lanying_config
+        import lanying_vendor_openai as openai
+
+        data = {'tool': 'reply', 'app_id': 'app-A', 'user_id': '16', 'target_language': 'ja', 'context': [
+            {'message_id': '1', 'sender_id': '32', 'type': 'text', 'text': '今天星期几'},
+            {'message_id': '2', 'sender_id': '32', 'type': 'text', 'text': '今天天气怎么样'},
+            {'message_id': '3', 'sender_id': '16', 'type': 'text', 'text': '今天星期四'},
+        ]}
+        answer = 'どの都市の天気を知りたいですか？'
+        response = MagicMock(status_code=200)
+        response.json.return_value = {'choices': [{'message': {'content': json.dumps({'text': answer})},
+                                                   'finish_reason': 'stop'}]}
+        auth = {'api_key': 'test', 'single_attempt': True}
+        with patch.dict(sys.modules, {'services': types.SimpleNamespace(openai_service=MagicMock())}), \
+             patch.object(lanying_config, 'get_message_assist_models', return_value={}) as overrides, \
+             patch.object(assist, 'service_config', return_value={}), \
+             patch.object(assist, 'authorize_model', return_value=auth), \
+             patch.dict(openai.os.environ, {'LANYING_CONNECTOR_OPENAI_PROXY_API_BASE': 'https://proxy.example/v1'}), \
+             patch.object(openai.requests, 'request', return_value=response) as sent:
+            for model, endpoint, structured in (
+                ('gpt-6-luna', '', True),
+                ('gpt-5-mini', 'https://api.openai.com/v1', True),
+                ('gpt-4.1-mini', '', False),
+                ('gpt-6-luna', 'https://custom.example/v1', False),
+            ):
+                with self.subTest(model=model, endpoint=endpoint), \
+                     patch.object(openai, 'validate_custom_api_endpoint'), \
+                     self.assertLogs('lanying.ai_io', level='INFO') as diagnostics:
+                    auth['api_endpoint'] = endpoint
+                    overrides.return_value = {'chat': {'vendor': 'openai', 'model': model}}
+                    self.assertEqual({'text': answer, 'target_language': 'ja'}, assist.execute(data))
+                    payload = sent.call_args.kwargs['json']
+                    logged = json.loads(diagnostics.records[0].getMessage())
+                    if not structured:
+                        self.assertNotIn('response_format', payload)
+                        self.assertNotIn('response_format', logged)
+                        continue
+                    self.assertEqual('json_schema', logged['response_format'])
+                    self.assertEqual('https://proxy.example/v1/chat/completions', sent.call_args.args[1])
+                    self.assertEqual('gpt-6-luna', payload['model'])
+                    fmt = payload['response_format']
+                    self.assertEqual('json_schema', fmt['type'])
+                    self.assertEqual('message_reply', fmt['json_schema'].get('name'))
+                    self.assertIs(True, fmt['json_schema']['strict'])
+                    self.assertEqual({'type': 'object', 'properties': {'text': {'type': 'string'}},
+                                      'required': ['text'], 'additionalProperties': False}, fmt['json_schema']['schema'])
+                    prompt = payload['messages'][0]['content']
+                    self.assertIn('Japanese (ja)', prompt)
+                    self.assertIn('Do not restate what "self" already answered', prompt)
+
+    def test_reply_rejects_plain_text_instead_of_labelling_it_as_target_language(self):
+        with self.assertRaises(assist.AssistError) as error:
+            assist.parse_result({'reply': '今天是星期四。你想查询哪个城市的天气？', 'finish_reason': 'stop'},
+                                {'tool': 'reply', 'target_language': 'ja', 'user_id': '16', 'context': []})
+        self.assertEqual(10027, error.exception.code)
+
     def test_message_assist_sends_the_configured_openai_reasoning_effort(self):
         import lanying_config
         import lanying_vendor as vendor
@@ -435,16 +492,18 @@ class MessageAssistTest(unittest.TestCase):
              patch.dict(assist.MODELS, {'chat': 'gpt-6-luna', 'vision': 'gpt-6-luna'}), \
              patch.object(lanying_config, 'get_message_assist_models', return_value={}) as overrides, \
              patch.object(assist, 'service_config', return_value={}), \
-             patch.object(assist, 'authorize_model', return_value={}), \
+             patch.object(assist, 'authorize_model', return_value={'api_key': 'test'}), \
              patch.object(assist, 'decode_media', return_value=(b'image', 'image/png')), \
-             patch.object(vendor, 'prepare_chat'), patch.object(vendor, 'chat') as chat:
+             patch.object(vendor, 'chat') as chat:
             for tool, fields, answer in requests:
                 with self.subTest(tool=tool):
                     chat.return_value = {'result': 'ok', 'reply': json.dumps(answer)}
                     assist.execute(dict(fields, tool=tool, app_id='app-A', user_id='16', target_language='en'))
-                    preset = openai.format_preset(chat.call_args.args[3], chat.call_args.kwargs['model_config'])
+                    prepared, request = chat.call_args.args[2:4]
+                    preset = openai.format_chat_request(prepared, request, chat.call_args.kwargs['model_config'])
                     self.assertEqual('gpt-6-luna', preset['model'])
                     self.assertEqual('none', preset['reasoning_effort'])
+                    self.assertEqual(tool == 'reply', 'response_format' in preset)
 
             chat.return_value = {'result': 'ok', 'reply': '{"text":"Hello"}'}
             for model, effort in options:
@@ -767,7 +826,8 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertIn('The latest message is from "self"', system['content'])
                 self.assertIn('Read any consecutive messages from "self" at the end together', system['content'])
                 self.assertIn('Never answer your own question on behalf of another participant', system['content'])
-                self.assertIn('Avoid repeating prior answers or inventing facts or commitments', system['content'])
+                self.assertIn('Do not restate what "self" already answered', system['content'])
+                self.assertIn('Do not invent facts or commitments', system['content'])
                 self.assertIn('brief, natural follow-up', system['content'])
                 self.assertNotIn('The latest message is from "self"', assist.prompt(data, '48')[0]['content'])
 

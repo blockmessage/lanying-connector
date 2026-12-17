@@ -479,6 +479,8 @@ def log_assist_chat_input(trace, preset):
     fields = {key: preset[key] for key in
               ('messages', 'stream', 'reasoning_effort', 'max_tokens', 'max_completion_tokens')
               if key in preset}
+    if isinstance(preset.get('response_format'), dict) and preset['response_format'].get('type') == 'json_schema':
+        fields['response_format'] = 'json_schema'
     if preset.get('tools'):
         fields['tools'] = preset['tools']
     elif preset.get('functions'):

@@ -553,6 +553,10 @@ def record_reasoning_usage(result, usage):
 
 def format_chat_request(prepare_info, preset, model_config):
     final_preset = format_preset(preset, model_config)
+    if 'assist_response_format' in prepare_info:
+        endpoint = prepare_info.get('api_endpoint') or get_default_api_base(prepare_info)
+        if is_official_openai_endpoint(endpoint):
+            final_preset['response_format'] = prepare_info['assist_response_format']
     if 'assist_input_trace' in prepare_info:
         trace = prepare_info['assist_input_trace']
         if trace.get('source') == 'chatbot':
