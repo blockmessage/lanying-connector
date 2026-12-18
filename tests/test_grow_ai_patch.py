@@ -1461,6 +1461,22 @@ class GrowAIPatchTest(unittest.TestCase):
             github.patch.assert_not_called()
             saved_site.side_effect = None
             saved_site.return_value = site
+            # An automatic LOOP publish must still target the same directory at ref update.
+            plan = dict(read_task.return_value, site_id_list=['58'])
+            target = grow.ontology_target(site, plan)
+            snapshot = json.dumps({'ontology_source': {'target': target}})
+            with mock.patch.dict(site, type='gitbook'), mock.patch.dict(run, material_input_snapshot=snapshot):
+                read_task.side_effect = [plan, dict(plan, target_dir='/elsewhere')]
+                github.reset_mock()
+                result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id='58')
+                self.assertIn('settings changed', result['message'])
+                self.assertTrue(any(c.args[0].endswith('/git/commits') for c in github.post.call_args_list))
+                github.patch.assert_not_called()
+                read_task.side_effect = [plan, plan]
+                result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id='58')
+                self.assertEqual('ok', result['result'])
+                github.patch.assert_called_once()
+                read_task.side_effect = None
             run['article_language'] = 'en'
             del site['legacy_article_language']
             site['seenical_template_requested'] = 'on'  # Obsolete site-wide flag must be ignored.

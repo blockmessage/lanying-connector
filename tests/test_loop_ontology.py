@@ -1,0 +1,650 @@
+import json
+import tempfile
+import unittest
+from unittest.mock import MagicMock, Mock
+
+import lanying_loop_ontology as ontology
+from lanying_workspace_github import blob_sha
+from test_grow_ai_patch import load_grow_ai, task
+
+
+class LoopOntologyTest(unittest.TestCase):
+    def setUp(self):
+        self.grow = grow = load_grow_ai()
+        self.plan = dict(task(), site_id_list=['7'], target_dir='/qa')
+        self.run = dict(task_id='task', task_run_id='run', user_id='user', article_language='en',
+                        publish_language='zh-hans', start_from=0, article_count=1)
+        url = 'https://github.com/team/docs'
+        self.site = dict(site_id='7', language='en', type='gitbook', github_hosting='on', github_url=url,
+                         github_hosting_url=url, github_base_branch='production', site_template='seenical')
+        grow.get_site = Mock(return_value=self.site)
+        grow.get_github_org = lambda: 'team'
+        grow.get_github_token = lambda: 'secret-token'
+        grow.github_repository_info = Mock(return_value={'full_name': 'team/docs', 'private': False, 'id': 7})
+        self.repo = grow.site_languages.Repository('not-used', {})
+        grow.managed_site_repository = Mock(return_value=(self.repo, 'team', 'docs'))
+        self.repo.read = Mock(side_effect=self.read)
+        self.repo.request = Mock(side_effect=self.request)
+        self.head = 'a' * 40
+        self.price = 'zh-hans/pricing/team.md'
+        self.index = {'entities': [
+            {'id': 'atlas', 'name': 'Atlas', 'pages': {'zh-hans': {'source': 'zh-hans/wiki/atlas.md'}}},
+            {'id': 'team', 'name': '团队版', 'aliases': ['Pro'], 'pages': {
+                'zh-hans': {'source': self.price}, 'en': {'source': 'en/pricing/other.md'}}},
+            {'id': 'foreign', 'name': 'OTHER MARKET', 'pages': {'en': {'source': 'en/wiki/other.md'}}},
+        ]}
+        self.data = {
+            ontology.INDEX: json.dumps(self.index),
+            'zh-hans/SUMMARY.md': '* [团队版](pricing/team.md#price)\n* [产品](wiki/atlas.md)\n',
+            self.price: '---\nvisibility: public\ndraft: false\n---\n# 团队版\n299 元/月',
+            'zh-hans/wiki/atlas.md': '# Atlas\n团队知识库',
+            'en/pricing/other.md': 'OTHER MARKET',
+        }
+        self.snapshot = {'ontology_source': {'target': grow.ontology_target(self.site, self.plan)},
+                         'reference_document_ids': ['doc']}
+        grow.update_task_run_field = Mock()
+        self.redis = MagicMock()
+        grow.lanying_redis.get_redis_connection = lambda: self.redis
+        self.pipe = self.redis.pipeline.return_value.__enter__.return_value
+        self.redis.hget.return_value = self.pipe.hget.return_value = 0
+        self.pipe.execute.return_value = [1, 1]
+        self.redis.hmget.side_effect = lambda key, fields: [None] * len(fields)
+        self.redis.hsetnx.return_value = 1
+        self.redis.hexists.return_value = False
+
+    def request(self, method, path, **options):
+        self.assertEqual('GET', method)
+        if path == 'git/ref/heads/production':
+            return {'object': {'sha': self.head}}
+        self.assertTrue(path.startswith('git/trees/'), path)
+        commit = path.split('/')[-1]
+        return {'tree': [{'path': name, 'type': 'blob', 'mode': '100644',
+                          'size': len(text.encode()), 'sha': blob_sha(self.read(name, commit))}
+                         for name, text in self.data.items()]}
+
+    def read(self, path, commit, optional=False):
+        if optional and path not in self.data:
+            return None
+        text = self.data[path]
+        if commit == 'b' * 40 and path == self.price:
+            text = text.replace('299', '399')
+        return text.encode()
+
+    def load(self):
+        return self.grow.load_loop_facts('app', self.plan, self.run, self.snapshot)
+
+    def set_offer(self, facts, entity=1):
+        page = self.index['entities'][entity]['pages']['zh-hans']
+        page.update(facts=facts, source_blob_sha=blob_sha(self.data[page['source']].encode()))
+        self.data[ontology.INDEX] = json.dumps(self.index)
+
+    def test_verified_prices_use_the_catalog_not_the_title_or_markdown_layout(self):
+        self.index['entities'][1].update(type='Offer', name='Atlas 团队版')
+        self.index['entities'].append({'type': 'Offer', 'name': 'Atlas 企业版',
+                                      'pages': {'zh-hans': {'source': self.price}}})
+        self.data[self.price] = ('\ufeff---\r\nvisibility: public\r\n---\r\n# 合同说明\r\n' + '详细条款\r\n' * 230
+                                 + '团队版首购 299 元，续费 899 元。企业版 1599 元。\r\n'
+                                 + '~~~\r\n示例旧价 9999 元\r\n~~~')
+        self.set_offer('首购 299 元，续费 899 元。')
+        self.set_offer('企业版 1599 元。', -1)
+        prompt = self.load()
+        catalog = json.loads(prompt.splitlines()[-1])['facts']
+        self.assertEqual({'Atlas 团队版': '首购 299 元，续费 899 元。', 'Atlas 企业版': '企业版 1599 元。'},
+                         {row['name']: row['facts'] for row in catalog})
+        self.assertNotIn('9999', prompt)
+        self.assertNotIn('详细条款', prompt)
+        self.assertNotIn('OTHER MARKET', prompt)
+        self.assertNotIn(self.price, [c.args[0] for c in self.repo.read.call_args_list])
+
+    def test_blob_sha_is_for_the_source_in_the_pinned_commit(self):
+        self.set_offer('团队版月付 299 元')
+        initial = json.dumps(self.snapshot)
+        self.assertIn('团队版月付 299 元', self.load())
+        saved = self.grow.update_task_run_field.call_args.args[3]
+        self.assertNotIn('团队版月付', saved)
+        self.head = 'b' * 40
+        self.snapshot = json.loads(saved)
+        self.assertIn('团队版月付 299 元', self.load())
+        self.snapshot = json.loads(initial)
+        prompt = self.load()
+        self.assertIn('facts_incomplete', prompt)
+        self.assertNotIn('299', prompt)
+        self.assertNotIn('399', prompt)
+        self.data[self.price] = self.data[self.price].replace('299', '399')
+        self.set_offer('团队版月付 399 元')
+        self.head = 'c' * 40
+        self.snapshot = json.loads(initial)
+        self.assertIn('团队版月付 399 元', self.load())
+
+    def test_generation_uses_release_language_and_keeps_article_format(self):
+        grow = self.grow
+        self.set_offer('299 元/月')
+        self.set_offer('团队知识库', 0)
+        result = grow.find_title('app', 'task', 'run', ['Pro guide'], 'off')
+        grow.clean_user_message_count = Mock()
+        grow.generate_article = Mock(side_effect=StopIteration)
+        with self.assertRaises(StopIteration):
+            grow.do_run_task_article('app', self.run, self.plan, 'article', 'bot', result['data']['title'], 'en',
+                                     facts_prompt=self.load())
+        prompt = grow.generate_article.call_args.args[6]
+        for value in ('299 元/月', '团队知识库', '目标栏目：qa', '文本一定要使用英文', 'Old article prompt', '<metadata>'):
+            self.assertIn(value, prompt)
+        self.assertNotIn('OTHER MARKET', prompt)
+        self.assertNotIn('secret-token', prompt)
+        self.redis.hsetnx.assert_called_once_with(grow.article_title_used_key('app', 'task'), 'Pro guide', 'run')
+        self.assertNotIn(self.price, [call.args[0] for call in self.repo.read.call_args_list])
+
+    def test_does_not_use_rebound_repository_or_changed_branch(self):
+        self.load()
+        self.site['github_base_branch'] = 'other'
+        with self.assertRaises(ValueError):
+            self.load()
+        self.grow.managed_site_repository.assert_called_once()
+
+    def test_change_before_discovery_does_not_read_the_new_site_or_stop_old_runs(self):
+        self.site['github_base_branch'] = 'changed'
+        with self.assertLogs(level='WARNING'):
+            self.assertIsNone(self.load())
+        self.assertIsNone(self.snapshot['ontology_source']['commit'])
+        self.grow.managed_site_repository.assert_not_called()
+
+    def test_legacy_and_no_index_use_original_path(self):
+        for plan in (task(), dict(self.plan, dry_run='on'), dict(self.plan, site_id_list=['7', '9'])):
+            self.assertIsNone(self.grow.loop_ontology_site('app', plan))
+        self.site['github_hosting'] = 'off'
+        self.assertIsNone(self.grow.loop_ontology_site('app', self.plan))
+        self.site['github_hosting'] = 'on'
+        self.data.pop(ontology.INDEX)
+        self.assertIsNone(self.load())
+        self.data[ontology.INDEX] = json.dumps(self.index)
+        self.assertIsNone(self.load())
+        self.repo.read.assert_not_called()
+
+    def test_outage_before_discovery_only_warns_but_a_pinned_read_must_succeed(self):
+        self.repo.request.side_effect = TimeoutError('secret-token')
+        with self.assertLogs(level='WARNING') as log:
+            self.assertIsNone(self.load())
+        self.assertNotIn('secret-token', str(log.output))
+        self.snapshot['ontology_source']['commit'] = self.head
+        with self.assertRaises(TimeoutError):
+            self.load()
+
+    def test_bad_index_stops_the_worker_before_title_or_publish(self):
+        grow = self.grow
+        grow.get_task = lambda *a: self.plan
+        grow.get_task_run = lambda *a: self.run
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.parse_file_keywords = Mock(return_value=[])
+        grow.enqueue_task_run_publication = Mock()
+        self.run['material_input_snapshot'] = json.dumps(self.snapshot)
+        for raw in ('{', '{}', '[]', '[{"id":"team"}]', '{"team":{"pages":{}}}',
+                    '{"entities":{}}', '{"entities":{"team":42}}', '{"entities":{"team":{"pages":{}}}}',
+                    '{"entities": [], "entities": []}', '{"entities": [42]}',
+                    '\ufeff{"entities":[]}', '{"entities":[], "score":NaN}',
+                    '{"entities":[], "score":Infinity}', '{"entities":[], "score":-Infinity}',
+                    '{"entities":[{"pages":{"zh-hans":null}}]}'):
+            self.data[ontology.INDEX] = raw
+            result = grow.do_run_task_internal('app', 'run', False)
+            self.assertEqual('error', result['result'])
+            self.assertFalse(result['retry'])
+        self.run.update(start_from=5, article_count=6, cycle_type='cycle')
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'ok'})
+        result = grow.do_run_task_internal('app', 'run', False)
+        self.assertEqual('error', result['result'])
+        grow.make_task_run_result_zip_file.assert_called_once_with('app', 'run')
+        grow.make_task_run_result_zip_file.return_value = {'result': 'error', 'message': 'fail to make zip file'}
+        result = grow.do_run_task_internal('app', 'run', False)
+        self.assertIn('ontology', result['message'])
+        self.assertIn('download', result['message'])
+        self.redis.hsetnx.assert_not_called()
+        self.pipe.execute.assert_not_called()
+        grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_empty_array_and_other_languages_use_the_original_prompt(self):
+        for rows in ([], [self.index['entities'][2]]):
+            self.data[ontology.INDEX] = json.dumps({'entities': rows, 'version': 1})
+            self.assertEqual('', self.load())
+        self.assertEqual({ontology.INDEX}, {call.args[0] for call in self.repo.read.call_args_list})
+
+    def test_entity_ids_are_not_treated_as_format_keys(self):
+        self.index['metadata'] = {'pages': 2}
+        self.index['entities'][0]['id'] = 'pages'
+        self.index['entities'][1]['id'] = 'entities'
+        self.set_offer('团队版 299 元')
+        self.assertIn('团队版 299 元', self.load())
+
+    def test_untrusted_source_cannot_fetch_another_language_or_leave_site(self):
+        for source in ('../pricing/team.md', 'zh-hans/pricing/../../private.md', 'en/pricing/other.md',
+                       'zh-hans/.github/key.md', 'https://example.invalid/data.md'):
+            self.index['entities'][1]['pages']['zh-hans']['source'] = source
+            self.data[ontology.INDEX] = json.dumps(self.index)
+            with self.assertRaises(ValueError):
+                self.load()
+        self.assertEqual({ontology.INDEX}, {c.args[0] for c in self.repo.read.call_args_list})
+
+    def test_verified_offer_on_long_page_beats_an_outdated_qa(self):
+        self.index['entities'].append({'id': 'old', 'name': '团队版价格问答',
+                                       'pages': {'zh-hans': {'source': 'zh-hans/qa/old.md'}}})
+        self.data[ontology.INDEX] = json.dumps(self.index)
+        self.data['zh-hans/SUMMARY.md'] += '* [旧问答](qa/old.md)\n'
+        self.data['zh-hans/qa/old.md'] = '团队版旧价 199 元'
+        self.data[self.price] = '其他产品介绍\n' * 240 + '| 套餐 | 元/月 |\n|---|---|\n| 团队版 | 399 |'
+        self.set_offer('团队版 399 元/月')
+        prompt = self.load()
+        self.assertIn('元/月', prompt)
+        self.assertIn('399', prompt)
+        self.assertNotIn('199', prompt)
+        self.assertNotIn('zh-hans/qa/old.md', [c.args[0] for c in self.repo.read.call_args_list])
+
+    def test_lost_claim_reselects_the_next_title(self):
+        self.redis.hsetnx.side_effect = [0, 1]
+        result = self.grow.find_title('app', 'task', 'run', ['A', 'B'], 'off')
+        self.assertEqual({'title': 'B'}, result['data'])
+
+    def test_reuse_rechecks_the_language_cursor_after_read(self):
+        self.redis.hget.side_effect = [0, 1]
+        self.pipe.hget.return_value = 1
+        self.pipe.execute.return_value = [0, 0]
+        result = self.grow.find_title('app', 'task', 'run', ['A', 'B'], 'on', 'zh-hans', 'on')
+        self.assertEqual('B', result['data']['title'])
+        self.pipe.execute.assert_called_once()
+        self.pipe.hset.assert_called_with(self.grow.get_task_key('app', 'task'), 'article_cursor_zh_hans', 2)
+
+    def test_auto_publication_stops_before_accessing_a_changed_destination(self):
+        grow = self.grow
+        self.plan['auto_deploy'] = 'on'
+        self.run.update(status='success', zip_file='file', publication_site_id='7',
+                        material_input_snapshot=json.dumps(self.snapshot))
+        grow.get_task_run = Mock(return_value=self.run)
+        grow.get_task = Mock(return_value=self.plan)
+        grow.requests = Mock()
+        grow.check_loop_publication(self.snapshot['ontology_source']['target'], self.site, self.plan, '7')
+        for obj, key, value in [(self.site, 'github_base_branch', 'other'),
+                                (self.site, 'github_hosting', 'off'),
+                                (self.plan, 'target_dir', '/qa/other'),
+                                (self.plan, 'target_summary_dir', '/wiki'),
+                                (self.plan, 'auto_deploy', 'off'),
+                                (self.plan, 'site_id_list', ['8'])]:
+            with self.subTest(key=key):
+                saved = obj[key]
+                obj[key] = value
+                result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id='7')
+                self.assertFalse(result['retry'])
+                self.assertIn('settings changed', result['message'])
+                obj[key] = saved
+        grow.requests.get.assert_not_called()
+
+    def test_shared_page_never_supplies_facts_for_another_entity(self):
+        self.index['entities'].append({'name': '企业版', 'pages': {'zh-hans': {'source': self.price}}})
+        self.data[self.price] += '\n# 企业版\n899 元/月'
+        self.set_offer('团队版 299 元/月')
+        prompt = self.load()
+        payload = json.loads(prompt.splitlines()[-1])
+        self.assertEqual(['Atlas', '企业版'], payload['entities'])
+        self.assertEqual([('团队版', '团队版 299 元/月')],
+                         [(row['name'], row['facts']) for row in payload['facts']])
+        self.assertNotIn('899', prompt)
+
+    def test_stale_price_does_not_discard_other_verified_pages(self):
+        path = 'zh-hans/pricing/other.md'
+        self.data['zh-hans/SUMMARY.md'] += '* [另一款](pricing/other.md)\n'
+        self.data[path] = '企业版 899 元/月'
+        self.index['entities'].append({'name': '企业版', 'pages': {'zh-hans': {'source': path}}})
+        self.set_offer('团队版 299 元/月')
+        self.set_offer('企业版 899 元/月', -1)
+        self.data[path] = '新价 999 元/月'
+        prompt = self.load()
+        self.assertIn('facts_incomplete', prompt)
+        self.assertIn('团队版 299 元/月', prompt)
+        self.assertNotIn('899', prompt)
+        self.assertNotIn('999', prompt)
+        self.assertNotIn(path, [call.args[0] for call in self.repo.read.call_args_list])
+
+    def test_new_pool_and_released_titles_are_independent_of_cursor(self):
+        grow = self.grow
+        self.redis.hget.return_value = 5
+        used = {}
+        self.redis.hmget.side_effect = lambda key, fields: [used.get(f) for f in fields]
+        self.redis.hsetnx.side_effect = lambda key, title, run: used.setdefault(title, run) == run
+        self.redis.hdel.side_effect = lambda key, title: used.pop(title)
+        def pick(run):
+            return grow.find_title('app', 'task', run, ['A', 'B'], 'off', 'zh-hans', 'on')['data']['title']
+        self.assertEqual('A', pick('run1'))
+        self.assertEqual('B', pick('run2'))
+        grow.handle_ai_response_error({'message': 'timeout', 'http_request_fail': True},
+                                      'failed', 'app', 'task', 'A', 'zh-hans', 'on')
+        self.assertEqual('A', pick('retry'))
+        self.redis.hget.assert_not_called()
+        self.redis.pipeline.assert_not_called()
+
+    def test_old_exhausted_pool_cannot_pause_new_schedule(self):
+        grow = self.grow
+        grow.get_task = lambda *a: dict(self.plan, keywords='new')
+        grow.get_task_run = lambda *a: dict(self.run, cycle_type='cycle',
+            material_input_snapshot=json.dumps({'keywords': 'old', 'title_reuse': 'off'}))
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.set_task_schedule = Mock()
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'error', 'message': 'file not exist'})
+        self.redis.hexists.return_value = False
+        self.redis.hmget.side_effect = lambda key, fields: ['earlier', None]
+        result = grow.do_run_task_internal('app', 'run', False)
+        self.assertEqual('article titles are exhausted', result['message'])
+        grow.set_task_schedule.assert_not_called()
+
+    def test_history_checks_legacy_language_newlines_and_next_chunk(self):
+        grow = self.grow
+        titles = [str(n) for n in range(1025)]
+        legacy = grow.article_title_used_key('app', 'task')
+        def history(key, fields):
+            return ['used' if key == legacy and name.endswith('\n') and name != '1024\n' else None
+                    for name in fields]
+        self.redis.hmget.side_effect = history
+        for lang, expected in [('en', '1024'), ('zh-hans', '0')]:
+            result = grow.find_title('app', 'task', 'run', titles, 'off', lang, 'on', 'en')
+            self.assertEqual(expected, result['data']['title'])
+
+    def test_public_summary_matches_gitbook_lists_and_ignores_code(self):
+        source = ('# Summary\n\n* [Intro](README.md)\n\n*[No space](pricing/a.md)\n\n'
+                  '    * [Indented](pricing/b.md)\n\n+ [Plus](pricing/c.md)\n\n'
+                  '1. [Number](pricing/d.md)\n\n* [Normal](pricing/e.md)\n'
+                  '    - [Nested](pricing/f.md)\n\n~~~\n* [Code](pricing/g.md)\n~~~\n')
+        summary = self.grow.GitBookSummary(source, public_only=True)
+        self.assertEqual({'README.md', 'pricing/c.md', 'pricing/d.md', 'pricing/e.md', 'pricing/f.md'},
+                         summary.listed_articles)
+        self.assertEqual(source, self.grow.GitBookSummary(source).to_markdown())
+        broken = '* [Home](README.md)\n\n\n    * [Code](pricing/x.md)\n* [Public](pricing/y.md) <!--'
+        self.assertEqual({'README.md', 'pricing/y.md'},
+                         self.grow.GitBookSummary(broken, public_only=True).listed_articles)
+        self.set_offer('299 元/月')
+        for marker in ('*', '    * ', '        - '):
+            self.data['zh-hans/SUMMARY.md'] = marker + '[Team](pricing/team.md)'
+            self.assertNotIn('299', self.load())
+        self.assertNotIn(self.price, [c.args[0] for c in self.repo.read.call_args_list])
+        for marker in ('+ ', '1. '):
+            self.data['zh-hans/SUMMARY.md'] = marker + '[Team](pricing/team.md)'
+            self.assertIn('299', self.load())
+
+    def test_incomplete_or_invalid_pair_never_falls_back_to_raw_price(self):
+        sha = blob_sha(self.data[self.price].encode())
+        for fields in (dict(facts='旧价'), dict(source_blob_sha=sha), dict(facts=[], source_blob_sha=sha),
+                       dict(facts='旧价', source_blob_sha=self.head), dict(facts='旧价', source_blob_sha=sha[:7]),
+                       dict(facts='旧价' * 1400, source_blob_sha=sha)):
+            with self.subTest(keys=list(fields)):
+                self.index['entities'][1]['pages']['zh-hans'] = dict(source=self.price, **fields)
+                self.data[ontology.INDEX] = json.dumps(self.index)
+                payload = json.loads(self.load().splitlines()[-1])
+                self.assertTrue(payload['facts_incomplete'])
+                self.assertNotIn('facts', payload)
+                self.assertNotIn('299', str(payload))
+
+    def test_versioned_sources_use_only_the_index_and_tree_for_article_content(self):
+        self.set_offer('团队版每月 299 元')
+        self.set_offer('Atlas 支持团队协作', 0)
+
+        def no_article_download(path, *args, **kwargs):
+            if '/pricing/' in path or '/wiki/' in path:
+                raise ValueError('Article download failed')
+            return self.read(path, *args, **kwargs)
+
+        self.repo.read.side_effect = no_article_download
+        payload = json.loads(self.load().splitlines()[-1])
+        self.assertEqual(['Atlas 支持团队协作', '团队版每月 299 元'], [e['facts'] for e in payload['facts']])
+        self.assertNotIn('sources', payload)
+
+    def test_versioned_sources_require_a_listed_regular_file(self):
+        self.set_offer('团队知识库', 0)
+        self.index['entities'][1]['name'] = '已下线套餐'
+        self.set_offer('团队版每月 299 元')
+        for change in ({'zh-hans/SUMMARY.md': '* [Atlas](wiki/atlas.md)'},
+                       {'.bookignore': '/zh-hans/pricing/team.md'}):
+            previous = self.data.copy()
+            self.data.update(change)
+            prompt = self.load()
+            self.assertNotIn('299', prompt)
+            self.assertNotIn('已下线套餐', prompt)
+            self.assertIn('facts_incomplete', prompt)
+            self.assertIn('团队知识库', prompt)
+            self.data = previous
+        article = self.data.pop(self.price)
+        self.assertNotIn('299', self.load())
+        self.data[self.price] = article
+        tree = self.request('GET', 'git/trees/' + self.head)
+        next(e for e in tree['tree'] if e['path'] == self.price)['mode'] = '120000'
+        self.repo.request.side_effect = lambda method, path, **kw: (
+            tree if path.startswith('git/trees/') else self.request(method, path, **kw))
+        self.assertNotIn('299', self.load())
+        self.assertNotIn(self.price, [c.args[0] for c in self.repo.read.call_args_list])
+
+    def test_missing_source_keeps_the_incomplete_warning_without_fetching_a_url(self):
+        page = dict(url='https://example.invalid/team', facts='未核实的 299 元', source_blob_sha=self.head)
+        self.data[ontology.INDEX] = json.dumps({'entities': [{'name': 'Team', 'pages': {'zh-hans': page}}]})
+        prompt = self.load()
+        self.assertTrue(json.loads(prompt.splitlines()[-1])['facts_incomplete'])
+        self.assertNotIn('299', prompt)
+        self.assertEqual([ontology.INDEX], [c.args[0] for c in self.repo.read.call_args_list])
+
+    def test_catalog_overflow_preserves_entity_names_and_does_not_clip_prices(self):
+        self.set_offer('团队知识库', 0)
+        self.set_offer('299' + '条款' * 1400)
+        payload = json.loads(self.load().splitlines()[-1])
+        self.assertEqual({'entities': ['Atlas', '团队版'], 'facts_incomplete': True}, payload)
+
+    def test_overflow_keeps_first_24_eligible_names_in_index_order(self):
+        self.index['entities'].extend(
+            {'name': str(i), 'pages': {'zh-hans': {'source': self.price}}} for i in range(24))
+        self.set_offer('旧价格')
+        self.data[self.price] += '原文已更新'
+        self.set_offer('说明' * 1400, 0)
+        payload = json.loads(self.load().splitlines()[-1])
+        self.assertEqual(['Atlas'] + [str(i) for i in range(23)], payload['entities'])
+        self.assertNotIn('facts', payload)
+
+    def test_source_only_entries_supply_names_without_article_downloads(self):
+        payload = json.loads(self.load().splitlines()[-1])
+        self.assertEqual({'entities': ['Atlas', '团队版']}, payload)
+        articles = [call.args[0] for call in self.repo.read.call_args_list if call.args[0].endswith('.md')]
+        self.assertEqual(['zh-hans/SUMMARY.md'], articles)
+
+    def test_gitbook_first_link_title_and_html_block(self):
+        source = ('* [View prices](pricing/team.md) [Details](pricing/hidden.md)\n'
+                  '* [Product](wiki/atlas.md "Product details")\n\n'
+                  '<div>\n* [Not listed](pricing/example.md)\n</div>\n\n'
+                  '* [Other](qa/other.md)\n')
+        public = self.grow.GitBookSummary(source, public_only=True)
+        self.assertEqual({'pricing/team.md', 'wiki/atlas.md', 'qa/other.md'}, public.listed_articles)
+        self.assertEqual(source, self.grow.GitBookSummary(source).to_markdown())
+        self.data['zh-hans/SUMMARY.md'] = source
+        self.set_offer('299 元/月')
+        self.assertIn('299', self.load())
+        for name in ('hidden', 'example'):
+            path = 'zh-hans/pricing/' + name + '.md'
+            self.index['entities'][1]['pages']['zh-hans']['source'] = path
+            self.data[ontology.INDEX] = json.dumps(self.index)
+            self.data[path] = 'not for the model'
+            self.set_offer('299 元/月')
+            self.assertNotIn('299', self.load())
+            self.assertNotIn(path, [c.args[0] for c in self.repo.read.call_args_list])
+
+    def test_missing_archive_input_never_uploads_a_partial_batch(self):
+        grow = self.grow
+        grow.get_task_run = lambda *a: self.run
+        grow.get_task_run_result_list = lambda *a: {'data': {'list': [
+            {'markdown_file': 'first.md'}, {'markdown_file': 'second.md', 'image_file': 'pic.jpg'}]}}
+        with tempfile.TemporaryDirectory() as directory:
+            grow.lanying_utils.get_temp_filename = lambda app, ext: directory + '/test' + ext
+            grow.lanying_file_storage.upload = Mock()
+            for unavailable in ('second.md', 'pic.jpg'):
+                def download(name, path):
+                    if name == unavailable:
+                        return {'result': 'error', 'message': 'fail to download file'}
+                    with open(path, 'wb') as output:
+                        output.write(b'ok')
+                    return {'result': 'ok'}
+                grow.lanying_file_storage.download = download
+                result = grow.make_task_run_result_zip_file('app', 'run')
+                self.assertEqual('error', result['result'])
+                self.assertIn('download', result['message'])
+            grow.lanying_file_storage.upload.assert_not_called()
+            grow.update_task_run_field.assert_not_called()
+
+    def test_exhaustion_compares_current_language_and_reuse_before_pausing(self):
+        grow = self.grow
+        plan = dict(self.plan, title_reuse='off', schedule='on', cycle_type='cycle')
+        grow.get_task_run = lambda *a: dict(self.run, article_language='zh-hans', cycle_type='cycle',
+            material_input_snapshot=json.dumps(plan))
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.set_task_schedule = Mock()
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'error', 'message': 'file not exist'})
+        self.redis.hexists.return_value = False
+        self.redis.hmget.side_effect = lambda key, fields: ['earlier', None]
+        for change in (dict(title_reuse='on'), dict(article_language='en'), dict(article_language_scoped='off'), {}):
+            grow.get_task = lambda *a: dict(plan, **change)
+            result = grow.do_run_task_internal('app', 'run', False)
+            self.assertEqual('article titles are exhausted', result['message'])
+            self.assertEqual(not change, grow.set_task_schedule.called)
+        grow.set_task_schedule.assert_called_once_with('app', 'task', 'off', 'article titles are exhausted',
+                                                       expected_revision=plan['revision'])
+
+    def test_worker_scans_large_pool_once_and_still_claims_each_title(self):
+        grow = self.grow
+        titles = [str(i) for i in range(10000)]
+        grow.get_task = lambda *a: dict(self.plan, title_reuse='off', keywords='\n'.join(titles))
+        grow.get_task_run = lambda *a: dict(self.run, cycle_type='cycle', article_count=6)
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.do_run_task_article = Mock(return_value={'result': 'ok', 'article_info': {}})
+        grow.incrby_service_usage = Mock()
+        self.redis.hexists.return_value = False
+        self.redis.hmget.side_effect = lambda key, fields: ['old' if int(f) < 9995 else None for f in fields]
+        self.assertEqual('continue', grow.do_run_task_internal('app', 'run', False)['result'])
+        self.assertEqual(titles[-5:], [c.args[1] for c in self.redis.hsetnx.call_args_list])
+        self.assertEqual(10, self.redis.hmget.call_count)
+
+    def test_worker_rechecks_released_titles_before_stopping(self):
+        grow = self.grow
+        used = {'A': 'other'}
+        self.redis.hmget.side_effect = lambda key, fields: [used.get(f) for f in fields]
+        self.redis.hsetnx.side_effect = lambda key, title, run: used.setdefault(title, run) == run
+        self.redis.hdel.side_effect = lambda key, title: used.pop(title)
+        candidates = grow.unused_titles(self.redis, 'app', 'task', ['A', 'B'], 'en', '')
+        def pick():
+            return grow.find_title('app', 'task', 'run', ['A', 'B'], 'off', 'en', 'on', candidates=candidates)
+        self.assertEqual('B', pick()['data']['title'])
+        grow.handle_ai_response_error({'message': 'failed', 'http_request_fail': True},
+                                      'failed', 'app', 'task', 'A', 'en', 'on')
+        self.assertEqual('A', pick()['data']['title'])
+        self.assertEqual('article titles are exhausted', pick()['message'])
+
+    def test_automatic_pause_cannot_overwrite_an_edit_during_save(self):
+        grow = self.grow
+        grow.get_task = Mock(return_value=dict(self.plan, schedule='on', revision=4))
+        self.pipe.hget.return_value = b'5'
+        with self.assertRaises(grow.WatchError):
+            grow.set_task_schedule('app', 'task', 'off', 'article titles are exhausted', expected_revision=4)
+        self.pipe.execute.assert_not_called()
+
+    def test_public_summary_nested_html_and_escaped_editor_title(self):
+        summary = self.grow.GitBookSummary
+        editor = summary('')
+        editor.summary_list.append(editor.make_summary('', 'Plan [v2]', 'pricing/team.md'))
+        text = ('<div>\n<div>Header</div>\n* [Example](pricing/example.md)\n</div>\n\n'
+                + editor.to_markdown())
+        self.assertIn(r'Plan \[v2\]', text)
+        self.assertEqual(text, summary(text).to_markdown())
+        self.assertEqual({'pricing/team.md'}, summary(text, public_only=True).listed_articles)
+
+    def test_archive_only_retry_does_not_need_github_or_new_titles(self):
+        grow = self.grow
+        grow.get_task = lambda *a: dict(self.plan)
+        grow.get_task_run = lambda *a: dict(self.run, cycle_type='cycle',
+                                            material_input_snapshot=json.dumps(self.snapshot))
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.load_loop_facts = Mock(side_effect=TimeoutError())
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'ok'})
+        grow.get_auto_deploy_site_list = Mock(return_value=[{'site_id': '7'}])
+        grow.enqueue_task_run_publication = Mock()
+        for start in (0, 1):
+            self.run['start_from'] = start
+            self.redis.hexists.return_value = True
+            self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
+        grow.load_loop_facts.assert_not_called()
+        self.redis.hsetnx.assert_not_called()
+        self.assertEqual(2, grow.enqueue_task_run_publication.call_count)
+
+    def test_retry_invalidates_partial_zip_on_first_new_result_only(self):
+        grow = self.grow
+        grow.get_task = lambda *a: dict(self.plan, title_reuse='off', keywords='a\nb')
+        grow.get_task_run = lambda *a: dict(self.run, cycle_type='cycle', article_count=7, start_from=5,
+                                            zip_file='partial.zip', file_size=77)
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.do_run_task_article = Mock(return_value={'result': 'ok', 'article_info': {}})
+        grow.incrby_service_usage = Mock()
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'error', 'message': 'download failed'})
+        grow.enqueue_task_run_publication = Mock()
+        self.assertEqual('error', grow.do_run_task_internal('app', 'run', False)['result'])
+        self.pipe.hdel.assert_called_once_with(grow.get_task_run_key('app', 'run'), 'zip_file')
+        self.pipe.hset.assert_called_once_with(grow.get_task_run_result_key('app', 'run'), 'run_6', '{}')
+        self.pipe.execute.assert_called_once()
+        grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_active_or_just_released_last_title_does_not_pause_schedule(self):
+        grow = self.grow
+        grow.get_task = lambda *a: dict(self.plan, title_reuse='off', schedule='on')
+        grow.get_task_run = lambda *a: dict(self.run, cycle_type='cycle', article_language='zh-hans')
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.set_task_schedule = Mock()
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'error', 'message': 'file not exist'})
+        for status in (b'running', 'wait', b'error', 'success'):
+            self.pipe.execute.return_value = [status]
+            self.redis.hmget.side_effect = [[b'other', None], [None if status == b'error' else b'other', None]]
+            self.assertEqual('article titles are exhausted', grow.do_run_task_internal('app', 'run', False)['message'])
+            self.assertEqual(status == 'success', grow.set_task_schedule.called)
+        grow.set_task_schedule.assert_called_once()
+
+    def test_public_summary_waits_for_the_entire_opening_tag(self):
+        for opening in ('<div\n class="intro">', '<div id="intro"\n class="note">'):
+            text = (opening + '\n* [Example](pricing/example.md)\n</div>\n\n'
+                    '* [Team](pricing/team.md)\n')
+            self.assertEqual({'pricing/team.md'}, self.grow.GitBookSummary(text, public_only=True).listed_articles)
+            self.assertEqual(text, self.grow.GitBookSummary(text).to_markdown())
+
+    def test_packaging_retry_skips_title_file_and_keeps_schedule(self):
+        grow = self.grow
+        grow.get_task = lambda *a: dict(self.plan, keywords='', file_list=[{'url': 'titles'}], schedule='on')
+        grow.parse_file_keywords = Mock(return_value=[])
+        grow.set_task_schedule = Mock()
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'ok'})
+        grow.get_auto_deploy_site_list = Mock(return_value=[{'site_id': '7'}])
+        grow.enqueue_task_run_publication = Mock()
+        for cycle in ('cycle', 'none'):
+            grow.get_task_run = lambda *a: dict(self.run, cycle_type=cycle, start_from=1, article_count=1,
+                                                auto_publish_site_ids=['7'] if cycle == 'cycle' else [])
+            self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
+        grow.parse_file_keywords.assert_not_called()
+        grow.set_task_schedule.assert_not_called()
+        self.assertEqual(2, grow.make_task_run_result_zip_file.call_count)
+        grow.enqueue_task_run_publication.assert_called_once()
+
+    def test_incomplete_file_pool_preserves_progress_and_schedule(self):
+        grow = self.grow
+        grow.get_task = lambda *a: dict(self.plan, title_reuse='off', keywords='a\nb\nc\nd\ne',
+                                         file_list=[{'url': 'file'}], schedule='on')
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.get_task_file_info = Mock(return_value={'object_name': 'titles'})
+        grow.lanying_utils.get_temp_filename = Mock(return_value='titles.txt')
+        grow.lanying_file_storage.download = Mock(return_value={'result': 'error'})
+        grow.set_task_schedule = Mock()
+        grow.make_task_run_result_zip_file = Mock()
+        grow.enqueue_task_run_publication = Mock()
+        for cycle in ('none', 'cycle'):
+            grow.get_task_run = lambda *a: dict(self.run, cycle_type=cycle, start_from=5, article_count=6)
+            for info in (None, {'object_name': 'titles'}):
+                grow.get_task_file_info.return_value = info
+                result = grow.do_run_task_internal('app', 'run', True)
+                self.assertEqual('error', result['result'])
+                self.assertTrue(result['retry'])
+                self.assertIn('title file', result['message'])
+        grow.update_task_run_field.assert_not_called()
+        grow.set_task_schedule.assert_not_called()
+        self.redis.hsetnx.assert_not_called()
+        grow.make_task_run_result_zip_file.assert_not_called()
+        grow.enqueue_task_run_publication.assert_not_called()

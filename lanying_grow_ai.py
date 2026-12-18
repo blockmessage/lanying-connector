@@ -1,8 +1,10 @@
 import lanying_redis
 import lanying_site_languages as site_languages
 import lanying_site_template as site_template
+import lanying_loop_ontology as ontology
 import logging
 from contextlib import nullcontext
+from html.parser import HTMLParser
 import time
 import lanying_chatbot
 from datetime import datetime
@@ -205,15 +207,20 @@ def handle_schedule(schedule_info):
             else:
                 logging.info(f"not run task for no schedule: app_id:{app_id}, task_id:{task_id}")
 
-def _write_task_fields(redis, task_key, fields):
+def _write_task_fields(redis, task_key, fields, expected_revision=None):
     # A scheduler and an editor can read the same revision. Increment it at commit.
     with redis.pipeline(transaction=True) as pipe:
+        if expected_revision is not None:
+            pipe.watch(task_key)
+            if int(pipe.hget(task_key, 'revision') or 0) != expected_revision:
+                raise WatchError('task revision changed')
+            pipe.multi()
         pipe.hmset(task_key, fields)
         pipe.hincrby(task_key, 'revision', 1)
         return pipe.execute()[-1]
 
 
-def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seenical=False):
+def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seenical=False, expected_revision=None):
     logging.info(f"change task schedule {schedule} | app_id:{app_id}, task_id:{task_id}, message:{message}")
     task_info = get_task(app_id, task_id)
     if task_info is None:
@@ -230,11 +237,11 @@ def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seen
             'schedule_template': 'seenical' if adopt_seenical else 'growai',
             'schedule_message': message,
             'update_time': int(time.time())
-        })
+        }, expected_revision=expected_revision)
     elif schedule == 'on':
         lanying_redis.get_redis_connection().hmset(get_task_key(app_id, task_id), {
             'schedule_message': message, 'schedule_template': 'seenical' if adopt_seenical else 'growai'})
-    else:
+    elif expected_revision is None:
         update_task_field(app_id, task_id, 'schedule_message', message)
     latest = get_task(app_id, task_id)
     return {'result': 'ok', 'data': {
@@ -1601,6 +1608,9 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
             'chatbot_id', 'prompt', 'article_prompt', 'article_language', 'keywords',
             'file_list', 'word_count_min', 'word_count_max', 'image_count', 'article_count',
             'embedding_condition', 'reference_document_ids', 'title_reuse'] if key in task_info}
+        site = loop_ontology_site(app_id, task_info) if adopt_seenical else None
+        if site:
+            material_snapshot['ontology_source'] = {'target': ontology_target(site, task_info)}
         notification_fields = _task_run_notification_route(app_id, task_info)
         auto_publish_site_ids = []
         if task_info.get('auto_deploy') == 'on':
@@ -1759,55 +1769,134 @@ def get_website_traffic_limit(app_id):
 def is_deduct_failed(app_id):
     return lanying_config.get_app_config_boolean_from_redis(app_id, 'lanying_connector.new_deduct_failed', False)
 
+def loop_ontology_site(app_id, task):
+    sites = task.get('site_id_list', [])
+    if len(sites) != 1 or task.get('dry_run') == 'on':
+        return None
+    site = get_site(app_id, sites[0])
+    if not site or site.get('type') != 'gitbook' or not is_standard_hosted_site(site):
+        return None
+    return site if site_repository_name(site['github_url']) else None
+
+
+def ontology_target(site, task):
+    directory = (task.get('target_dir') or '').strip('/')
+    return {'site_id': str(site['site_id']), 'repository': site_repository_name(site['github_url']),
+            'branch': site.get('github_base_branch') or 'master', 'target_dir': directory,
+            'target_summary_dir': (task.get('target_summary_dir') or directory).strip('/')}
+
+
+def check_loop_publication(target, site, task, queued_site_id):
+    if (not task or task.get('auto_deploy') != 'on' or queued_site_id != target['site_id']
+            or list(map(str, task.get('site_id_list', []))) != [queued_site_id]
+            or site.get('type') != 'gitbook' or not is_standard_hosted_site(site)
+            or ontology_target(site, task) != target):
+        raise ValueError('LOOP publication settings changed. Review the saved batch before publishing.')
+
+
+def ontology_failure(app_id, run_id, error):
+    logging.warning('LOOP ontology read failed | app_id:%s run:%s reason:%s', app_id, run_id, type(error).__name__)
+    return {'result': 'error', 'retry': False,
+            'message': 'Check the LOOP site, ontology index and published sources before starting a new run.'}
+
+
+def load_loop_facts(app_id, task, run, snapshot):
+    source = snapshot['ontology_source']
+    pinned = 'commit' in source
+    if pinned and not source['commit']:
+        return None
+    try:
+        site = loop_ontology_site(app_id, task)
+        if not site or source['target'] != ontology_target(site, task):
+            raise ValueError('LOOP site changed')
+        name = source['target']['repository']
+        info = github_repository_info(name, get_github_token())
+        if not info or info['full_name'].lower() != name or info.get('private'):
+            raise ValueError('Unverified public site')
+        repo, _, _ = managed_site_repository(site)
+        if pinned:
+            commit = source['commit']
+            files = ontology.files_at(repo, commit)
+        else:
+            commit, files = ontology.discover(repo, source['target']['branch'])
+    except ontology.READ_ERRORS as error:
+        if pinned:
+            raise
+        logging.warning('LOOP ontology discovery unavailable | app_id:%s run:%s reason:%s',
+                        app_id, run['task_run_id'], type(error).__name__)
+        commit = None
+    if not pinned:
+        # Pin absence as well: a continuation must not start using a new index mid-run.
+        source['commit'] = commit
+        update_task_run_field(app_id, run['task_run_id'], 'material_input_snapshot',
+                              json.dumps(snapshot, ensure_ascii=False))
+    if not commit:
+        return None
+    language = site_languages.publication_language(run, site['language'])
+    section = source['target']['target_dir'].split('/')[0]
+    return ontology.build_prompt(repo, commit, files, language, GitBookSummary, section)
+
+
+def unused_titles(redis, app_id, task_id, keywords, language, legacy_language, owners=None):
+    keys = [article_title_used_key(app_id, task_id, language)]
+    if language and language == legacy_language:
+        keys.append(article_title_used_key(app_id, task_id))
+    # Share the scan within a worker slice. Before reporting exhaustion after
+    # a claim, recheck titles other workers may have released during generation.
+    def scan():
+        for start in range(0, len(keywords), 1024):
+            titles = keywords[start:start + 1024]
+            fields = [field for title in titles for field in (title, title + '\n')]
+            history = [redis.hmget(key, fields) for key in keys]
+            if owners is not None:
+                owners.update(value for row in history for value in row if value)
+            for i, title in enumerate(titles):
+                if not any(row[2 * i] or row[2 * i + 1] for row in history):
+                    yield title
+
+    offered = False
+    for title in scan():
+        offered = True
+        yield title
+    if offered:
+        yield from scan()
+
+
 def find_title(app_id, task_id, task_run_id, keywords, title_reuse,
                article_language='', article_language_scoped='off',
-               article_title_legacy_language=''):
-    cursor_field = article_cursor_field(
-        article_language, article_language_scoped
-    )
-    article_cursor = increase_task_field(app_id, task_id, cursor_field, 0)
-    max = len(keywords)
+               article_title_legacy_language='', candidates=None):
+    redis = lanying_redis.get_redis_connection()
+    language = article_language if article_language_scoped == 'on' else ''
+    used_key = article_title_used_key(app_id, task_id, language)
+
     if title_reuse == 'off':
-        while article_cursor < max:
-            title = keywords[article_cursor]
-            if is_article_title_used(
-                    app_id, task_id, title, article_language,
-                    article_language_scoped, article_title_legacy_language):
-                article_cursor = increase_task_field(
-                    app_id, task_id, cursor_field, 1
-                )
-            else:
-                set_article_title_used(
-                    app_id, task_id, title, task_run_id,
-                    article_language, article_language_scoped
-                )
-                return {
-                    'result': 'ok',
-                    'data':{
-                        'title': title
-                    }
-                }
-        return {
-            'result': 'error',
-            'message': 'article titles are exhausted',
-            'retry': False
-        }
-    else:
-        if article_cursor >= max:
-            update_task_field(app_id, task_id, cursor_field, 0)
-            article_cursor = 0
-        title = keywords[article_cursor]
-        set_article_title_used(
-            app_id, task_id, title, task_run_id,
-            article_language, article_language_scoped
-        )
-        increase_task_field(app_id, task_id, cursor_field, 1)
-        return {
-                'result': 'ok',
-                'data':{
-                    'title': title
-                }
-            }
+        # A run holds a snapshot of its pool. Never advance a newer pool's cursor.
+        if candidates is None:
+            candidates = unused_titles(redis, app_id, task_id, keywords, language, article_title_legacy_language)
+        for title in candidates:
+            if redis.hsetnx(used_key, title, task_run_id):
+                return {'result': 'ok', 'data': {'title': title}}
+        return {'result': 'error', 'message': 'article titles are exhausted', 'retry': False}
+
+    task_key = get_task_key(app_id, task_id)
+    cursor_field = article_cursor_field(article_language, article_language_scoped)
+    for _ in range(3):
+        start = int(redis.hget(task_key, cursor_field) or 0)
+        cursor = start if start < len(keywords) else 0
+        title = keywords[cursor]
+        try:
+            with redis.pipeline() as pipe:
+                pipe.watch(task_key)
+                if int(pipe.hget(task_key, cursor_field) or 0) != start:
+                    continue
+                pipe.multi()
+                pipe.hset(used_key, title, task_run_id)
+                pipe.hset(task_key, cursor_field, cursor + 1)
+                pipe.execute()
+                return {'result': 'ok', 'data': {'title': title}}
+        except WatchError:
+            continue
+    return {'result': 'error', 'message': 'LOOP title pool busy', 'retry': True}
 
 
 def article_cursor_field(article_language='', article_language_scoped='off'):
@@ -1815,15 +1904,6 @@ def article_cursor_field(article_language='', article_language_scoped='off'):
         return 'article_cursor'
     return f"article_cursor_{article_language.replace('-', '_')}"
 
-
-def set_article_title_used(app_id, task_id, title, task_run_id,
-                           article_language='', article_language_scoped='off'):
-    redis = lanying_redis.get_redis_connection()
-    key = article_title_used_key(
-        app_id, task_id,
-        article_language if article_language_scoped == 'on' else ''
-    )
-    redis.hset(key, title, task_run_id)
 
 def del_article_title_used(app_id, task_id, title,
                            article_language='', article_language_scoped='off'):
@@ -1897,20 +1977,14 @@ def article_title_statistic_key(app_id, task_id, type, article_language=''):
 def parse_file_keywords(app_id, task_id, file_list):
     keywords = []
     for file in file_list:
-        if 'url' in file:
-            try:
-                url = file['url']
-                file_info = get_task_file_info(app_id, task_id, url)
-                if file_info:
-                    object_name = file_info['object_name']
-                    filename = lanying_utils.get_temp_filename(app_id, ".txt")
-                    result = lanying_file_storage.download(object_name, filename)
-                    if result['result'] == 'ok':
-                        keywords.extend(title for _, title in iter_file_title_lines(filename)
-                                        if len(title) <= MAX_FILE_TITLE_LENGTH)
-            except Exception as e:
-                logging.exception(e)
-    logging.info(f"parse_file_keywords finish | app_id:{app_id}, task_id:{task_id}, file_list:{file_list}, keyword count:{len(keywords)}")
+        info = get_task_file_info(app_id, task_id, file['url'])
+        if not info:
+            raise ValueError('Missing title file')
+        filename = lanying_utils.get_temp_filename(app_id, ".txt")
+        if lanying_file_storage.download(info['object_name'], filename)['result'] != 'ok':
+            raise OSError('Title file download failed')
+        keywords.extend(title for _, title in iter_file_title_lines(filename)
+                        if len(title) <= MAX_FILE_TITLE_LENGTH)
     return keywords
 
 def iter_file_title_lines(path):
@@ -1948,9 +2022,14 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     task = get_task(app_id, task_id)
     if task is None:
         return {'result': 'error', 'message': 'task not exist'}
-    task.update(json.loads(task_run.get('material_input_snapshot', '{}')))
-    chatbot_id = task['chatbot_id']
+    snapshot = json.loads(task_run.get('material_input_snapshot', '{}'))
+    task.update(snapshot)
     article_count = task_run['article_count']
+    start_from = task_run['start_from']
+    if article_count > 0 and start_from == article_count:
+        # A packaging retry uses only saved results, even if the title file is offline.
+        return finish_task_run(app_id, task_run_id, task_run)
+    chatbot_id = task['chatbot_id']
     chatbot_info = lanying_chatbot.get_chatbot(app_id, chatbot_id)
     if chatbot_info is None:
         return {'result': 'error', 'message': 'chatbot not exist'}
@@ -1966,14 +2045,58 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     )
     redis = lanying_redis.get_redis_connection()
     keywords = parse_keywords(task['keywords'])
-    file_keywords = parse_file_keywords(app_id, task_id, task['file_list'])
-    keywords.extend(file_keywords)
+    # Never recalculate the batch size or pause the schedule on a partial pool.
+    try:
+        keywords.extend(parse_file_keywords(app_id, task_id, task['file_list']))
+    except (KeyError, TypeError, ValueError, OSError, RedisError) as error:
+        logging.warning('LOOP title file unavailable | app_id:%s run:%s reason:%s',
+                        app_id, task_run_id, type(error).__name__)
+        return {'result': 'error', 'message': 'Could not read the LOOP title file. Retry the batch.', 'retry': True}
+    candidates = None
+    owners = set()
     if task.get('title_reuse', 'off') == 'off':
         keywords = list(dict.fromkeys(keywords))
+        language = article_language if article_language_scoped == 'on' else ''
+        candidates = unused_titles(redis, app_id, task_id, keywords, language, article_title_legacy_language, owners)
     cycle_type = task_run.get('cycle_type', 'none')
+
+    def pause_exhausted_pool():
+        latest = get_task(app_id, task_id)
+        fields = ('keywords', 'file_list', 'title_reuse', 'article_language')
+        if not latest or any(latest.get(key) != task.get(key) for key in fields):
+            return
+        if (latest.get('article_language_scoped', 'off') != article_language_scoped
+                or resolve_article_language(latest) != article_language):
+            return
+        # A concurrent run can still release its last claim on generation failure.
+        others = {v.decode() if isinstance(v, bytes) else v for v in owners} - {task_run_id}
+        if others:
+            with redis.pipeline(transaction=False) as pipe:
+                for owner in others:
+                    pipe.hget(get_task_run_key(app_id, owner), 'status')
+                for status in pipe.execute():
+                    if isinstance(status, bytes):
+                        status = status.decode()
+                    if status in ('wait', 'running', 'retry', 'continue'):
+                        return
+            # A claim may have been released before the status read.
+            if next(unused_titles(redis, app_id, task_id, keywords, language, article_title_legacy_language), None):
+                return
+        try:
+            set_task_schedule(app_id, task_id, 'off', 'article titles are exhausted',
+                              expected_revision=latest.get('revision', 0))
+        except WatchError:
+            logging.info('Skipped automatic pause after concurrent LOOP edit | app_id:%s task:%s', app_id, task_id)
+
+    def with_partial_archive(error):
+        archive = make_task_run_result_zip_file(app_id, task_run_id)
+        if archive['result'] == 'error' and archive['message'] != 'file not exist':
+            return {**error, 'message': error['message'] + ' Could not package the completed articles for download.'}
+        return error
+
     if len(keywords) == 0:
         if cycle_type == 'cycle':
-            set_task_schedule(app_id, task_id, "off", 'article titles are exhausted')
+            pause_exhausted_pool()
         return {'result': 'error', 'message': 'article title not exist', 'retry': False}
     if cycle_type == 'none':
         article_count = len(keywords)
@@ -1982,41 +2105,56 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     run_result_key = get_task_run_result_key(app_id, task_run_id)
     article_generate_num = 0
     max_article_generate_num = 5
-    start_from = task_run['start_from']
+    facts_prompt = ''
+    needs_facts = bool(snapshot.get('ontology_source'))
     for i in range(start_from, article_count):
         conversation_deletion.check_run(app_id, task_run_id)
         logging.info(f"do_run_task_internal for article | app_id:{app_id}, task_id:{task_id}, task_run_id:{task_run_id}, i:{i}")
         article_id = f'{task_run_id}_{i+1}'
         if redis.hexists(run_result_key, article_id):
             continue
+        if needs_facts:
+            try:
+                facts_prompt = load_loop_facts(app_id, task, task_run, snapshot) or ''
+            except ontology.READ_ERRORS as error:
+                failure = ontology_failure(app_id, task_run_id, error)
+                return with_partial_archive(failure) if i else failure
+            needs_facts = False
         result = find_title(
             app_id, task_id, task_run_id, keywords, task['title_reuse'],
             article_language, article_language_scoped,
-            article_title_legacy_language
+            article_title_legacy_language, candidates=candidates
         )
         if result['result'] == 'error':
             if result['message'] == 'article titles are exhausted':
                 if cycle_type == 'none' and i > 0:
                     break
                 elif cycle_type == 'cycle':
-                    set_task_schedule(app_id, task_id, "off", result['message'])
-            make_task_run_result_zip_file(app_id, task_run_id)
-            return result
+                    pause_exhausted_pool()
+            return with_partial_archive(result)
         keyword = result['data']['title']
         result = do_run_task_article(
             app_id, task_run, task, article_id, chatbot_user_id, keyword,
-            article_language, article_language_scoped
+            article_language, article_language_scoped, facts_prompt=facts_prompt
         )
         if result['result'] == 'error':
             logging.info(f"do_run_task error | app_id:{app_id}, task_run_id:{task_run_id}, article_id:{article_id}, keyword:{keyword}, result:{result}")
             if result['message'] == 'quota_not_enough':
                 if cycle_type == 'cycle':
                     set_task_schedule(app_id, task_id, "off", result['message'])
-            make_task_run_result_zip_file(app_id, task_run_id)
-            return result
+            return with_partial_archive(result)
         conversation_deletion.check_run(app_id, task_run_id)
         article_info = result['article_info']
-        redis.hset(run_result_key, article_id, json.dumps(article_info, ensure_ascii=False))
+        encoded = json.dumps(article_info, ensure_ascii=False)
+        if task_run.get('zip_file'):
+            # Invalidate a partial archive atomically. Keep file_size for storage accounting.
+            with redis.pipeline() as pipe:
+                pipe.hdel(get_task_run_key(app_id, task_run_id), 'zip_file')
+                pipe.hset(run_result_key, article_id, encoded)
+                pipe.execute()
+            task_run.pop('zip_file')
+        else:
+            redis.hset(run_result_key, article_id, encoded)
         increase_task_run_field(app_id, task_run_id, "article_success_count", 1)
         incrby_service_usage(app_id, 'article_num', 1)
         increase_task_field(app_id, task_id, "total_article_num", 1)
@@ -2025,6 +2163,11 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
         if article_generate_num >= max_article_generate_num and i < article_count - 1:
             logging.info(f"do_run_task_internal partially finish | app_id:{app_id}, task_run_id:{task_run_id}, progress:{i+1}/{article_count}")
             return {'result': 'continue'}
+    return finish_task_run(app_id, task_run_id, task_run)
+
+
+def finish_task_run(app_id, task_run_id, task_run):
+    task_id = task_run['task_id']
     result = make_task_run_result_zip_file(app_id, task_run_id)
     if result['result'] == 'error':
         return result
@@ -2064,18 +2207,14 @@ def make_task_run_result_zip_file(app_id, task_run_id):
         zip_filename = lanying_utils.get_temp_filename(app_id, ".zip")
         with zipfile.ZipFile(zip_filename, 'w') as zipf:
             for task_run_result in task_run_result_list:
-                if 'markdown_file' in task_run_result:
-                    markdown_objectname = task_run_result['markdown_file']
-                    markdown_filename = lanying_utils.get_temp_filename(app_id, ".md")
-                    result = lanying_file_storage.download(markdown_objectname, markdown_filename)
-                    if result['result'] == 'ok':
-                        zipf.write(markdown_filename, arcname=markdown_objectname)
+                files = [task_run_result['markdown_file']]
                 if 'image_file' in task_run_result:
-                    image_objectname = task_run_result['image_file']
-                    image_filename = lanying_utils.get_temp_filename(app_id, ".md")
-                    result = lanying_file_storage.download(image_objectname, image_filename)
-                    if result['result'] == 'ok':
-                        zipf.write(image_filename, arcname=image_objectname)
+                    files.append(task_run_result['image_file'])
+                for name in files:
+                    filename = lanying_utils.get_temp_filename(app_id, os.path.splitext(name)[1])
+                    if lanying_file_storage.download(name, filename)['result'] != 'ok':
+                        return {'result': 'error', 'message': 'Could not download all files for the article archive.'}
+                    zipf.write(filename, arcname=name)
         file_size = os.path.getsize(zip_filename)
         zip_object_name = f"{task_run_id}_{now}.zip"
         result = lanying_file_storage.upload(zip_object_name, zip_filename)
@@ -2463,7 +2602,15 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         return {'result': 'error', 'message': 'no site to deploy', 'retry': False}
     site = site_list[0]
     allow_template_patch = True
+    loop_target = None
     if auto_upgrade_site_id is not None:
+        snapshot = json.loads(task_run.get('material_input_snapshot') or '{}')
+        loop_target = snapshot.get('ontology_source', {}).get('target')
+        if loop_target:
+            try:
+                check_loop_publication(loop_target, site, task, auto_upgrade_site_id)
+            except ValueError as error:
+                return {'result': 'error', 'message': str(error), 'retry': False}
         # Older batches only recorded the targets authorized for Seenical adoption.
         adoption_targets = task_run.get('auto_upgrade_site_ids', [])
         initial_targets = task_run.get('auto_publish_site_ids', adoption_targets)
@@ -2496,6 +2643,8 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         if managed_site:
             try:
                 site = checked_publication_site(app_id, site, task_run)
+                if loop_target:
+                    check_loop_publication(loop_target, site, task, auto_upgrade_site_id)
             except ValueError as error:
                 return {'result': 'error', 'message': str(error), 'retry': False}
         commit_type = site.get('commit_type', 'branch')
@@ -2755,7 +2904,9 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         conversation_deletion.check_run(app_id, task_run_id)
         if managed_site:
             try:
-                checked_publication_site(app_id, site, task_run)
+                latest = checked_publication_site(app_id, site, task_run)
+                if loop_target:
+                    check_loop_publication(loop_target, latest, get_task(app_id, task_id), auto_upgrade_site_id)
             except ValueError as error:
                 return {'result': 'error', 'message': str(error), 'retry': False}
         # Do not close a PR or clear the site before all files have passed validation.
@@ -3955,7 +4106,7 @@ def make_clean_url(url):
 
 def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
                         keyword, article_language=None,
-                        article_language_scoped='off'):
+                        article_language_scoped='off', facts_prompt=''):
     dry_run = task.get('dry_run', 'off')
     task_run_id = task_run['task_run_id']
     task_id = task['task_id']
@@ -4004,7 +4155,7 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
                       '如果生成计划的额外要求明确指定了标题语言或形式，优先遵循额外要求。'
                       '文章第一行和 metadata.title 必须使用处理后的标题。\n')
     extra_prompt = f'注意：一定不要生成图片。正文及元数据中除 url 和标题中需要保留的原文外，文本一定要使用{action_language}。\n'
-    text_prompt = f'{action_prompt}{article_prompt_text}{word_prompt}{image_placeholder_prompt}{meta_prompt}{keyword_prompt}{subject_prompt}{extra_prompt}'
+    text_prompt = f'{action_prompt}{article_prompt_text}{word_prompt}{image_placeholder_prompt}{meta_prompt}{facts_prompt}{keyword_prompt}{subject_prompt}{extra_prompt}'
     clean_user_message_count(app_id, from_user_id)
     if dry_run == 'on':
         logging.info(f"dry_run generate_article text: app_id:{app_id}, task_id:{task_id}, task_run_id:{task_run_id}, article_id:{article_id}")
@@ -7152,17 +7303,55 @@ def all_task():
             if task:
                 print(task)
 
+class _SummaryHtmlBlock(HTMLParser):
+    """Ignore a raw HTML block through the closing tag of its outer element."""
+
+    def __init__(self, tag):
+        super().__init__()
+        self.tag = tag
+        self.depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == self.tag:
+            self.depth += 1
+
+    def handle_endtag(self, tag):
+        if tag == self.tag and self.depth:
+            self.depth -= 1
+
+
 class GitBookSummary:
     """Edit the managed lists in place. Leave authored Markdown and labels intact."""
-    def __init__(self, summary_text: str):
+    def __init__(self, summary_text: str, *, public_only=False):
         self.newline = '\r\n' if '\r\n' in summary_text else '\n'
         self.trailing = self.newline if summary_text.endswith('\n') else ''
         self.summary_list = []
         fence = ''
         comment = False
+        # Keep the existing editor permissive when round-tripping old sites.
+        if public_only:
+            # GitBook uses the first direct link. Do not scan the rest of a list item
+            # for another destination if the first link is unsupported.
+            link_pattern = re.compile(
+                r'([ \t]*)((?:[*+-]|\d+\.)[ \t]+\[((?:\\.|[^\\\]])+)\]\(\s*)'
+                r'(<[^<>]+>|[^()]+?)(\s*(?:["\x27][^"\x27]*["\x27])?\)\s*(?:\[.*)?)')
+        else:
+            link_pattern = re.compile(r'([ \t]*)([*-]\s*\[(.+)\]\(\s*)(.+?)(\s*\)\s*)')
+        html_block = None
+        max_indent = 3
+        blank = False
         for line in summary_text.splitlines():
             stripped = line.lstrip()
-            if fence:
+            if not html_block and public_only and not (fence or comment):
+                tag = re.match(r'<([a-zA-Z][\w-]*)(?:\s|>|$)', stripped)
+                if tag and tag[1].lower() not in ('br', 'hr', 'img'):
+                    html_block = _SummaryHtmlBlock(tag[1].lower())
+            if html_block:
+                html_block.feed(line + '\n')
+                # HTMLParser buffers a split opening tag until the closing ">".
+                if not html_block.depth and not html_block.rawdata:
+                    html_block = None
+            elif fence:
                 if re.fullmatch(re.escape(fence[0]) + '{' + str(len(fence)) + r',}\s*', stripped):
                     fence = ''
             elif comment or stripped.startswith('<!--'):
@@ -7170,16 +7359,32 @@ class GitBookSummary:
             elif opening := re.match(r'(\x60{3,}|~{3,})', stripped):
                 fence = opening[1]
             else:
-                self.summary_list.append(self.parse_line(line))
+                if public_only:
+                    # GitBook still recognizes a link before an inline comment.
+                    line = line.partition('<!--')[0]
+                    if not stripped and blank:
+                        max_indent = 3
+                    blank = not stripped
+                row = self.parse_line(line, link_pattern)
+                if public_only and stripped:
+                    # Four spaces at the root introduce code. Nested GitBook lists
+                    # are allowed only under a preceding list item.
+                    indent = len(row.get('space', '').expandtabs(4))
+                    if indent > max_indent:
+                        row = {'type': 'line', 'line': line}
+                    # A bullet and space allow up to three more columns before code.
+                    max_indent = indent + 2 + 3 if 'space' in row else 3
+                self.summary_list.append(row)
                 continue
+            max_indent = 3
             self.summary_list.append({'type': 'line', 'line': line})
         self.listed_articles = {self.destination(row, article=True) for row in self.summary_list
                                 if row['type'] == 'link'}
 
-    def parse_line(self, line):
+    def parse_line(self, line, link_pattern):
         # Keep a trailing comment out of the destination, even if it contains links.
         body, marker, note = line.partition('<!--')
-        match = re.fullmatch(r'([ \t]*)([*-]\s*\[(.+)\]\(\s*)(.+?)(\s*\)\s*)', body)
+        match = link_pattern.fullmatch(body)
         if match and (not marker or note.rstrip().endswith('-->')):
             space, prefix, title, link, suffix = match.groups()
             return dict(type='link', space=space, prefix=prefix, title=title, link=link, suffix=suffix + marker + note)
