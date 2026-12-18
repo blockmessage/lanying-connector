@@ -949,23 +949,38 @@ def _plan_update(app_id, arguments, request_info):
         if key != 'task_id'
     }
     return lanying_grow_ai.patch_task(
-        app_id, str(arguments.get('task_id', '')), changes, adopt_seenical=True)
+        app_id, str(arguments.get('task_id', '')), changes, adopt_seenical=True,
+        expected_plan_revision=(request_info.get('preview') or {}).get('revision'))
 
 
 def _plan_schedule(app_id, arguments, request_info):
     return lanying_grow_ai.set_task_schedule(
         app_id, str(arguments.get('task_id', '')),
-        str(arguments.get('schedule', '')), adopt_seenical=True)
+        str(arguments.get('schedule', '')), adopt_seenical=True,
+        expected_revision=(request_info.get('preview') or {}).get('revision'))
+
+
+def _run_target_error(app_id, task_id, target):
+    task = lanying_grow_ai.get_task(app_id, task_id)
+    if task is None:
+        return 'task_id not exist'
+    if task.get('status') == 'archived':
+        return 'archived task cannot run'
+    # A bound session can change references without changing the plan revision.
+    if target and target.get('reference_document_ids', []) != task.get('reference_document_ids', []):
+        return 'Loop reference materials changed. Review them and request the run again.'
+    return ''
 
 
 def _plan_run(app_id, arguments, request_info):
     task_id = str(arguments.get('task_id', ''))
-    task = lanying_grow_ai.get_task(app_id, task_id)
-    if task is None:
-        return {'result': 'error', 'message': 'task_id not exist'}
-    if task.get('status') == 'archived':
-        return {'result': 'error', 'message': 'archived task cannot run'}
-    return lanying_grow_ai.run_task(app_id, task_id, adopt_seenical=True)
+    target = (request_info.get('preview') or {}).get('target') or {}
+    error = _run_target_error(app_id, task_id, target)
+    if error:
+        return {'result': 'error', 'message': error}
+    return lanying_grow_ai.run_task(
+        app_id, task_id, adopt_seenical=True, expected_run_revision=target.get('revision'),
+        expected_reference_document_ids=target.get('reference_document_ids', []) if target else None)
 
 
 def _plan_run_list(app_id, arguments, request_info):
@@ -1253,6 +1268,8 @@ def _safe_execution_result(value):
     data = result['data']
     if isinstance(data.get('task'), dict):
         data['task'] = _safe_task(data['task'])
+    if isinstance(data.get('resource'), dict) and 'task_id' in data['resource']:
+        data['resource'] = _safe_task(data['resource'])
     if isinstance(data.get('site'), dict):
         data['site'] = _safe_site(data['site'])
     if isinstance(data.get('preview'), dict):
@@ -1276,19 +1293,24 @@ def execute_tool(app_id, tool_id, arguments, request_info=None):
 
 
 def _preview_tool(app_id, tool_id, arguments, request_info):
-    if tool_id == 'seenical.plan.update':
+    if tool_id in ('seenical.plan.update', 'seenical.plan.schedule'):
         current = lanying_grow_ai.get_task(app_id, str(arguments.get('task_id', '')))
-        changes = {
-            key: value for key, value in arguments.items()
-            if key not in ['task_id', 'expected_revision']
-        }
-        return {
-            'before': {key: (current or {}).get(key) for key in changes},
-            'after': changes,
-        }
-    if tool_id == 'seenical.plan.schedule':
-        current = lanying_grow_ai.get_task(app_id, str(arguments.get('task_id', '')))
-        return {'before': {'schedule': (current or {}).get('schedule')}, 'after': {'schedule': arguments.get('schedule')}}
+        changes = {key: value for key, value in arguments.items() if key not in ('task_id', 'expected_revision')}
+        preview = {'before': {key: (current or {}).get(key) for key in changes}, 'after': changes}
+        if not current or changes.get('schedule') == 'off':
+            return preview
+        preview['revision'] = current.get('revision', 0)
+        if changes.get('schedule') == 'on' or changes.get('cycle_type') == 'cycle':
+            # Freeze the effective settings, without fetching sites or downloading title files.
+            plan = {**current, **changes}
+            preview['publication'] = {
+                'auto_deploy': plan.get('auto_deploy', 'off'),
+                'site_id_list': plan.get('site_id_list', []),
+                'target_dir': plan.get('target_dir', ''),
+                'title_count': len(lanying_grow_ai.parse_keywords(plan.get('keywords', ''))),
+                'title_file_count': len(plan.get('file_list', [])),
+            }
+        return preview
     if tool_id in ['seenical.plan.run', 'seenical.plan.archive', 'seenical.plan.rollback']:
         return {'target': _safe_task(lanying_grow_ai.get_task(app_id, str(arguments.get('task_id', ''))))}
     if tool_id == 'seenical.preview.create':
@@ -1797,7 +1819,7 @@ def _store_request(request_info):
 
 
 def decide_request(app_id, request_id, actor, decision,
-                   authorization_revision=None):
+                   authorization_revision=None, expected_plan=None):
     redis = _redis()
     request_info = _load(redis.get(request_key(request_id)), None)
     if request_info is None or str(request_info.get('app_id')) != str(app_id):
@@ -1817,13 +1839,13 @@ def decide_request(app_id, request_id, actor, decision,
         return {'result': 'error', 'message': 'tool request is being decided'}
     try:
         return _decide_request_locked(
-            app_id, request_id, actor, decision, authorization_revision)
+            app_id, request_id, actor, decision, authorization_revision, expected_plan)
     finally:
         _delete_redis_key_if_value(lock_key, lock_value)
 
 
 def _decide_request_locked(app_id, request_id, actor, decision,
-                           authorization_revision=None):
+                           authorization_revision=None, expected_plan=None):
     redis = _redis()
     request_info = _load(redis.get(request_key(request_id)), None)
     if request_info is None or str(request_info.get('app_id')) != str(app_id):
@@ -1836,7 +1858,7 @@ def _decide_request_locked(app_id, request_id, actor, decision,
         # A repeated approval never repeats business execution.  It can only
         # claim a retry of a model continuation that is explicitly recorded
         # as failed.
-        if request_info.get('resume_status') == 'failed':
+        if decision == 'approve' and request_info.get('resume_status') == 'failed':
             retry_lock = f'lanying_connector:agent_tools:resume_retry_lock:{request_id}'
             if redis.set(retry_lock, uuid.uuid4().hex, ex=60, nx=True):
                 request_info['resume_status'] = 'queued'
@@ -1882,6 +1904,20 @@ def _decide_request_locked(app_id, request_id, actor, decision,
         _store_request(request_info)
         _audit(app_id, request_id, 'rejected', {'actor_subject_id': str(actor.get('subject_id', ''))})
         return {'result': 'ok', 'data': result, 'request': request_info, 'resume': True}
+    # Retargeting uses the same lock. Leave a stale approval pending for review.
+    if request_info.get('tool_id') in RETARGETABLE_PLAN_TOOLS:
+        arguments = request_info['arguments']
+        preview = request_info.get('preview') or {}
+        revision = preview.get('revision', (preview.get('target') or {}).get('revision'))
+        starts_timer = arguments.get('schedule') == 'on' or arguments.get('cycle_type') == 'cycle'
+        # An old client cannot identify what it approved. Never substitute live settings.
+        if (not isinstance(expected_plan, dict) or not expected_plan.get('task_id')
+                or (arguments.get('schedule') != 'off' and revision is None)
+                or (starts_timer and not preview.get('publication'))):
+            return {'result': 'error', 'message': 'Refresh Console and request this Loop operation again.'}
+        if (expected_plan.get('task_id') != str(arguments['task_id'])
+                or expected_plan.get('revision') != revision):
+            return {'result': 'ok', 'data': {'review_required': True}, 'resume': False}
     execution_error = _request_execution_error(
         app_id, request_info, str(actor.get('client_instance_id', '')))
     if execution_error:
@@ -1898,6 +1934,10 @@ def _decide_request_locked(app_id, request_id, actor, decision,
         })
         return {'result': 'ok', 'data': result, 'request': request_info, 'resume': True}
     if request_info.get('execution') in ['local_action', 'butler_api']:
+        if request_info.get('tool_id') == 'seenical.plan.run':
+            error = _run_target_error(app_id, arguments['task_id'], preview['target'])
+            if error:
+                return {'result': 'error', 'message': error}
         request_info['status'] = 'awaiting_client_result'
         request_info['client_execution_started_at'] = int(time.time())
         _store_request(request_info)

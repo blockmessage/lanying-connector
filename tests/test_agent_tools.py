@@ -17,6 +17,7 @@ def load_agent_tools():
         "lanying_chatbot": types.SimpleNamespace(get_chatbot=lambda app_id, chatbot_id: None),
         "lanying_grow_ai": types.SimpleNamespace(
             ARTICLE_LANGUAGE_VALUES={"auto", "zh-hans", "en"},
+            parse_keywords=lambda value: [line for line in value.splitlines() if line.strip()],
             get_task=lambda app_id, task_id: None,
             set_loop_conversation_binding=lambda app_id, task_id, value: {"result": "ok"}),
         "lanying_im_api": types.SimpleNamespace(
@@ -952,6 +953,80 @@ class AgentToolsTest(unittest.TestCase):
         self.assertTrue(first["data"]["execute_allowed"])
         self.assertFalse(second["data"]["execute_allowed"])
 
+    def test_approval_matches_run_target_and_allows_pause_without_revision(self):
+        request = {
+            "request_id": "request-a", "app_id": "app", "execution": "butler_api",
+            "status": "pending", "expires_at": int(self.module.time.time()) + 60,
+            "arguments": {"task_id": "1"}, "tool_id": "seenical.plan.run",
+            "preview": {"target": {"task_id": "1", "revision": 4}}
+        }
+        with mock.patch.object(self.module, "_redis", return_value=self.redis), mock.patch.object(
+                self.module, "_request_actor_error", return_value=""), mock.patch.object(
+                self.module, "_request_execution_error", return_value=""), mock.patch.object(self.module, "_audit"):
+            self.redis.set(self.module.request_key("request-a"), json.dumps(request))
+            def approve(plan):
+                return self.module.decide_request("app", "request-a", {}, "approve", expected_plan=plan)["data"]
+            self.assertTrue(approve({"task_id": "1"})["review_required"])
+            with mock.patch.object(self.module.lanying_grow_ai, "get_task", return_value={"revision": 4}):
+                self.assertTrue(approve({"task_id": "1", "revision": 4})["execute_allowed"])
+            request.update(tool_id="seenical.plan.schedule", arguments={"task_id": "1", "schedule": "off"},
+                           preview={"after": {"schedule": "off"}})
+            self.redis.set(self.module.request_key("request-a"), json.dumps(request))
+            self.assertTrue(approve({"task_id": "1"})["execute_allowed"])
+
+    def test_run_approval_rechecks_bound_materials_at_unchanged_revision(self):
+        plan = {"task_id": "1", "revision": 4}
+        request = {"request_id": "run", "app_id": "app", "execution": "butler_api",
+                   "status": "pending", "expires_at": int(self.module.time.time()) + 60,
+                   "arguments": {"task_id": "1"}, "tool_id": "seenical.plan.run"}
+        with mock.patch.object(self.module, "_redis", return_value=self.redis), mock.patch.object(
+                self.module, "_request_actor_error", return_value=""), mock.patch.object(
+                self.module, "_request_execution_error", return_value=""), mock.patch.object(
+                self.module.lanying_grow_ai, "get_task") as read, mock.patch.object(
+                self.module.lanying_grow_ai, "run_task", create=True) as run, mock.patch.object(self.module, "_audit"):
+            for before, after in [(["a"], ["b"]), ([], ["a"]), (["a"], [])]:
+                request["preview"] = {"target": dict(plan, reference_document_ids=before)}
+                self.redis.set(self.module.request_key("run"), json.dumps(request))
+                read.return_value = dict(plan, reference_document_ids=after)
+                reply = self.module.decide_request("app", "run", {}, "approve", expected_plan=plan)
+                self.assertIn("reference materials changed", reply["message"])
+                self.assertEqual("pending", json.loads(self.redis.get(self.module.request_key("run")))["status"])
+                self.assertEqual("error", self.module._plan_run("app", request["arguments"], request)["result"])
+            run.assert_not_called()
+            read.return_value = request["preview"]["target"]
+            self.assertTrue(self.module.decide_request("app", "run", {}, "approve", expected_plan=plan)["data"]["execute_allowed"])
+
+    def test_stale_rejection_does_not_retry_failed_resume(self):
+        request = {"app_id": "app", "request_id": "done", "status": "completed", "resume_status": "failed"}
+        self.redis.set(self.module.request_key("done"), json.dumps(request))
+        self.redis.set(self.module.result_key("done"), json.dumps({"status": "completed"}))
+        with mock.patch.object(self.module, "_redis", return_value=self.redis), mock.patch.object(
+                self.module, "_request_actor_error", return_value=""), mock.patch.object(self.module, "_audit"):
+            stale = self.module.decide_request("app", "done", {}, "reject")
+            self.assertFalse(stale["resume"])
+            self.assertEqual("completed", stale["data"]["status"])
+            self.assertTrue(self.module.decide_request("app", "done", {}, "approve")["resume"])
+
+    def test_legacy_plan_approval_cannot_execute_or_consume_pending_request(self):
+        request = {"request_id": "old", "app_id": "app", "execution": "butler_api",
+                   "status": "pending", "expires_at": int(self.module.time.time()) + 60}
+        with mock.patch.object(self.module, "_redis", return_value=self.redis), mock.patch.object(
+                self.module, "_request_actor_error", return_value=""), mock.patch.object(
+                self.module, "_request_execution_error", return_value="") as execute, mock.patch.object(
+                self.module, "_audit"):
+            for tool, changes in (("run", {}), ("schedule", {"schedule": "on"}),
+                                  ("update", {"cycle_type": "cycle"}), ("update", {"article_language": "en"})):
+                request.update(tool_id="seenical.plan." + tool, arguments=dict(changes, task_id="1"))
+                current = {"target": {"revision": 0}} if tool == "run" else {"revision": 0, "publication": {"title_count": 2}}
+                for preview, plan in ((current, None), ({"after": changes}, {"task_id": "1"})):
+                    self.redis.set(self.module.request_key("old"), json.dumps(dict(request, preview=preview)))
+                    result = self.module.decide_request("app", "old", {}, "approve", expected_plan=plan)
+                    self.assertEqual("error", result["result"])
+                    self.assertIn("Refresh Console", result["message"])
+                    self.assertEqual("pending", json.loads(self.redis.get(self.module.request_key("old")))["status"])
+            execute.assert_not_called()
+            self.assertEqual("rejected", self.module.decide_request("app", "old", {}, "reject")["data"]["status"])
+
     def test_same_console_user_can_resume_request_after_client_refresh(self):
         request = {
             "app_id": "app", "actor_subject_id": "11", "im_user_id": "22",
@@ -1186,6 +1261,35 @@ class AgentToolsTest(unittest.TestCase):
                 "app", "request-read", actor, "approve")
         self.assertTrue(result["data"]["execute_allowed"])
 
+    def test_schedule_uses_reviewed_revision_and_redacts_legacy_credentials(self):
+        args = {"task_id": "1", "schedule": "on"}
+        task = {"task_id": "1", "revision": 0, "schedule": "off", "deploy": {"gitbook_token": "legacy"}}
+        with mock.patch.object(self.module.lanying_grow_ai, "get_task", create=True, return_value=task), \
+                mock.patch.object(self.module.lanying_grow_ai, "set_task_schedule", create=True,
+                                  return_value={"result": "ok", "data": {"resource": task}}) as save:
+            preview = self.module._preview_tool("app", "seenical.plan.schedule", args, {})
+            result = self.module.execute_tool("app", "seenical.plan.schedule", args, {"preview": preview})
+            save.assert_called_once_with("app", "1", "on", adopt_seenical=True, expected_revision=0)
+            self.assertNotIn("gitbook_token", result["data"]["resource"]["deploy"])
+            self.assertNotIn("revision", self.module._preview_tool(
+                "app", "seenical.plan.schedule", dict(args, schedule="off"), {}))
+
+    def test_loop_publication_preview_uses_resulting_plan_without_title_files_or_credentials(self):
+        task = {"revision": 0, "schedule": "off", "auto_deploy": "off", "site_id_list": ["42"],
+                "target_dir": "/qa", "keywords": "A\r\n \nB", "file_list": [{"url": "signed"}],
+                "deploy": {"gitbook_token": "private"}}
+        with mock.patch.object(self.module.lanying_grow_ai, "get_task", return_value=task):
+            resume = self.module._preview_tool("app", "seenical.plan.schedule", {"task_id": "1", "schedule": "on"}, {})
+            self.assertEqual({"auto_deploy": "off", "site_id_list": ["42"], "target_dir": "/qa",
+                              "title_count": 2, "title_file_count": 1}, resume["publication"])
+            start = self.module._preview_tool("app", "seenical.plan.update", {
+                "task_id": "1", "cycle_type": "cycle", "site_id_list": ["51"], "auto_deploy": "on",
+                "target_dir": "/wiki", "keywords": "new"}, {})
+            self.assertEqual({"auto_deploy": "on", "site_id_list": ["51"], "target_dir": "/wiki",
+                              "title_count": 1, "title_file_count": 1}, start["publication"])
+            self.assertNotIn("publication", self.module._preview_tool(
+                "app", "seenical.plan.schedule", {"task_id": "1", "schedule": "off"}, {}))
+
     def test_plan_preview_only_contains_business_fields(self):
         with mock.patch.object(
                 self.module.lanying_grow_ai, "get_task",
@@ -1196,6 +1300,10 @@ class AgentToolsTest(unittest.TestCase):
             }, {})
         self.assertEqual({"prompt": "old"}, preview["before"])
         self.assertEqual({"prompt": "new"}, preview["after"])
+        self.assertEqual(3, preview["revision"])
+        with mock.patch.object(self.module.lanying_grow_ai, "patch_task", create=True) as save:
+            self.module._plan_update("app", {"task_id": "1", "prompt": "new"}, {"preview": preview})
+            save.assert_called_once_with("app", "1", {"prompt": "new"}, adopt_seenical=True, expected_plan_revision=3)
 
     def test_pending_plan_request_can_retarget_and_refreeze_arguments(self):
         self.activate_catalog()
@@ -1242,6 +1350,19 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual("new", result["data"]["target_selector"]["selected_id"])
         self.assertTrue(result["data"]["target_selector"]["options"][0]["current_agent"])
         audit.assert_called_once()
+        with mock.patch.object(self.module, "_redis", return_value=self.redis), mock.patch.object(
+                self.module, "_request_actor_error", return_value=""), mock.patch.object(
+                self.module, "_request_execution_error", return_value="") as execution, mock.patch.object(
+                self.module, "_audit"):
+            for stale in ({"task_id": "old", "revision": 0}, {"task_id": "new", "revision": 1}):
+                reply = self.module.decide_request("app", "request-target", actor, "approve", expected_plan=stale)
+                self.assertTrue(reply["data"]["review_required"])
+                self.assertFalse(reply["resume"])
+                self.assertEqual("pending", json.loads(self.redis.get(self.module.request_key("request-target")))["status"])
+            execution.assert_not_called()
+            reply = self.module.decide_request("app", "request-target", actor, "approve",
+                                               expected_plan={"task_id": "new", "revision": 0})
+            self.assertTrue(reply["data"]["execute_allowed"])
 
     def test_non_pending_or_unknown_plan_request_cannot_retarget(self):
         now = int(self.module.time.time())

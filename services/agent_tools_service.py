@@ -319,7 +319,7 @@ def decide_tool_request():
     result = lanying_agent_tools.decide_request(
         str(data.get('app_id', '')), str(data.get('request_id', '')),
         _actor(data), str(data.get('decision', 'reject')),
-        data.get('authorization_revision'))
+        data.get('authorization_revision'), expected_plan=data.get('expected_plan'))
     if result.get('result') == 'ok':
         _resume_async(result)
         return make_response({'code': 200, 'data': result.get('data', {})})
