@@ -164,7 +164,8 @@ class GrowAIPreviewTest(unittest.TestCase):
         self.assertIn(('app', '191_20260915_1', 'notification_result_attempt', 1), updates)
 
     def test_run_task_lifecycle_only_notifies_terminal_failure(self):
-        with patch.object(lanying_grow_ai, 'update_task_run_field'), \
+        with patch.object(lanying_grow_ai, 'get_task_run', return_value={'task_id': 'task'}), \
+                patch.object(lanying_grow_ai, 'update_task_run_field'), \
                 patch.object(lanying_grow_ai, 'increase_task_run_field'), \
                 patch.object(lanying_grow_ai, 'do_run_task_internal', return_value={
                     'result': 'error', 'message': 'article title not exist', 'retry': False
@@ -414,7 +415,7 @@ class GrowAIPreviewTest(unittest.TestCase):
             'prompt': 'product subject', 'article_prompt': '',
             'article_language': 'en'
         }
-        task_run = {'task_run_id': 'run', 'user_id': 'user'}
+        task_run = {'task_id': 'task', 'task_run_id': 'run', 'user_id': 'user'}
         with patch.object(lanying_grow_ai, 'get_task_site_list', return_value=[]), \
                 patch.object(lanying_grow_ai, 'clean_user_message_count'), \
                 patch.object(lanying_grow_ai, 'generate_article', return_value={
@@ -573,7 +574,8 @@ class GrowAIPreviewTest(unittest.TestCase):
     def test_check_preview_deploy_rejects_superseded_preview(self):
         redis = MagicMock()
         redis.lock.return_value = DummyLock()
-        with patch.object(lanying_grow_ai, 'consume_preview_callback', return_value={
+        with patch.object(lanying_grow_ai, 'get_task_run', return_value={'task_id': 'task'}), \
+                patch.object(lanying_grow_ai, 'consume_preview_callback', return_value={
             'type': 'deploy_check', 'app_id': 'app', 'preview_id': 'p1'
         }), patch.object(lanying_grow_ai, 'get_preview', return_value={
             'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1', 'task_run_id': 'run'
@@ -617,7 +619,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         branch_response = MagicMock(status_code=200)
         branch_response.json.return_value = {'object': {'sha': 'preview-sha'}}
         preview = {
-            'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1', 'status': 'ready',
+            'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1', 'task_run_id': 'run', 'status': 'ready',
             'branch_name': 'preview-branch', 'base_commit_sha': 'old-base',
             'preview_commit_sha': 'preview-sha'
         }
@@ -625,7 +627,8 @@ class GrowAIPreviewTest(unittest.TestCase):
             'result': 'ok', 'repository': 'org/repo', 'api_url': 'https://api.github.test/repos/org/repo',
             'headers': {}, 'site': {'github_base_branch': 'master', 'commit_type': 'branch'}
         }
-        with patch.object(lanying_grow_ai, 'get_preview', return_value=preview), \
+        with patch.object(lanying_grow_ai, 'get_task_run', return_value={'task_id': 'task'}), \
+                patch.object(lanying_grow_ai, 'get_preview', return_value=preview), \
                 patch.object(lanying_grow_ai, 'get_preview_github_context', return_value=context), \
                 patch.object(lanying_grow_ai.lanying_redis, 'get_redis_connection', return_value=redis), \
                 patch.object(lanying_grow_ai.requests, 'get', side_effect=[base_response, branch_response]), \
@@ -720,7 +723,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         redis = MagicMock()
         redis.smembers.return_value = {'app:p1'}
         preview = {
-            'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1', 'pr_number': 1,
+            'app_id': 'app', 'site_id': 'site', 'preview_id': 'p1', 'task_run_id': 'run', 'pr_number': 1,
             'preview_commit_sha': 'a' * 40
         }
         context = {
@@ -729,7 +732,8 @@ class GrowAIPreviewTest(unittest.TestCase):
         }
         pr_response = MagicMock(status_code=200)
         pr_response.json.return_value = {'merged': True, 'merge_commit_sha': 'b' * 40}
-        with patch.object(lanying_grow_ai.lanying_redis, 'get_redis_connection', return_value=redis), \
+        with patch.object(lanying_grow_ai, 'get_task_run', return_value={'task_id': 'task'}), \
+                patch.object(lanying_grow_ai.lanying_redis, 'get_redis_connection', return_value=redis), \
                 patch.object(lanying_grow_ai, 'get_preview', return_value=preview), \
                 patch.object(lanying_grow_ai, 'get_preview_github_context', return_value=context), \
                 patch.object(lanying_grow_ai.requests, 'get', return_value=pr_response), \
@@ -739,7 +743,9 @@ class GrowAIPreviewTest(unittest.TestCase):
 
         update.assert_any_call('app', 'p1', 'status', 'error')
         update.assert_any_call('app', 'p1', 'error', 'published content changed')
-        redis.set.assert_not_called()
+        # The cancellation route is retained even when the preview cannot be published.
+        redis.set.assert_called_once_with(
+            'lanying_connector:grow_ai:commit_task:app:' + 'b' * 40, 'task')
 
 
 if __name__ == '__main__':
