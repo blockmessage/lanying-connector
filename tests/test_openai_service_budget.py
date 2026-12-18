@@ -2562,8 +2562,9 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
     def test_chatbot_uses_only_verified_voice_language_and_uploads_complete_mp3(self):
         import lanying_voice_signature as voice
         m = importlib.import_module('openai_service')
-        config = {'access_token': 'offline', 'audio_to_text_model': 'whisper-1'}
+        config = {'access_token': 'offline', 'audio_to_text_model': 'whisper-1', 'product_id': 1, 'msg_id': '123'}
         with mock.patch.dict(m.os.environ, {'LANYING_AI_VOICE_SIGNING_KEY': 'a' * 32}), \
+             mock.patch.object(m.lanying_config, 'get_lanying_connector_deduct_failed', return_value=False, create=True), \
              mock.patch.object(m, 'is_model_support_audio', return_value=False), \
              mock.patch.object(m, 'is_chatbot_audio_to_text_on', return_value=True), \
              mock.patch.object(m.lanying_utils, 'safe_json_loads', return_value={'url': 'https://example.org/audio.mp3'}), \
@@ -2571,8 +2572,27 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
              mock.patch.object(m.lanying_im_api, 'download_url', return_value={'result': 'ok'}, create=True), \
              mock.patch.object(m.requests, 'post') as post, mock.patch.object(m, 'executor'):
             raw = b'\xff\xf3\x84\xc4' + bytes(188)
-            signed = voice.sign_mp3(raw, 'app', 'zh', 4096)
-            for app, audio, language in (('app', signed, 'zh'), ('other', signed, None),
+            signed = voice.sign_mp3(raw, 'app', 'zh', '使用APP', 4096)
+            with mock.patch.object(m, 'open', return_value=BytesIO(signed), create=True), \
+                 self.assertLogs('lanying.ai_io', level='INFO') as logs, m.omit_model_log_content():
+                msg = {'appId': 'app', 'ctype': 'AUDIO', 'from': {'uid': 16}, 'to': {'uid': 17}}
+                m.maybe_transcription_audio_msg(config, msg)
+                self.assertEqual('使用APP', msg['content'])
+                post.assert_not_called()
+                m.executor.submit.assert_called_once_with(m.add_audio_msg_text, config, msg)
+                msg['to']['uid'] = 18
+                msg['content'] = 'forwarded body'
+                published = m.executor.submit.call_args.args[2]
+                self.assertEqual((17, '使用APP'), (published['to']['uid'], published['content']))
+                self.assertEqual({'event': 'voice_transcript_restored', 'app_id': 'app',
+                                  'message_id': '123', 'source_language': None},
+                                 json.loads(logs.records[0].getMessage()))
+
+            legacy = (b'ID3\x03\x00\x00\x00\x00\x01\x17TXXX\x00\x00\x00\x12\x00\x00\x00lanying_version\x001'
+                      b'TXXX\x00\x00\x00\x14\x00\x00\x00lanying_language\x00zh'
+                      b'TXXX\x00\x00\x00S\x00\x00\x00lanying_signature\x00'
+                      b'978dd122b8df19bb47c582fbc222c781fd0c82ea7d8d4be235d5e905a4a082a0' + raw)
+            for app, audio, language in (('app', legacy, 'zh'), ('other', signed, None),
                                          ('app', signed + b'!', None), ('app', raw, None)):
                 uploaded = []
                 def send(url, *, data, headers, files):
@@ -2585,6 +2605,104 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     m.maybe_transcription_audio_msg(config, msg)
                     self.assertEqual([(language, audio)], uploaded)
                     self.assertEqual('ok', msg['content'])
+
+    def test_chatbot_does_not_restore_or_publish_voice_when_service_unavailable(self):
+        import lanying_voice_signature as voice
+        m = importlib.import_module('openai_service')
+        config = {'access_token': 'offline', 'audio_to_text_model': 'whisper-1', 'product_id': 1,
+                  'chatbot': {'audio_to_text': 'on'}}
+        with mock.patch.dict(m.os.environ, {'LANYING_AI_VOICE_SIGNING_KEY': 'a' * 32}), \
+             mock.patch.object(m.lanying_config, 'get_lanying_connector_deduct_failed', create=True) as blocked, \
+             mock.patch.object(m.lanying_config, 'get_message_deduct_failed', return_value='closed', create=True), \
+             mock.patch.object(m.lanying_utils, 'is_lanying_url', return_value=False, create=True), \
+             mock.patch.object(m.lanying_im_api, 'download_url', return_value={'result': 'ok'}, create=True), \
+             mock.patch.object(m.requests, 'post') as post, mock.patch.object(m, 'executor'), \
+             mock.patch.object(m, 'log_ai_io') as log, mock.patch.object(m.logging, 'exception') as exception:
+            signed = voice.sign_mp3(b'\xff\xf3\x84\xc4' + bytes(188), 'app', 'auto', 'private text', 4096)
+            for denied, overrides in [(True, {}), (False, {'product_id': 0}),
+                                      (False, {'stripe_billing': {'status': 'paused'}}),
+                                      (False, {'stripe_billing': {'status': 'active', 'period_end': 1}})]:
+                with self.subTest(overrides=overrides), mock.patch.object(m, 'open', return_value=BytesIO(signed), create=True):
+                    blocked.return_value = denied
+                    msg = {'appId': 'app', 'ctype': 'AUDIO', 'from': {'uid': 16},
+                           'content': '', 'attachment': '{"url":"https://example.org/audio.mp3"}'}
+                    m.maybe_transcription_audio_msg(dict(config, **overrides), msg)
+                    self.assertEqual('', msg['content'])
+                    exception.assert_not_called()
+                    m.executor.submit.assert_not_called()
+                    post.assert_not_called()
+                    log.assert_not_called()
+            self.assertEqual(4, blocked.call_count)
+
+    def test_voice_slash_commands_remain_conversation_content(self):
+        m = importlib.import_module('openai_service')
+        config = {'from_user_id': '16', 'to_user_id': '17'}
+        with ExitStack() as stack:
+            def stub(module, name, **kwargs):
+                return stack.enter_context(mock.patch.object(module, name, create=True, **kwargs))
+
+            stub(m, 'check_message_limit', return_value={'result': 'ok', 'api_key_type': 'share'})
+            stub(m, 'get_preset_auth_info', return_value={})
+            stub(m, 'get_system_functions', return_value=[])
+            stub(m.lanying_vendor, 'prepare_chat', return_value={})
+            redis = stub(m.lanying_redis, 'get_redis_connection').return_value
+            stub(m.lanying_embedding, 'get_preset_embedding_infos', return_value=[])
+            stub(m.lanying_ai_plugin, 'get_preset_function_embeddings', return_value=[])
+            stub(m.lanying_agent_tools, 'apply_active_skills', side_effect=lambda a, c, ms, fs: (ms, fs))
+            stub(m.lanying_agent_tools, 'filter_supported_client_functions', side_effect=lambda a, c, fs: fs)
+            stack.enter_context(mock.patch.dict(sys.modules, {
+                'lanying_seenical_materials': types.SimpleNamespace(retrieval_scope=lambda *_: None)}))
+            history = stub(m, 'loadHistory', return_value={'result': 'error', 'code': 'stop'})
+            redirect = stub(m.lanying_openclaw, 'redirect_to_openclaw', return_value='')
+
+            def handle(msg, **options):
+                return m.handle_chat_message_with_config(
+                    dict(config, **options), {'token_limit': 10000}, 'openai', msg,
+                    {'model': 'model', 'max_tokens': 100}, {}, {}, 'default', {}, 0)
+
+            for command in ('/reset', '/reset_prompt'):
+                audio = {'appId': 'app', 'type': 'CHAT', 'ctype': 'AUDIO', 'content': command}
+                self.assertEqual('stop', handle(audio)['code'])
+                self.assertEqual('[语音] ' + command, history.call_args.args[4])
+                redis.delete.assert_not_called()
+                self.assertEqual('prompt is reset', handle(dict(audio, ctype='TEXT')))
+                self.assertEqual(3, redis.delete.call_count)
+                redis.reset_mock()
+
+            history.return_value = {'result': 'ok', 'data': []}
+            stub(m, 'loadGroupHistory', return_value={'result': 'ok', 'data': []})
+            stub(m, 'list_openclaw_active_group_targets', return_value=[])
+            for kind in ('CHAT', 'GROUPCHAT'):
+                for text in ('/reset_prompt', '使用APP', r'{"text":"\u002freset"}', '{"msg":"private","id":7}'):
+                    msg = dict(audio, type=kind, content=text, msgId='voice-1')
+                    with self.subTest(kind=kind, text=text), self.assertLogs(level='INFO') as logs:
+                        self.assertEqual('', handle(msg, send_from='16', openclaw_node_info={'node_id': 'node'}))
+                    self.assertEqual('[语音] ' + text, redirect.call_args.args[1]['content'])
+                    self.assertEqual(text, msg['content'])
+                    entry = next(r.getMessage() for r in logs.records if 'preprocess_openclaw_message' in r.getMessage())
+                    self.assertIn('voice-1', entry)
+                    self.assertIn('openclaw_direct_command:False', entry)
+                    self.assertNotIn(text, entry)
+            for preprocess in (m.preprocess_openclaw_direct_message, m.preprocess_openclaw_group_message):
+                self.assertFalse(preprocess(audio)[1])
+                self.assertTrue(preprocess(dict(audio, ctype='TEXT'))[1])
+            self.assertFalse(m.preprocess_openclaw_group_message(dict(audio, content='@bot /reset'))[1])
+
+    def test_openclaw_group_context_marks_only_voice_transcripts(self):
+        m = importlib.import_module('openai_service')
+        target = {'chatbot_id': 'bot', 'chatbot_user_id': '17', 'node_id': 'node', 'openclaw_node_info': {}}
+        text = r'{"text":"\u002freset"}'
+        audio = [{'type': 'input_audio'}]
+        with mock.patch.object(m, 'list_group_openclaw_router_context_targets', return_value=[target]), \
+             mock.patch.object(m.lanying_openclaw, 'redirect_to_openclaw', create=True) as redirect:
+            for kind, content, expected in [('AUDIO', text, '[语音] ' + text), ('TEXT', 'hello', 'hello'),
+                                            ('AUDIO', '', ''), ('AUDIO', audio, audio)]:
+                msg = {'appId': 'app', 'type': 'GROUPCHAT', 'from': {'uid': 16}, 'to': {'uid': 20},
+                       'ctype': kind, 'content': content}
+                self.assertTrue(m.route_group_openclaw_context({}, msg, None, False))
+                self.assertEqual('router_context', redirect.call_args.kwargs['router_type'])
+                self.assertEqual(expected, redirect.call_args.args[1]['content'])
+                self.assertEqual(content, msg['content'])
 
     def test_speech_to_text_checks_json_before_reporting_success(self):
         m = importlib.import_module('openai_service')

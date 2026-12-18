@@ -666,12 +666,19 @@ def execute(data, expected_version=None, user_monthly_quota=None):
     if tool == 'transcribe':
         raw, _ = decode_media(data, 'audio')
         source = data.get('source_language', 'auto')
-        language = (lanying_voice_signature.verified_language(io.BytesIO(raw), app, LANGUAGES)
-                    if source == 'auto' else source.split('-')[0])
+        if source == 'auto':
+            language, original = lanying_voice_signature.verified_voice(io.BytesIO(raw), app, LANGUAGES)
+        else:
+            language, original = source.split('-')[0], None
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:
             path = os.path.join(folder, 'input.audio')
             with open(path, 'wb') as f: f.write(raw)
             duration = audio_duration(path)
+            if original is not None:
+                # Like a cache hit, keep service and media checks without authorizing a paid model call.
+                check_result(ai.check_message_deduct_failed(app, config))
+                log_ai_io('voice_transcript_restored', **trace, source_language=language)
+                return {'text': original, 'source_language': language}
             normalized = os.path.join(folder, 'normalized.wav')
             try:
                 subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-threads', '1',
@@ -725,9 +732,8 @@ def execute(data, expected_version=None, user_monthly_quota=None):
             speech = dict(preset, input=lanying_voice_signature.SHORT_SPEECH_PREFIXES[0] + text)
         log_ai_io('model_input', **trace, text=speech['input'], voice=speech['voice'], language=data['language'])
         raw = audio_request(auth, 'speech', remaining(deadline), trace=trace, json=speech)
-        language = lanying_voice_signature.synthesis_language(data['language'], text)
-        if language:
-            raw = lanying_voice_signature.sign_mp3(raw, app, language, MAX_MEDIA_BYTES)
+        language = lanying_voice_signature.synthesis_language(data['language'], text) or 'auto'
+        raw = lanying_voice_signature.sign_mp3(raw, app, language, text, MAX_MEDIA_BYTES)
         log_ai_io('model_output', **trace, mime_type='audio/mpeg', size_bytes=len(raw))
         ai.add_message_statistic(app, config, preset, {'result': 'ok'}, model_config, usage_metadata=metadata)
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:

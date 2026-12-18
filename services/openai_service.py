@@ -283,7 +283,7 @@ def preprocess_openclaw_group_message(msg):
     if not isinstance(msg, dict):
         return '', False
     content = msg.get('content', '')
-    if not isinstance(content, str):
+    if msg.get('ctype') != 'TEXT' or not isinstance(content, str):
         return content, False
     msg_config = lanying_utils.safe_json_loads(msg.get('config'), {})
     to_user_nickname = ''
@@ -305,7 +305,7 @@ def preprocess_openclaw_direct_message(msg):
     if not isinstance(msg, dict):
         return '', False
     content = msg.get('content', '')
-    if not isinstance(content, str):
+    if msg.get('ctype') != 'TEXT' or not isinstance(content, str):
         return content, False
     cleaned_content = content.strip()
     return cleaned_content, cleaned_content.startswith('/')
@@ -1338,9 +1338,10 @@ def route_group_openclaw_context(config, msg, chatbot_user_id, mention_all):
         targets = list_group_openclaw_router_context_targets(config, msg)
     if len(targets) > 0:
         content, _ = preprocess_openclaw_group_message(msg)
+        if msg.get('ctype') == 'AUDIO' and isinstance(content, str) and content:
+            content, _ = format_content_and_metadata(content, make_metadata_for_audio())
         if content != msg.get('content', ''):
-            msg = copy.deepcopy(msg)
-            msg['content'] = content
+            msg = dict(msg, content=content)
         delivered_target_count = 0
         skipped_self_target_count = 0
         for target in targets:
@@ -2051,7 +2052,8 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
         else:
             content, openclaw_direct_command = preprocess_openclaw_direct_message(msg)
         msg['content'] = content
-        logging.info(f"preprocess_openclaw_message | msg_type:{msg_type}, content:{content}, openclaw_direct_command:{openclaw_direct_command}")
+        logging.info("preprocess_openclaw_message | msg_id:%s openclaw_direct_command:%s",
+                     msg.get('msgId'), openclaw_direct_command)
     if 'ai_generate' in lcExt and lcExt['ai_generate'] == False and not openclaw_direct_command:
         if msg_type == 'CHAT':
             history['user'] = content
@@ -2061,7 +2063,7 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
             add_user_history_metadata(history, make_metadata_from_msg(msg), make_metadata_for_text())
             addHistory(redis, historyListKey, history)
         return ''
-    if (content == '/reset_prompt' or content == "/reset") and not openclaw_direct_command:
+    if ctype == 'TEXT' and content in ('/reset_prompt', '/reset') and not openclaw_direct_command:
         if msg_type == 'CHAT':
             removeAllHistory(redis, historyListKey)
         del_preset_name(redis, fromUserId, toUserId)
@@ -2300,6 +2302,9 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
     oper_msg_config = prompt.oper_msg_config
     if 'openclaw_node_info' in config:
         openclaw_node_info = config['openclaw_node_info']
+        # The plugin parses JSON before checking commands. Mark every transcript on the forwarded copy.
+        if ctype == 'AUDIO' and isinstance(content, str) and content:
+            msg = dict(msg, content=ask_message_content)
         router_type = 'router_request'
         is_cold_start = False
         if msg_type == 'GROUPCHAT':
@@ -5441,12 +5446,12 @@ def maybe_transcription_audio_msg(config, msg):
                                 }]
                     else:
                         res = speech_to_text(config, audio_filename, app_id=app_id)
-                        logging.info(f"speech_to_text | result: {res}")
+                        logging.info("speech_to_text | result: %s", res['result'])
                         if res['result'] == 'ok':
                             audio_text = res['data']['text']
-                            logging.info(f"mark audio msg text: msg:{msg}, audio_text:{audio_text}")
                             msg['content'] = audio_text
-                            executor.submit(add_audio_msg_text, config, msg)
+                            # Routing may rewrite both the body and recipient after this dispatch.
+                            executor.submit(add_audio_msg_text, config, copy.deepcopy(msg))
 
 def is_model_support_audio(app_id, config):
     chatbot = config.get('chatbot', {})
@@ -5463,7 +5468,7 @@ def is_model_support_audio(app_id, config):
 
 def speech_to_text(config, audio_filename, app_id=None):
     from lanying_message_assist import LANGUAGES
-    from lanying_voice_signature import verified_language
+    from lanying_voice_signature import verified_voice
 
     try:
         headers = {
@@ -5477,7 +5482,19 @@ def speech_to_text(config, audio_filename, app_id=None):
             headers['message-quota-trace-id'] = config['message_quota_trace_id']
         url = global_lanying_connector_server + '/v1/audio/transcriptions'
         with open(audio_filename, 'rb') as audio_file:
-            language = verified_language(audio_file, app_id, LANGUAGES)
+            language, original = verified_voice(audio_file, app_id, LANGUAGES)
+            if original is not None:
+                # Local restoration skips the paid ASR endpoint, but not service eligibility.
+                import lanying_stripe_entitlements
+                for check in (check_message_deduct_failed, check_product_id):
+                    status = check(app_id, config)
+                    if status['result'] == 'error':
+                        return status
+                if lanying_stripe_entitlements.paused(config):
+                    return {'result': 'error', 'code': 'service_is_expired'}
+                log_ai_io('voice_transcript_restored', app_id=app_id, message_id=config.get('msg_id'),
+                          source_language=language)
+                return {'result': 'ok', 'data': {'text': original}}
             if language:
                 data['language'] = language
             files = {'file': ('audio.mp3', audio_file)}
