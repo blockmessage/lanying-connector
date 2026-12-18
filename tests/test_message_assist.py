@@ -907,6 +907,47 @@ class MessageAssistTest(unittest.TestCase):
                 self.assertIn('简短、自然地补充或跟进', system['content'])
                 self.assertNotIn('最新消息来自 self', assist.prompt(data, '48')[0]['content'])
 
+    def test_reply_prompt_keeps_the_requester_perspective_for_a_statement(self):
+        sent = ['你好', 'hello', 'Anybody here？', "I'd like to know about yourbservices"]
+        data = {'tool': 'reply', 'target_language': 'zh-CN', 'context': [
+            {'sender_id': '32', 'type': 'image', 'text': '一张产品宣传海报'},
+            {'sender_id': '32', 'type': 'rtc', 'body_unparsed': True},
+            *[{'sender_id': '16', 'type': 'text', 'text': text} for text in sent],
+        ]}
+        for user, speaker in [('16', 'self'), ('32', 'participant_1')]:
+            with self.subTest(user=user):
+                system, content = assist.prompt(data, user)
+                tail = json.loads(content['content'])['context'][-len(sent):]
+                self.assertEqual([(speaker, text) for text in sent], [(m['speaker'], m['text']) for m in tail])
+                rules = system['content']
+                self.assertIn('speaker=self 是你已发出的消息', rules)
+                self.assertNotIn(sent[-1], rules)
+                if speaker == 'self':
+                    self.assertIn('即使是陈述句，跟进时也要保留请求方的立场', rules)
+                    self.assertIn('延续 self 已表达的意图，用户未指定语气时沿用原有语气', rules)
+                    self.assertIn('不要擅自增加新的需求、话题或承诺', rules)
+                    self.assertIn('避免重复提问或过度催促', rules)
+                    self.assertNotIn('请对方发份介绍', rules)
+                else:
+                    self.assertNotIn('保留请求方的立场', rules)
+                    self.assertNotIn('避免重复提问或过度催促', rules)
+
+    def test_reply_prompt_allows_answering_a_request_after_asking_one(self):
+        data = {'tool': 'reply', 'target_language': 'zh-CN', 'context': [
+            {'sender_id': '32', 'type': 'text', 'text': '可以介绍一下你们提供的服务吗？'},
+            {'sender_id': '16', 'type': 'text', 'text': '我也想了解一下你们的服务。'},
+        ]}
+        for instruction in (None, '先介绍一下我们提供的翻译和配音服务。'):
+            with self.subTest(instruction=instruction):
+                request = dict(data, instruction=instruction) if instruction else data
+                system, content = assist.prompt(request, '16')
+                self.assertEqual(json.loads(content['content']).get('instruction'), instruction)
+                rules = system['content']
+                self.assertIn('用户指定了回复内容或仍有待答问题时，按上述优先级以 self 的身份回应', rules)
+                self.assertIn('仅在没有待答问题且用户未指定回复内容时，才顺着自己的话简短、自然地补充或跟进。'
+                              '此时若 self 在询问或表达需求，即使是陈述句，跟进时也要保留请求方的立场', rules)
+                self.assertNotIn('不能反过来向对方介绍服务', rules)
+
     def test_reply_prompt_keeps_group_speakers_and_message_order(self):
         data = {'tool': 'reply', 'target_language': 'zh-CN', 'context': [
             {'message_id': '101', 'sender_id': '16', 'type': 'text', 'text': '什么时候发货？'},
