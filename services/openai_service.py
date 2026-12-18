@@ -5440,7 +5440,7 @@ def maybe_transcription_audio_msg(config, msg):
                                     }
                                 }]
                     else:
-                        res = speech_to_text(config, audio_filename)
+                        res = speech_to_text(config, audio_filename, app_id=app_id)
                         logging.info(f"speech_to_text | result: {res}")
                         if res['result'] == 'ok':
                             audio_text = res['data']['text']
@@ -5461,7 +5461,10 @@ def is_model_support_audio(app_id, config):
                 return True
     return False
 
-def speech_to_text(config, audio_filename):
+def speech_to_text(config, audio_filename, app_id=None):
+    from lanying_message_assist import LANGUAGES
+    from lanying_voice_signature import verified_language
+
     try:
         headers = {
             "Authorization": f"Bearer {config['access_token']}"
@@ -5474,6 +5477,9 @@ def speech_to_text(config, audio_filename):
             headers['message-quota-trace-id'] = config['message_quota_trace_id']
         url = global_lanying_connector_server + '/v1/audio/transcriptions'
         with open(audio_filename, 'rb') as audio_file:
+            language = verified_language(audio_file, app_id, LANGUAGES)
+            if language:
+                data['language'] = language
             files = {'file': ('audio.mp3', audio_file)}
             response = requests.post(url, headers=headers, data=data, files=files)
         if response.status_code != 200:

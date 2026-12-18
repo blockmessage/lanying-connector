@@ -22,6 +22,7 @@ from redis.exceptions import RedisError, WatchError
 import lanying_openai_compat
 import lanying_redis
 import lanying_token_budget
+import lanying_voice_signature
 from lanying_logging import log_ai_io, log_model_error, log_assist_chat_input, omit_model_log_content
 
 PROMPT_VERSION = 'message-assist-v7'
@@ -56,7 +57,6 @@ MODELS = {
 VISION_HANDLERS = frozenset({'openai', 'azure', 'aliyun', 'volcengine', 'moonshot',
                             'zhipuai', 'siliconflow', 'deepseek', 'wanjie'})
 VOICE = os.getenv('LANYING_AI_ASSIST_VOICE', 'alloy')
-SHORT_SPEECH_PREFIX = '[pause]\n'
 OPENAI_TTS_VOICES = ('alloy', 'ash', 'coral', 'echo', 'fable', 'onyx', 'nova', 'sage', 'shimmer')
 SYNTHESIS_VOICES = {
     ('openai', 'tts-1'): OPENAI_TTS_VOICES,
@@ -665,6 +665,9 @@ def execute(data, expected_version=None, user_monthly_quota=None):
 
     if tool == 'transcribe':
         raw, _ = decode_media(data, 'audio')
+        source = data.get('source_language', 'auto')
+        language = (lanying_voice_signature.verified_language(io.BytesIO(raw), app, LANGUAGES)
+                    if source == 'auto' else source.split('-')[0])
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:
             path = os.path.join(folder, 'input.audio')
             with open(path, 'wb') as f: f.write(raw)
@@ -694,7 +697,8 @@ def execute(data, expected_version=None, user_monthly_quota=None):
             config['speech_to_text_duration'] = seconds
             auth = authorize()
             preset = {'model': model, 'response_format': 'verbose_json'}
-            if data.get('source_language', 'auto') != 'auto': preset['language'] = data['source_language'].split('-')[0]
+            if language:
+                preset['language'] = language
             log_ai_io('model_input', **trace, source_language=preset.get('language'), duration_seconds=seconds)
             with open(normalized, 'rb') as f:
                 response = json.loads(audio_request(auth, 'transcriptions', remaining(deadline), trace=trace, data=preset,
@@ -717,10 +721,13 @@ def execute(data, expected_version=None, user_monthly_quota=None):
         speech = preset
         text = preset['input']
         if (model in ('tts-1', 'tts-1-hd') and len(text) <= 30
-                and not text.startswith((SHORT_SPEECH_PREFIX, '[pause]\r\n'))):
-            speech = dict(preset, input=SHORT_SPEECH_PREFIX + text)
+                and not text.startswith(lanying_voice_signature.SHORT_SPEECH_PREFIXES)):
+            speech = dict(preset, input=lanying_voice_signature.SHORT_SPEECH_PREFIXES[0] + text)
         log_ai_io('model_input', **trace, text=speech['input'], voice=speech['voice'], language=data['language'])
         raw = audio_request(auth, 'speech', remaining(deadline), trace=trace, json=speech)
+        language = lanying_voice_signature.synthesis_language(data['language'], text)
+        if language:
+            raw = lanying_voice_signature.sign_mp3(raw, app, language, MAX_MEDIA_BYTES)
         log_ai_io('model_output', **trace, mime_type='audio/mpeg', size_bytes=len(raw))
         ai.add_message_statistic(app, config, preset, {'result': 'ok'}, model_config, usage_metadata=metadata)
         with tempfile.TemporaryDirectory(prefix='message-assist-') as folder:

@@ -2559,6 +2559,33 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                         statistics.assert_not_called()
                         usage_log.assert_not_called()
 
+    def test_chatbot_uses_only_verified_voice_language_and_uploads_complete_mp3(self):
+        import lanying_voice_signature as voice
+        m = importlib.import_module('openai_service')
+        config = {'access_token': 'offline', 'audio_to_text_model': 'whisper-1'}
+        with mock.patch.dict(m.os.environ, {'LANYING_AI_VOICE_SIGNING_KEY': 'a' * 32}), \
+             mock.patch.object(m, 'is_model_support_audio', return_value=False), \
+             mock.patch.object(m, 'is_chatbot_audio_to_text_on', return_value=True), \
+             mock.patch.object(m.lanying_utils, 'safe_json_loads', return_value={'url': 'https://example.org/audio.mp3'}), \
+             mock.patch.object(m.lanying_utils, 'is_lanying_url', return_value=True, create=True), \
+             mock.patch.object(m.lanying_im_api, 'download_url', return_value={'result': 'ok'}, create=True), \
+             mock.patch.object(m.requests, 'post') as post, mock.patch.object(m, 'executor'):
+            raw = b'\xff\xf3\x84\xc4' + bytes(188)
+            signed = voice.sign_mp3(raw, 'app', 'zh', 4096)
+            for app, audio, language in (('app', signed, 'zh'), ('other', signed, None),
+                                         ('app', signed + b'!', None), ('app', raw, None)):
+                uploaded = []
+                def send(url, *, data, headers, files):
+                    uploaded.append((data.get('language'), files['file'][1].read()))
+                    return mock.Mock(status_code=200, json=lambda: {'text': 'ok'})
+
+                post.side_effect = send
+                with self.subTest(app=app, language=language), mock.patch.object(m, 'open', return_value=BytesIO(audio), create=True):
+                    msg = {'appId': app, 'ctype': 'AUDIO', 'from': {'uid': 16}}
+                    m.maybe_transcription_audio_msg(config, msg)
+                    self.assertEqual([(language, audio)], uploaded)
+                    self.assertEqual('ok', msg['content'])
+
     def test_speech_to_text_checks_json_before_reporting_success(self):
         m = importlib.import_module('openai_service')
         error = {'code': 500, 'message': 'Internal Server Error', 'type': 'internal_server_error'}
