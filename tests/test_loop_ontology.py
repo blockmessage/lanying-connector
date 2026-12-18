@@ -1,3 +1,4 @@
+import base64
 import json
 import tempfile
 import unittest
@@ -116,6 +117,72 @@ class LoopOntologyTest(unittest.TestCase):
         self.snapshot = json.loads(initial)
         self.assertIn('团队版月付 399 元', self.load())
 
+    def test_large_index_and_summary_use_tree_blobs_without_changing_the_prompt(self):
+        self.set_offer('299 元/月')
+        expected = self.load()
+        self.snapshot['ontology_source'].pop('commit')
+        self.head = 'c' * 40
+        mib = 1024 * 1024
+        self.data[ontology.INDEX] = self.data[ontology.INDEX].ljust(mib + 1)
+        summary = 'zh-hans/SUMMARY.md'
+        self.data[summary] += '<!--' + 'x' * (4 * mib - len(self.data[summary].encode()) - 7) + '-->'
+        blobs = {blob_sha(self.data[path].encode()): self.data[path].encode()
+                 for path in (ontology.INDEX, summary)}
+
+        def request(method, path, **options):
+            if path.startswith('git/blobs/'):
+                data = blobs[path.split('/')[-1]]
+                return {'encoding': 'base64', 'content': base64.encodebytes(data).decode()}
+            return self.request(method, path, **options)
+
+        self.repo.request.side_effect = request
+        self.assertEqual(expected, self.load())
+        self.head = 'b' * 40  # Later slices must still read the first large release.
+        self.repo.read.reset_mock()
+        self.repo.request.reset_mock()
+        self.assertEqual(expected, self.load())
+        self.assertEqual(['git/trees/' + 'c' * 40] + ['git/blobs/' + sha for sha in blobs],
+                         [c.args[1] for c in self.repo.request.call_args_list])
+        self.assertEqual(['.ignore', '.gitignore', '.bookignore'],
+                         [c.args[0] for c in self.repo.read.call_args_list])
+
+    def test_ontology_size_limits_are_applied_before_downloading(self):
+        mib = 1024 * 1024
+        self.data[ontology.INDEX] = self.data[ontology.INDEX].ljust(mib)
+        self.load()
+        self.repo.read.assert_any_call(ontology.INDEX, self.head)
+        tree = self.request('GET', 'git/trees/' + self.head)['tree']
+        for path, size, mode in ((ontology.INDEX, 4 * mib + 1, '100644'),
+                                 ('zh-hans/SUMMARY.md', 4 * mib + 1, '100644'),
+                                 ('.bookignore', mib + 1, '100644'),
+                                 (ontology.INDEX, mib + 1, '120000')):
+            with self.subTest(path=path, mode=mode):
+                entries = [e for e in tree if e['path'] != path]
+                entries.append(dict(path=path, mode=mode, size=size, sha='d' * 40))
+                self.repo.request.return_value = {'tree': entries}
+                self.repo.request.side_effect = None
+                self.repo.read.reset_mock()
+                self.repo.request.reset_mock()
+                with self.assertRaises(ValueError):
+                    self.load()
+                self.assertNotIn(path, [c.args[0] for c in self.repo.read.call_args_list])
+                self.assertEqual(1, self.repo.request.call_count)
+
+    def test_large_blob_must_match_pinned_sha_and_size(self):
+        data = self.data[ontology.INDEX].ljust(1024 * 1024 + 1).encode()
+        self.data[ontology.INDEX] = data.decode()
+        tree = self.request('GET', 'git/trees/' + self.head)
+        entry = next(e for e in tree['tree'] if e['path'] == ontology.INDEX)
+        self.snapshot['ontology_source']['commit'] = self.head
+        for change in ({'size': len(data) + 1}, {'sha': 'd' * 40}):
+            with self.subTest(change=change):
+                bad_tree = {'tree': [dict(entry, **change)]}
+                blob = {'encoding': 'base64', 'content': base64.b64encode(data).decode()}
+                self.repo.request.side_effect = [bad_tree, blob]
+                with self.assertRaisesRegex(ValueError, 'pinned tree'):
+                    self.load()
+        self.repo.read.assert_not_called()
+
     def test_generation_uses_release_language_and_keeps_article_format(self):
         grow = self.grow
         self.set_offer('299 元/月')
@@ -177,7 +244,7 @@ class LoopOntologyTest(unittest.TestCase):
         grow.parse_file_keywords = Mock(return_value=[])
         grow.enqueue_task_run_publication = Mock()
         self.run['material_input_snapshot'] = json.dumps(self.snapshot)
-        for raw in ('{', '{}', '[]', '[{"id":"team"}]', '{"team":{"pages":{}}}',
+        for raw in (' ' * (4 * 1024 * 1024 + 1), '{', '{}', '[]', '[{"id":"team"}]', '{"team":{"pages":{}}}',
                     '{"entities":{}}', '{"entities":{"team":42}}', '{"entities":{"team":{"pages":{}}}}',
                     '{"entities": [], "entities": []}', '{"entities": [42]}',
                     '\ufeff{"entities":[]}', '{"entities":[], "score":NaN}',

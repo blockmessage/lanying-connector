@@ -1,13 +1,18 @@
 """Read public Seenical facts from one release commit. No repository writes."""
+import base64
 import json
 import logging
+import re
 import subprocess
 from urllib.parse import quote
 
 import lanying_site_languages as languages
+from lanying_workspace_github import blob_sha
 
 
 INDEX = '_ontology/index.json'
+CONTENTS_LIMIT = 1024 * 1024
+INDEX_AND_SUMMARY_LIMIT = 4 * CONTENTS_LIMIT
 SECTIONS = {
     'wiki': '说明产品定义、能力和适用边界，区分现状与规划。',
     'compare': '按同一版本与口径比较差异、代价及适用条件。',
@@ -87,14 +92,28 @@ def build_prompt(repo, commit, files, language, summary_type, section):
         raise ValueError('Incomplete site tree')
     tree = {entry['path']: entry for entry in files['tree']}
 
-    def check_file(path):
+    def check_file(path, limit=CONTENTS_LIMIT):
         entry = tree[path]
-        if entry['mode'] not in ('100644', '100755') or not 0 <= entry['size'] <= 1024 * 1024:
-            raise ValueError('Not a regular site file')
+        if entry['mode'] not in ('100644', '100755') or not 0 <= entry['size'] <= limit:
+            raise ValueError('Invalid site file or size')
+        return entry
 
     def read(path):
-        check_file(path)
-        return repo.read(path, commit)
+        entry = check_file(path, INDEX_AND_SUMMARY_LIMIT)
+        if entry['size'] <= CONTENTS_LIMIT:
+            return repo.read(path, commit)
+
+        # GitHub Contents omits inline data above 1 MiB. Use the pinned tree's blob.
+        sha = entry['sha']
+        if not re.fullmatch(r'[0-9a-f]{40}', sha):
+            raise ValueError('Invalid site blob SHA')
+        blob = repo.request('GET', 'git/blobs/' + sha)
+        if blob['encoding'] != 'base64' or not isinstance(blob['content'], str):
+            raise ValueError('Invalid site blob encoding')
+        data = base64.b64decode(''.join(blob['content'].split()), validate=True)
+        if len(data) != entry['size'] or blob_sha(data) != sha:
+            raise ValueError('Site blob does not match the pinned tree')
+        return data
 
     index = json.loads(read(INDEX).decode('utf-8'), object_pairs_hook=unique_fields, parse_constant=reject_constant)
     entries = list(entities_for(index, language))
