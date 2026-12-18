@@ -227,8 +227,8 @@ def configure_task():
         'auto_deploy', 'site_id_list', 'target_dir', 'target_summary_dir',
         'commit_type', 'embedding_condition'
     }
-    guards = {key: data.pop(key) for key in ('expected_article_prompt', 'expected_keywords', 'expected_publication')
-              if key in data}
+    guard_fields = ('expected_article_prompt', 'expected_keywords', 'expected_publication', 'expected_plan_revision')
+    guards = {key: data.pop(key) for key in guard_fields if key in data}
     if (not legacy_required.issubset(data) or 'reference_document_ids' in data
             or guards or 'conversation_language' in data or 'publish_language' in data):
         changes = {key: value for key, value in data.items() if key not in ('app_id', 'task_id')}
@@ -318,8 +318,10 @@ def run_task():
     data = json.loads(text)
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
-    result = lanying_grow_ai.run_task(app_id, task_id, adopt_seenical=data.get('site_template') == 'seenical',
-                                      expected_run_revision=data.get('expected_run_revision'))
+    result = lanying_grow_ai.run_task(
+        app_id, task_id, adopt_seenical=data.get('site_template') == 'seenical',
+        expected_run_revision=data.get('expected_run_revision'),
+        expected_reference_document_ids=data.get('expected_reference_document_ids'))
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -336,7 +338,12 @@ def set_task_schedule():
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
     schedule = str(data['schedule'])
-    result = lanying_grow_ai.set_task_schedule(app_id, task_id, schedule, adopt_seenical=data.get('site_template') == 'seenical')
+    revision = data.get('expected_revision')
+    if 'expected_revision' in data and (schedule != 'on' or type(revision) is not int or revision < 0):
+        return make_response({'code': 400, 'message': 'Invalid resume revision.'})
+    result = lanying_grow_ai.set_task_schedule(
+        app_id, task_id, schedule, adopt_seenical=data.get('site_template') == 'seenical',
+        expected_revision=revision)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:

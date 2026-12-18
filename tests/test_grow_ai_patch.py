@@ -2606,7 +2606,8 @@ class GrowAIPatchTest(unittest.TestCase):
                 materials.set_references.reset_mock()
                 events.clear()
                 current['auto_deploy'] = enabled
-                result = self.module.run_task('app', 'task', adopt_seenical=source)
+                result = self.module.run_task('app', 'task', adopt_seenical=source,
+                                              expected_reference_document_ids=['1-1'] if source else None)
                 self.assertEqual(result['result'], 'ok')
                 fields = redis.hmset.call_args_list[0].args[1]
                 self.assertEqual(expected, json.loads(fields['auto_upgrade_site_ids']))
@@ -2670,6 +2671,40 @@ class GrowAIPatchTest(unittest.TestCase):
             self.assertEqual('/wiki', fields['target_dir'])
             self.assertFalse({'expected_publication', 'auto_deploy', 'site_id_list', 'keywords'} & fields.keys())
 
+    def test_language_edit_checks_revision_even_when_effective_language_matches(self):
+        current = dict(task(5), publish_language='auto')
+        original = dict(auto_deploy='off', site_id_list=[], target_dir='/articles', publish_language='zh-hans')
+        redis = mock.MagicMock()
+        with mock.patch.object(self.module, 'get_task', return_value=current), \
+                mock.patch.object(self.module, 'validate_task_chatbot', return_value={'result': 'ok'}), \
+                mock.patch.object(self.module.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(self.module.lanying_redis, 'redis_hgetall', create=True, return_value=dict(current, create_time='1')):
+            for field in ('article_language', 'publish_language'):
+                stale = self.module.patch_task('app', 'task', {field: 'en'}, expected_publication=dict(original, revision=4))
+                self.assertEqual(self.module.PUBLICATION_CONFLICT, stale['message'])
+            redis.pipeline.assert_not_called()
+            for guard in (dict(original, revision=5), original):
+                result = self.module.patch_task('app', 'task', {'article_language': 'en'}, expected_publication=guard)
+                self.assertEqual('ok', result['result'])
+
+    def test_approved_plan_patch_checks_both_preview_and_write_revision(self):
+        current = dict(task(5), cycle_type='none', cycle_interval=3600)
+        redis = FakeRedis(6)
+        with mock.patch.object(self.module, "get_task", return_value=current), mock.patch.object(
+                self.module, "validate_task_chatbot", return_value={"result": "ok"}), mock.patch.object(
+                self.module.lanying_redis, "get_redis_connection", return_value=redis), mock.patch.object(
+                self.module, "lanying_schedule") as scheduler:
+            for changes in ({"cycle_type": "cycle"}, {"article_language": "en"}, {"target_dir": "/wiki"}):
+                for revision in (4, 5):
+                    result = self.module.patch_task("app", "task", changes, expected_plan_revision=revision)
+                    self.assertEqual(self.module.PUBLICATION_CONFLICT, result["message"])
+            self.assertFalse(redis.hmset_calls)
+            scheduler.create_schedule.assert_not_called()
+            redis.pipeline_value.revision = 5
+            result = self.module.patch_task("app", "task", {"name": "New"}, expected_plan_revision=5)
+            self.assertEqual("ok", result["result"])
+            self.assertEqual(6, result["data"]["revision"])
+
     def test_cycle_start_checks_revision_before_creating_a_timer(self):
         current = dict(task(5), cycle_type='none', cycle_interval=3600, schedule='on')
         original = dict(auto_deploy='off', site_id_list=[], target_dir='/articles', publish_language='zh-hans')
@@ -2712,6 +2747,16 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(self.module, 'generate_task_run_id') as create:
             result = self.module.run_task('app', 'task', expected_run_revision=4)
             self.assertIn('Loop changed before run', result['message'])
+            create.assert_not_called()
+
+    def test_run_rejects_changed_session_materials_before_creating_batch(self):
+        with mock.patch.object(self.module, 'get_task') as read, \
+                mock.patch.object(self.module, 'generate_task_run_id') as create:
+            for approved, actual in [([], ['1-1']), (['1-1'], []), (['1-1'], ['1-2'])]:
+                read.return_value = dict(task(revision=4), reference_document_ids=actual)
+                result = self.module.run_task('app', 'task', expected_run_revision=4,
+                                              expected_reference_document_ids=approved)
+                self.assertIn('Loop changed before run', result['message'])
             create.assert_not_called()
 
     def test_title_pool_checks_original_and_watched_values_before_saving(self):

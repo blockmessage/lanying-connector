@@ -21,6 +21,37 @@ class GrowAIPreviewTest(unittest.TestCase):
         app.register_blueprint(grow_ai_service.bp)
         return app
 
+    def test_resume_checks_both_reviewed_and_watched_revisions(self):
+        client = self.create_grow_ai_app().test_client()
+        path = '/service/grow_ai/set_task_schedule'
+        params = dict(app_id='app', task_id='task', schedule='on', site_template='seenical')
+        current = dict(schedule='off', revision=0)
+        redis = MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        with patch.object(grow_ai_service, 'check_access_token_valid', return_value=True), \
+                patch.object(lanying_grow_ai, 'get_task', return_value=current), \
+                patch.object(lanying_grow_ai, '_save_task_revision'), \
+                patch.object(lanying_grow_ai.lanying_redis, 'get_redis_connection', return_value=redis):
+            def resume(**extra):
+                return client.post(path, json={**params, **extra}).get_json()['code']
+
+            for invalid in (None, False, -1, '0'):
+                self.assertEqual(400, resume(expected_revision=invalid))
+            current['revision'] = 1
+            self.assertEqual(400, resume(expected_revision=0))
+            redis.pipeline.assert_not_called()
+            current['revision'] = 0
+            pipe.hget.return_value = '1'
+            self.assertEqual(400, resume(expected_revision=0))
+            pipe.hmset.assert_not_called()
+            pipe.hget.return_value = '0'
+            self.assertEqual(200, resume(expected_revision=0))
+            self.assertEqual('seenical', pipe.hmset.call_args.args[1]['schedule_template'])
+            self.assertEqual(200, resume())
+            current['schedule'] = 'on'
+            self.assertEqual(200, resume(schedule='off'))
+            self.assertEqual(3, pipe.execute.call_count)
+
     def test_deployment_status_is_read_only_and_uncached(self):
         client = self.create_grow_ai_app().test_client()
         path = '/grow_ai/deployment_status/' + 'a' * 32
@@ -277,6 +308,26 @@ class GrowAIPreviewTest(unittest.TestCase):
                         self.assertEqual(override['baidu_token'], fields['baidu_token'])
                     else:
                         self.assertNotIn('baidu_token', fields)
+
+    def test_immediate_run_forwards_empty_material_selection(self):
+        payload = {'app_id': 'app', 'task_id': 'task', 'site_template': 'seenical',
+                   'expected_run_revision': 0, 'expected_reference_document_ids': []}
+        with Flask(__name__).test_request_context(json=payload), patch.object(
+                grow_ai_service, 'check_access_token_valid', return_value=True), patch.object(
+                lanying_grow_ai, 'run_task', return_value={'result': 'ok', 'data': {}}) as run:
+            self.assertEqual(200, grow_ai_service.run_task().get_json()['code'])
+            run.assert_called_once_with('app', 'task', adopt_seenical=True, expected_run_revision=0,
+                                        expected_reference_document_ids=[])
+
+    def test_approved_card_version_is_not_a_task_setting(self):
+        payload = {'app_id': 'app', 'task_id': 'task', 'site_template': 'seenical',
+                   'cycle_type': 'cycle', 'expected_plan_revision': 0}
+        with Flask(__name__).test_request_context(json=payload), patch.object(
+                grow_ai_service, 'check_access_token_valid', return_value=True), patch.object(
+                lanying_grow_ai, 'patch_task', return_value={'result': 'ok', 'data': {}}) as save:
+            self.assertEqual(200, grow_ai_service.configure_task().get_json()['code'])
+            save.assert_called_once_with('app', 'task', {'cycle_type': 'cycle'},
+                                         adopt_seenical=True, expected_plan_revision=0)
 
     def test_configure_title_guard_is_not_a_task_setting(self):
         app = Flask(__name__)
