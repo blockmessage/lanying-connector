@@ -1750,8 +1750,10 @@ def check_loop_publication(target, site, task, queued_site_id):
 
 def ontology_failure(app_id, run_id, error):
     logging.warning('LOOP ontology read failed | app_id:%s run:%s reason:%s', app_id, run_id, type(error).__name__)
-    return {'result': 'error', 'retry': False,
-            'message': 'Check the LOOP site, ontology index and published sources before starting a new run.'}
+    message = 'Check the LOOP site, ontology index and published sources before starting a new run.'
+    if isinstance(error, ontology.SiteFileTooLarge):
+        message = str(error)
+    return {'result': 'error', 'retry': False, 'message': message}
 
 
 def load_loop_facts(app_id, task, run, snapshot):

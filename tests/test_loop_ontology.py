@@ -163,8 +163,14 @@ class LoopOntologyTest(unittest.TestCase):
                 self.repo.request.side_effect = None
                 self.repo.read.reset_mock()
                 self.repo.request.reset_mock()
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError) as raised:
                     self.load()
+                failure = self.grow.ontology_failure('app', 'run', raised.exception)
+                if mode == '100644':
+                    self.assertIn(path.rsplit('/', 1)[-1], failure['message'])
+                    self.assertIn('1 MiB' if path == '.bookignore' else '4 MiB', failure['message'])
+                else:
+                    self.assertNotIn('MiB', failure['message'])
                 self.assertNotIn(path, [c.args[0] for c in self.repo.read.call_args_list])
                 self.assertEqual(1, self.repo.request.call_count)
 
@@ -254,6 +260,11 @@ class LoopOntologyTest(unittest.TestCase):
             result = grow.do_run_task_internal('app', 'run', False)
             self.assertEqual('error', result['result'])
             self.assertFalse(result['retry'])
+            if len(raw) > 4 * 1024 * 1024:
+                self.assertIn('_ontology/index.json', result['message'])
+                self.assertIn('4 MiB', result['message'])
+            else:
+                self.assertIn('Check the LOOP site', result['message'])
         self.run.update(start_from=5, article_count=6, cycle_type='cycle')
         grow.make_task_run_result_zip_file = Mock(return_value={'result': 'ok'})
         result = grow.do_run_task_internal('app', 'run', False)

@@ -26,6 +26,10 @@ SECTIONS = {
 READ_ERRORS = (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError, RecursionError)
 
 
+class SiteFileTooLarge(ValueError):
+    """A size warning safe to show in LOOP run history."""
+
+
 def files_at(repo, commit):
     return repo.request('GET', 'git/trees/' + commit, params={'recursive': '1'})
 
@@ -94,8 +98,12 @@ def build_prompt(repo, commit, files, language, summary_type, section):
 
     def check_file(path, limit=CONTENTS_LIMIT):
         entry = tree[path]
-        if entry['mode'] not in ('100644', '100755') or not 0 <= entry['size'] <= limit:
+        if entry['mode'] not in ('100644', '100755') or entry['size'] < 0:
             raise ValueError('Invalid site file or size')
+        if entry['size'] > limit:
+            name = path if path == INDEX else path.rsplit('/', 1)[-1]
+            raise SiteFileTooLarge(
+                f'{name} exceeds the {limit // (1024 * 1024)} MiB limit. Reduce its size before starting a new LOOP run.')
         return entry
 
     def read(path):
