@@ -1198,6 +1198,20 @@ class GrowAIPatchTest(unittest.TestCase):
                                                   'news', 'news', 'en', 5), [])
         self.assertEqual(summary.to_markdown(), source)
 
+    def test_editor_and_public_lookup_agree_on_gitbook_list_markers_and_titles(self):
+        text = ('+ [套餐](articles/plan.md)｜[价格](other.md)\n'
+                '1. [FAQ](articles/faq.md#intro)（推荐）\n'
+                '* [Price](articles/price.md "What\'s new") <!-- pinned -->\n'
+                "2. [About](<articles/about.md> 'Say \"Hi\"')\n"
+                r'* [Intro [v2]](articles/intro.md "Say \"Hello\"")' '\n'
+                r"1. [News](articles/news.md 'What\'s new') **new** [More](other.md)" '\n')
+        summary = self.module.GitBookSummary(text)
+        links = {'articles/' + name + '.md' for name in ('plan', 'faq', 'price', 'about', 'intro', 'news')}
+        self.assertEqual(links, summary.listed_articles)
+        self.assertEqual(links, self.module.GitBookSummary(text, public_only=True).listed_articles)
+        self.assertEqual([], summary.publish_articles([dict(link=p) for p in links], 'news', 'news', 'en', 5))
+        self.assertEqual(text, summary.to_markdown())
+
     def test_partial_batch_requires_the_same_article_in_the_previous_submission(self):
         grow = self.module
         redis, repo = mock.Mock(), mock.Mock()
@@ -1472,7 +1486,8 @@ class GrowAIPatchTest(unittest.TestCase):
                 zipped.writestr('article.md', '# Article')
             repo.request.side_effect = None
             repo.request.return_value = {'type': 'file', 'sha': 'tip'}
-            original = b'# Summary\n* [Home](README.md)\n  * [Custom](articles/article.md#section)\n'
+            original = ('# Summary\n* [Home](README.md)\n'
+                        '  1. [Custom](articles/article.md#section "Say \\"Hi\\"")：推荐｜[More](other.md)\n').encode()
             summary_info = contents(original)
             github.reset_mock()
             self.assertEqual('ok', grow.do_deploy_task_run_internal('app', 'run', False)['result'])

@@ -7325,21 +7325,21 @@ class _SummaryHtmlBlock(HTMLParser):
 
 class GitBookSummary:
     """Edit the managed lists in place. Leave authored Markdown and labels intact."""
+
+    # GitBook uses the first direct link. Preserve the suffix (including its optional title).
+    LINK = re.compile(
+        r'([ \t]*)((?:[*+-]|\d+\.)[ \t]+\[((?:\\.|[^\[\]\\]|\[[^\[\]]*\](?!\())+)\]\(\s*)'
+        r"""(<[^<>]+>|[^()]+?)((?:[ \t]+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))?"""
+        r'\s*(?<!\\)\).*)')
+    # Only the editor accepts legacy nested labels and parenthesized destinations.
+    LEGACY_LINK = re.compile(r'([ \t]*)((?:[*+-]|\d+\.)\s*\[(.+)\]\(\s*)(.+?)(\s*\)\s*)')
+
     def __init__(self, summary_text: str, *, public_only=False):
         self.newline = '\r\n' if '\r\n' in summary_text else '\n'
         self.trailing = self.newline if summary_text.endswith('\n') else ''
         self.summary_list = []
         fence = ''
         comment = False
-        # Keep the existing editor permissive when round-tripping old sites.
-        if public_only:
-            # GitBook uses the first direct link. Do not scan the rest of a list item
-            # for another destination if the first link is unsupported.
-            link_pattern = re.compile(
-                r'([ \t]*)((?:[*+-]|\d+\.)[ \t]+\[((?:\\.|[^\\\]])+)\]\(\s*)'
-                r'(<[^<>]+>|[^()]+?)(\s*(?:["\x27][^"\x27]*["\x27])?\)\s*(?:\[.*)?)')
-        else:
-            link_pattern = re.compile(r'([ \t]*)([*-]\s*\[(.+)\]\(\s*)(.+?)(\s*\)\s*)')
         html_block = None
         max_indent = 3
         blank = False
@@ -7368,7 +7368,7 @@ class GitBookSummary:
                     if not stripped and blank:
                         max_indent = 3
                     blank = not stripped
-                row = self.parse_line(line, link_pattern)
+                row = self.parse_line(line, public_only)
                 if public_only and stripped:
                     # Four spaces at the root introduce code. Nested GitBook lists
                     # are allowed only under a preceding list item.
@@ -7384,10 +7384,12 @@ class GitBookSummary:
         self.listed_articles = {self.destination(row, article=True) for row in self.summary_list
                                 if row['type'] == 'link'}
 
-    def parse_line(self, line, link_pattern):
+    def parse_line(self, line, public_only):
         # Keep a trailing comment out of the destination, even if it contains links.
         body, marker, note = line.partition('<!--')
-        match = link_pattern.fullmatch(body)
+        match = self.LINK.fullmatch(body)
+        if not match and not public_only:
+            match = self.LEGACY_LINK.fullmatch(body)
         if match and (not marker or note.rstrip().endswith('-->')):
             space, prefix, title, link, suffix = match.groups()
             return dict(type='link', space=space, prefix=prefix, title=title, link=link, suffix=suffix + marker + note)
