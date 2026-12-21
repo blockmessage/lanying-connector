@@ -120,6 +120,8 @@ def format_log_value(value, max_chars=HTTP_LOG_MAX_CHARS):
 
 
 def _omitted_body_for_log(path):
+    if path.startswith('/grow_ai/mcp/') or path == '/service/grow_ai/site_mcp':
+        return {'_omitted': 'MCP query and evidence'}
     if path == '/v1/webpages/read':
         return {'_omitted': 'webpage URL and content'}
     if path in _GROW_AI_TASK_PATHS:

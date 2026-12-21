@@ -544,6 +544,31 @@ def download_task_run_result():
         resp = make_response({'code':200, 'data':result["data"]})
     return resp
 
+
+@bp.route("/service/grow_ai/site_mcp", methods=["POST"])
+def site_mcp():
+    if not check_access_token_valid():
+        abort(401)
+    import lanying_site_mcp as mcp
+    data = request.get_json()
+    app_id, site_id = str(data['app_id']), str(data['site_id'])
+    if not site_id.isascii() or not site_id.isdigit():
+        abort(400)
+    try:
+        site = mcp.Published(lanying_grow_ai, mcp.lanying_redis.get_redis_connection(), app_id, site_id)
+        result = site.configure(data)
+    except Exception as error:
+        logging.warning('Site MCP unavailable for %s/%s (%s)', app_id, site_id, type(error).__name__)
+        result = {'status': 'unavailable'}
+    return make_response({'code': 200, 'data': result})
+
+
+@bp.route("/grow_ai/mcp/<name>", methods=["POST"])
+def public_site_mcp(name):
+    import lanying_site_mcp as mcp
+    return mcp.endpoint(lanying_grow_ai, name)
+
+
 @bp.route("/grow_ai/site_build", methods=["POST"])
 def site_build():
     data = request.get_json(silent=True) or {}

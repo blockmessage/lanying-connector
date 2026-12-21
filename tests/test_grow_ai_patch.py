@@ -639,7 +639,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.requests, 'post', create=True, return_value=mock.Mock(status_code=204)), \
                 mock.patch.object(grow.site_languages, 'read_site_layout') as read, \
                 mock.patch.object(grow, 'reserve_site_deployment', return_value='existing') as save_code:
-            for layout, expected in (({'default_language': 'zh-hant'}, 'zh-hant'), (None, 'en')):
+            for layout, expected in (({'default_language': 'zh-hant', 'legacy_root_language': 'ja'}, 'zh-hant'), (None, 'en')):
                 read.return_value = (layout, 'seenical.json', None)
                 grow.start_deploy_github_action('app', '', 'site', 'org', 'docs', 'tag', release_commit='release-sha',
                                                 return_deployment_id=True)
@@ -648,6 +648,7 @@ class GrowAIPatchTest(unittest.TestCase):
                     repo.json.assert_called_with('book.json', 'release-sha')
                 receipt = save_code.call_args.args[0]
                 self.assertEqual(expected, receipt['default_language'])
+                self.assertEqual('ja' if layout else None, receipt.get('mcp_root'))
 
     def test_in_flight_legacy_codes_sort_by_dispatch_time_before_numbered_runs(self):
         grow = self.module
@@ -1941,7 +1942,9 @@ class GrowAIPatchTest(unittest.TestCase):
                                                     github_base_branch='master', baidu_token=None).copy
         redis = mock.MagicMock()
         pipe = redis.pipeline.return_value.__enter__.return_value
-        pipe.hget.side_effect = lambda key, field: b'4' if field == 'agent_tools_revision' else None
+        grant = dict(revision='old', languages=['zh-hans', 'en'], sections=['pricing'])
+        stored = {'agent_tools_revision': b'4', 'mcp_access': json.dumps(grant).encode()}
+        pipe.hget.side_effect = lambda key, field: stored.get(field)
         request = {'default_language': 'en', 'overrides': {}, 'delete_languages': ['zh-hans'], 'revision': 4}
         with mock.patch.object(grow, 'get_site', return_value=old), mock.patch.object(grow, 'get_github_org', return_value='org'), \
                 mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
@@ -1955,6 +1958,10 @@ class GrowAIPatchTest(unittest.TestCase):
             self.assertEqual('ok', grow.configure_site('7', setting, request, adopt_seenical=True)['result'])
             fields = pipe.hmset.call_args.args[1]
             self.assertEqual(('en', 'English'), (fields['language'], fields['title']))
+            narrowed = json.loads(fields['mcp_access'])
+            self.assertEqual(['en'], narrowed['languages'])
+            self.assertNotEqual('old', narrowed['revision'])
+            self.assertEqual({'revision'}, set(json.loads(grow.trim_mcp_access(fields['mcp_access'], set(), True))))
             self.assertEqual('zh-hans', fields['legacy_article_language'])
             self.assertEqual(['zh-hans'], json.loads(fields['site_languages_pending_deletions']))
             self.assertEqual({'default_language': 'en', 'overrides': {}}, json.loads(fields['site_languages']))

@@ -4594,7 +4594,11 @@ def start_deploy_github_action(app_id, task_id, site_id, github_owner, github_re
             language = config.get(field) if isinstance(config, dict) else None
             if isinstance(language, str) and language in site_languages.LANGUAGES:
                 receipt['default_language'] = language
+                if layout is not None:
+                    receipt['mcp_root'] = layout.get('legacy_root_language', '')
         except (ValueError, TimeoutError, requests.RequestException) as error:
+            # Preserve the release SHA. MCP can resolve this layout on the next read.
+            receipt['mcp_root'] = None
             logging.warning('Could not read deployed language for site %s at %s (%s)', site_id, release_commit,
                             type(error).__name__)
     receipt.update(deployment_id=uuid.uuid4().hex, verify_workflow_run=True, release=release,
@@ -5110,6 +5114,14 @@ def record_deployment_result(receipt, final, status_key=None, failure_reason='de
             published = int(pipe.hget(site_key, 'latest_published_sequence') or UNNUMBERED_DEPLOYMENT)
             if sequence >= published:
                 fields['latest_published_sequence'] = sequence
+                # Anonymous MCP must never use a moving branch or a previous site's release.
+                if receipt.get('verify_workflow_run') and receipt.get('source_sha') and 'mcp_root' in receipt:
+                    fields['mcp_release'] = json.dumps(dict(
+                        name=receipt.get('site_name'), branch=receipt.get('source_branch'),
+                        sha=receipt['source_sha'], tag=receipt.get('release'), root=receipt['mcp_root'],
+                        time=int(time.time())))
+                elif pipe.hexists(site_key, 'mcp_release'):
+                    fields['mcp_release'] = ''
                 if receipt.get('release'):
                     fields['published_release'] = receipt['release']
                 if 'default_language' in receipt or pipe.hexists(site_key, 'site_languages_published_default'):
@@ -5694,6 +5706,23 @@ def _site_revision_snapshot(site_info):
     }
 
 
+def trim_mcp_access(raw, removed, reset):
+    """A removed language or hosting binding must not regain access when re-added."""
+    if not raw:
+        return None
+    try:
+        access = json.loads(raw)
+        languages = access.get('languages', [])
+        if not languages or (not reset and not removed.intersection(languages)):
+            return None
+        keep = [] if reset else [lang for lang in languages if lang not in removed]
+    except (ValueError, TypeError, AttributeError):
+        # An unreadable grant must not prevent the site change or keep authorizing data.
+        keep = []
+    updated = dict(access, languages=keep) if keep else {}
+    return json.dumps(dict(updated, revision=uuid.uuid4().hex))
+
+
 def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *, adopt_seenical=False):
     now = int(time.time())
     result = check_site_setting(site_setting)
@@ -5788,6 +5817,16 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
                     if status != 'failed' or not removed_languages.issubset(receipt):
                         raise ValueError('Only an unpublished language from a failed sync can be withdrawn.')
             fields['agent_tools_revision'] = current_revision + 1
+            # Update the grant inside the existing watched site write.
+            reset_access = (changes_repository or candidate.get('type') != site_info.get('type')
+                            or is_standard_hosted_site(candidate) != is_standard_hosted_site(site_info))
+            removed = removed_languages
+            if language_settings is None and fields.get('language') != site_info.get('language'):
+                removed = {site_info.get('language')}
+            if removed or reset_access:
+                trimmed = trim_mcp_access(pipe.hget(site_key, 'mcp_access'), removed, reset_access)
+                if trimmed:
+                    fields['mcp_access'] = trimmed
             # Anchor old PRs to the settings that produced them before saving a newer draft.
             if queue_sync and (site_info.get('language_upgrade_head') or site_info.get('language_upgrade_url')):
                 receipt = lanying_redis.redis_hget(pipe, site_key, 'language_upgrade_digest') or ''
@@ -6710,7 +6749,7 @@ def get_site(app_id, site_id):
         for key,value in info.items():
             if key in ['create_time', 'update_time', 'deploy_updated_at', 'website_storage', 'max_latest_num', 'baidu_index_pages', 'google_index_pages']:
                 dto[key] = int(value)
-            elif key in ('book_sync_state', 'language_upgrade_sync_state', 'site_languages_sync_queued_at',
+            elif key in ('mcp_release', 'mcp_access', 'book_sync_state', 'language_upgrade_sync_state', 'site_languages_sync_queued_at',
                           'latest_deploy_sequence', 'latest_published_sequence', 'github_repository_id', 'github_repository_id_url'):
                 continue
             elif key == 'site_languages_withdrawable':
