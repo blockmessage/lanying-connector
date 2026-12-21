@@ -1,4 +1,5 @@
 import lanying_redis
+import lanying_github_hosting as hosting
 import lanying_site_languages as site_languages
 import lanying_site_template as site_template
 import lanying_loop_ontology as ontology
@@ -1767,7 +1768,7 @@ def load_loop_facts(app_id, task, run, snapshot):
         if not site or source['target'] != ontology_target(site, task):
             raise ValueError('LOOP site changed')
         name = source['target']['repository']
-        info = github_repository_info(name, get_github_token())
+        info = github_repository_info(name, site_github_token(site))
         if not info or info['full_name'].lower() != name or info.get('private'):
             raise ValueError('Unverified public site')
         repo, _, _ = managed_site_repository(site)
@@ -2645,9 +2646,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         return result
     github_owner = result['github_owner']
     github_repo = result['github_repo']
-    github_token = site.get('github_token', '')
-    if site['github_hosting'] == 'on' and github_url.startswith(f'https://github.com/{get_github_org()}/'):
-        github_token = get_github_token()
+    github_token = site_github_token(site)
     if len(github_token) == 0:
         return {'result': 'error', 'message': 'deploy token is bad', 'retry': False}
     redis = lanying_redis.get_redis_connection()
@@ -3036,9 +3035,7 @@ def resolve_release_task(app_id, repository, commit_sha, site):
     task_id = lanying_redis.redis_get(redis, key)
     if task_id:
         return {'result': 'ok', 'task_id': task_id}
-    token = site.get('github_token', '')
-    if site.get('github_hosting') == 'on' and repository.split('/')[0] == get_github_org():
-        token = get_github_token()
+    token = site_github_token(site)
     headers = {'Accept': 'application/vnd.github+json'}
     if token:
         headers['Authorization'] = f'token {token}'
@@ -3159,7 +3156,8 @@ def get_site_github_context(app_id, site_id):
     if parsed['result'] == 'error':
         return parsed
     repository = f"{parsed['github_owner']}/{parsed['github_repo']}"
-    if site.get('github_hosting') != 'on' or parsed['github_owner'] != get_github_org():
+    token = site_github_token(site)
+    if site.get('github_hosting') != 'on' or not token:
         return {'result': 'error', 'message': 'preview only supports github hosting site'}
     return {
         'result': 'ok',
@@ -3169,7 +3167,7 @@ def get_site_github_context(app_id, site_id):
         'repository': repository,
         'api_url': f'https://api.github.com/repos/{repository}',
         'headers': {
-            'Authorization': f'token {get_github_token()}',
+            'Authorization': f'token {token}',
             'Accept': 'application/vnd.github.v3+json'
         }
     }
@@ -4447,8 +4445,7 @@ def publication_pr_state(redis, app_id, url, sites, site_id, *, track_build=Fals
     needs_receipt = track_build and state == 'merged' and not redis.get(key + ':receipt')
     if (state != 'merged' or needs_receipt) and redis.set(key + ':refresh', 1, nx=True, ex=60):
         def refresh():
-            hosted = site.get('github_hosting') == 'on' and repository.split('/')[0].lower() == get_github_org().lower()
-            token = get_github_token() if hosted else site.get('github_token')
+            token = site_github_token(site)
             try:
                 response = requests.get(f'https://api.github.com/repos/{repository}/pulls/{number}',
                                         headers={'Authorization': f'Bearer {token}'}, timeout=(3, 5))
@@ -4618,11 +4615,17 @@ def release_finish(repository, release, *, return_run_details=False, return_depl
         owner_app_id, owner_site_id = owner
         github_owner, github_repo = repository.split('/')
         preview_id = ''
-        commit_sha = resolve_release_commit(repository, release)
+        site = get_site(owner_app_id, owner_site_id)
+        if not site or site_repository_name(site.get('github_url')) != repository.lower():
+            return {'result': 'error', 'message': 'deploy not found'}
+        token = site_github_token(site)
+        if site.get('github_hosting') == 'on' and not token:
+            return {'result': 'error', 'message': 'deploy token is bad'}
+        commit_sha = resolve_release_commit(repository, release, token)
         if not commit_sha:
             return {'result': 'error', 'message': 'release commit unavailable'}
         redis = lanying_redis.get_redis_connection()
-        resolved = resolve_release_task(owner_app_id, repository, commit_sha, get_site(owner_app_id, owner_site_id))
+        resolved = resolve_release_task(owner_app_id, repository, commit_sha, site)
         if resolved['result'] != 'ok':
             return resolved
         task_id = resolved['task_id']
@@ -4645,11 +4648,10 @@ def release_finish(repository, release, *, return_run_details=False, return_depl
                                          return_deployment_id=return_deployment_id)
     return {'result': 'error', 'message': 'deploy not found'}
 
-def resolve_release_commit(repository, release):
-    headers = {
-        'Authorization': f'token {get_github_token()}',
-        'Accept': 'application/vnd.github.v3+json'
-    }
+def resolve_release_commit(repository, release, token):
+    headers = {'Accept': 'application/vnd.github.v3+json'}
+    if token:
+        headers['Authorization'] = f'token {token}'
     response = requests.get(f'https://api.github.com/repos/{repository}/releases/tags/{quote(release, safe="")}',
                             headers=headers, timeout=(10, 30))
     if response.status_code != 200:
@@ -4976,8 +4978,10 @@ def source_repository(receipt):
     if (not site or site_repository_name(site.get('github_url', '')) != repository.lower()
             or (site.get('github_base_branch') or 'master') != receipt['source_branch']):
         return None
-    token = (get_github_token() if site.get('github_hosting') == 'on' and
-             receipt['github_owner'].lower() == get_github_org().lower() else site.get('github_token'))
+    token = site_github_token(site)
+    if site.get('github_hosting') == 'on' and not token:
+        # None means the source changed. Let the verification worker retry missing credentials.
+        raise ValueError('Hosted repository credentials are unavailable.')
     return site_languages.Repository('https://api.github.com/repos/' + repository,
                                      {'Authorization': f'Bearer {token}'} if token else {})
 
@@ -5655,6 +5659,10 @@ def reserve_site(site_setting, fields, writer, retry_key=''):
     if site_setting.github_hosting == 'on':
         record['github_url'] = ''  # Assigned when GitHub creates the repository.
     if retry_key:
+        # Pin the target before async creation, without changing the request fingerprint.
+        record['github_hosting_org'] = hosting.creation_org(seenical=True)
+        if not record['github_hosting_org']:
+            return {'result': 'error', 'message': '托管仓库暂不可用，请稍后重试。'}
         record['template_initialization'] = 'pending'
         record['site_initialization_until'] = now + 1200
         writer.multi()
@@ -5866,8 +5874,8 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             if (site_domain_ids(site_info) and
                     site_repository_name(site_info.get('github_hosting_url')) != site_repository_name(site_info.get('github_url'))):
                 return {'result': 'error', 'message': bound_domain_error}
-            binding_token = get_github_token()
             fields.update(prepare_hosted_repository(site_info))
+            binding_token = hosting.token_for(fields['github_hosting_org'])
         elif fields['github_hosting'] == 'off':
             if (site_info.get('github_hosting') != 'off'
                     or site_repository_name(fields['github_url']) != site_repository_name(site_info.get('github_url'))):
@@ -6272,9 +6280,22 @@ def maybe_sync_to_github(old_site, site):
     except Exception as e:
         pass
 
+def site_github_token(site):
+    if site.get('github_hosting') != 'on':
+        return site.get('github_token', '')
+    name = site_repository_name(site.get('github_url'))
+    owner = name.partition('/')[0]
+    # Only the original organization may have bindings predating github_hosting_url.
+    if site.get('github_hosting_url') or owner != hosting.legacy_org().lower():
+        if site_repository_name(site.get('github_hosting_url')) != name:
+            return ''
+    return hosting.token_for(owner)
+
+
 def is_standard_hosted_site(site):
     return (site.get('github_hosting') == 'on'
-            and site.get('github_url', '').startswith(f'https://github.com/{get_github_org()}/')
+            and site.get('github_url', '').startswith('https://github.com/')
+            and bool(hosting.configured_org(site_repository_name(site['github_url']).partition('/')[0]))
             and site.get('github_url') == site.get('github_hosting_url')
             and not site.get('github_base_dir', '/').strip('/'))
 
@@ -6282,7 +6303,7 @@ def is_standard_hosted_site(site):
 def managed_site_repository(site):
     parsed = parse_github_url(site['github_url'])
     owner, name = parsed['github_owner'], parsed['github_repo']
-    headers = {'Authorization': f'token {get_github_token()}', 'Accept': 'application/vnd.github+json'}
+    headers = {'Authorization': f'token {site_github_token(site)}', 'Accept': 'application/vnd.github+json'}
     return site_languages.Repository(f'https://api.github.com/repos/{owner}/{name}', headers), owner, name
 
 
@@ -6318,7 +6339,7 @@ def configure_site_template(app_id, site_id, revision=None):
         latest = get_site(app_id, site_id)
         if not current_site(latest):
             return {'status': 'busy'}
-        info = github_repository_info(name, get_github_token())
+        info = github_repository_info(name, site_github_token(site))
         key = get_site_key(app_id, site_id)
         stored = lanying_redis.redis_hget(redis, key, 'github_repository_id')
         if (not info or info['full_name'] != name
@@ -6538,9 +6559,7 @@ def sync_to_github(old_site, site):
 
 def sync_single_language_book(old_site, site, before_write=None):
     github_url = site.get('github_url', '')
-    github_token = site.get('github_token', '')
-    if site['github_hosting'] == 'on' and github_url.startswith(f'https://github.com/{get_github_org()}/'):
-        github_token = get_github_token()
+    github_token = site_github_token(site)
     result = parse_github_url(github_url)
     if result['result'] == 'error':
         return result
@@ -6609,9 +6628,7 @@ def sync_single_language_book(old_site, site, before_write=None):
 
 def upload_file_to_github(site, download_url, commit_message):
     github_url = site.get('github_url', '')
-    github_token = site.get('github_token', '')
-    if site['github_hosting'] == 'on' and github_url.startswith(f'https://github.com/{get_github_org()}/'):
-        github_token = get_github_token()
+    github_token = site_github_token(site)
     result = parse_github_url(github_url)
     if result['result'] == 'error':
         return result
@@ -7290,18 +7307,28 @@ def check_site_setting(site_setting: SiteSetting):
 
 def prepare_hosted_repository(site):
     """Resolve the target before replacing any existing site settings."""
-    org = get_github_org()
-    if site.get('github_hosting_url'):
-        fields = writable_repository_fields(site['github_hosting_url'], get_github_token())
+    seenical = site.get('site_template') == 'seenical'
+    saved_url = site.get('github_hosting_url')
+    if saved_url:
+        org = hosting.configured_org(site_repository_name(saved_url).partition('/')[0])
+    elif site.get('template_initialization'):
+        # Pre-upgrade reservations without an owner always targeted the original organization.
+        org = site.get('github_hosting_org') or hosting.legacy_org()
     else:
-        seenical = site.get('site_template') == 'seenical'
+        org = hosting.creation_org(seenical)
+    token = hosting.token_for(org)
+    if not token:
+        raise ValueError('托管仓库暂不可用，请稍后重试。')
+    if saved_url:
+        fields = writable_repository_fields(saved_url, token)
+    else:
         source = site_languages.TEMPLATE_REPOSITORY if seenical else 'maxim-top/growai-gitbook'
         template_name = source.split('/')[1]
         name = f"{template_name}-{site['site_id']}-{site['create_time']}"
         description = f'Created from {source}'
         initializing_seenical = seenical and site.get('github_hosting') == 'on'
         try:
-            github = get_github()
+            github = Github(token)
             organization = github.get_organization(org)
             template = github.get_repo(source)
             try:
@@ -7319,10 +7346,10 @@ def prepare_hosted_repository(site):
                         raise ValueError('Hosted repository no longer has the expected name.')
                     fields = repository_fields(repo.id, repo.full_name)
                 else:
-                    fields = writable_repository_fields(repo.html_url, get_github_token())
+                    fields = writable_repository_fields(repo.html_url, token)
             else:
                 if not initializing_seenical:
-                    verify_repository_token_write(repo.full_name, get_github_token())
+                    verify_repository_token_write(repo.full_name, token)
                 fields = repository_fields(repo.id, repo.full_name)
         except ValueError:
             raise
@@ -7332,6 +7359,8 @@ def prepare_hosted_repository(site):
             raise ValueError('托管仓库初始化失败，请稍后重试。') from None
         fields['github_base_dir'] = '/'
         lanying_slack.async_send_grafana_message(f"create github repo success: site_id:{site['site_id']}, repo: {org}/{name}")
+    if site_repository_name(fields['github_url']).partition('/')[0] != org.lower():
+        raise ValueError('Hosted repository no longer belongs to the expected organization.')
     fields.update(github_hosting_url=fields['github_url'], github_hosting_org=org,
                   github_token='', github_base_branch='master')
     return fields
@@ -7346,7 +7375,7 @@ def maybe_init_github_site_repo(app_id, site_info):
     def bind_hosted_repo(pipe):
         if pipe.hget(site_key, 'github_hosting') != b'on' or pipe.hget(site_key, 'github_hosting_url'):
             return
-        owner_key = check_new_site_binding(pipe, fields, site_key, get_github_token())
+        owner_key = check_new_site_binding(pipe, fields, site_key, hosting.token_for(fields['github_hosting_org']))
         pipe.multi()
         pipe.set(owner_key, site_key)
         pipe.hmset(site_key, fields)
@@ -8644,9 +8673,10 @@ def maybe_invite_github_member(app_id, old_site_info, new_site_info):
     url = new_site_info['github_url']
     name = site_repository_name(url)
     try:
-        if not name or site_repository_name(new_site_info.get('github_hosting_url')) != name:
+        token = site_github_token(new_site_info)
+        if not token or not name or site_repository_name(new_site_info.get('github_hosting_url')) != name:
             raise ValueError('Expected the platform-hosted repository')
-        get_github().get_repo(name).add_to_collaborators(collaborator, permission='push')
+        Github(token).get_repo(name).add_to_collaborators(collaborator, permission='push')
         success = True
     except Exception:
         logging.exception('GitHub collaborator invite failed for site %s', new_site_info['site_id'])
@@ -8674,21 +8704,11 @@ def retry_collaborator_invite(app_id, site_id):
     return {'result': 'ok', 'data': {'success': True}}
 
 
-def get_github():
-    github_token = get_github_token()
-    return Github(github_token)
-
-def get_github_token():
-    return os.getenv('GITHUB_HOSTING_TOKEN')
-
 def get_grow_ai_workflow_headers():
     return {
         'Authorization': f"token {os.getenv('GROW_AI_GITHUB_TOKEN', '')}",
         'Accept': 'application/vnd.github.v3+json'
     }
-
-def get_github_org():
-    return os.getenv('GITHUB_HOSTING_ORG')
 
 def generate_ssl_cert(app_id, domain_name):
     logging.info(f"generate_ssl_cert start | app_id:{app_id}, domain_name:{domain_name}")

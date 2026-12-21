@@ -2,7 +2,7 @@ import base64
 import json
 import tempfile
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import lanying_loop_ontology as ontology
 from lanying_workspace_github import blob_sha
@@ -19,8 +19,9 @@ class LoopOntologyTest(unittest.TestCase):
         self.site = dict(site_id='7', language='en', type='gitbook', github_hosting='on', github_url=url,
                          github_hosting_url=url, github_base_branch='production', site_template='seenical')
         grow.get_site = Mock(return_value=self.site)
-        grow.get_github_org = lambda: 'team'
-        grow.get_github_token = lambda: 'secret-token'
+        env = patch.dict('os.environ', GITHUB_HOSTING_ORG='team', GITHUB_HOSTING_TOKEN='secret-token')
+        env.start()
+        self.addCleanup(env.stop)
         grow.github_repository_info = Mock(return_value={'full_name': 'team/docs', 'private': False, 'id': 7})
         self.repo = grow.site_languages.Repository('not-used', {})
         grow.managed_site_repository = Mock(return_value=(self.repo, 'team', 'docs'))

@@ -42,8 +42,9 @@ class TemplateUpgradeTest(unittest.TestCase):
         self.pulls = []
         self.writes = []
         self.redis = MagicMock()
-        self.app.get_github_org = lambda: 'team'
-        self.app.get_github_token = lambda: 'mock'
+        env = patch.dict('os.environ', GITHUB_HOSTING_ORG='team', GITHUB_HOSTING_TOKEN='mock')
+        env.start()
+        self.addCleanup(env.stop)
         self.app.get_site = lambda *args: self.site.copy()
         self.app.github_repository_info = lambda *args: self.info
         self.app.managed_site_repository = lambda site: (self.repo, 'team', 'docs')

@@ -20,7 +20,9 @@ class SiteMcpTest(unittest.TestCase):
 
     def setUp(self):
         grow = self.grow = load_grow_ai()
-        grow.get_github_org = lambda: 'team'
+        env = patch.dict('os.environ', GITHUB_HOSTING_ORG='team', GITHUB_HOSTING_TOKEN='mock')
+        env.start()
+        self.addCleanup(env.stop)
         grow.get_service_status = Mock(return_value={'status': 'normal'})
         grow.calc_site_cdn_token = Mock(return_value='test-site-secret')
         grow.lanying_utils = Mock()

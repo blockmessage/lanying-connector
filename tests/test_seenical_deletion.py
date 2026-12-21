@@ -480,7 +480,6 @@ class PreviewDeletionRegressionTest(unittest.TestCase):
         self.grow.start_deploy_github_action.assert_not_called()
 
     def test_release_commit_uses_tag_even_when_target_has_moved(self):
-        self.grow.get_github_token = lambda: 'test-token'
         for target in ('main', 'b' * 40):
             with self.subTest(target=target):
                 self.grow.requests.get.reset_mock()
@@ -488,13 +487,12 @@ class PreviewDeletionRegressionTest(unittest.TestCase):
                     mock.Mock(status_code=200, json=lambda: {
                         'tag_name': 'releases/v1', 'target_commitish': target}),
                     mock.Mock(status_code=200, json=lambda: {'sha': 'a' * 40})]
-                self.assertEqual(self.grow.resolve_release_commit('org/repo', 'releases/v1'), 'a' * 40)
+                self.assertEqual(self.grow.resolve_release_commit('org/repo', 'releases/v1', 'test-token'), 'a' * 40)
                 self.assertEqual([c.args[0] for c in self.grow.requests.get.call_args_list], [
                     'https://api.github.com/repos/org/repo/releases/tags/releases%2Fv1',
                     'https://api.github.com/repos/org/repo/commits/tags%2Freleases%2Fv1'])
 
     def test_unresolvable_release_tag_never_falls_back_to_branch(self):
-        self.grow.get_github_token = lambda: 'test-token'
         for release_info, tag_status, expected_calls in (
                 ({'target_commitish': 'main'}, 200, 1),
                 ({'tag_name': 'v1', 'target_commitish': 'main'}, 404, 2)):
@@ -503,7 +501,7 @@ class PreviewDeletionRegressionTest(unittest.TestCase):
                 self.grow.requests.get.side_effect = [
                     mock.Mock(status_code=200, json=lambda: release_info),
                     mock.Mock(status_code=tag_status)]
-                self.assertEqual(self.grow.resolve_release_commit('org/repo', 'v1'), '')
+                self.assertEqual(self.grow.resolve_release_commit('org/repo', 'v1', 'test-token'), '')
                 self.assertEqual(self.grow.requests.get.call_count, expected_calls)
 
     def test_unrelated_pr_is_not_attributed_to_deleted_plan(self):
