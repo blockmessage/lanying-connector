@@ -5,39 +5,30 @@ name and verifies its marker; no caller-selected repository receives platform ri
 """
 import hashlib
 import json
-import os
 import re
 import uuid
 
 from sqlalchemy import text
 
+import lanying_github_hosting as hosting
 import lanying_seenical_materials as materials
 from lanying_workspace_github import Repository, SyncError
 from lanying_workspace_store import load, public_view, update
 
 
-def settings():
-    org = os.getenv('GITHUB_HOSTING_ORG', '')
-    token = os.getenv('GITHUB_HOSTING_TOKEN', '')
-    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}', org) or not token:
-        raise SyncError('workspace_hosting_unavailable')
-    return org, token
-
-
 def available():
-    try:
-        settings()
-        return True
-    except SyncError:
-        return False
+    return bool(hosting.creation_org(seenical=True))
 
 
 def managed_repository(workspace, verify=True):
-    org, token = settings()
-    expected = org + '/seenical-materials-' + workspace['workspace_id']
-    if workspace.get('repository_type') != 'managed' or workspace['repository'] != expected:
+    owner, _, name = workspace['repository'].partition('/')
+    org = hosting.configured_org(owner)
+    if not org or workspace.get('repository_type') != 'managed' or name != 'seenical-materials-' + workspace['workspace_id']:
         raise SyncError('workspace_hosting_identity_changed')
-    repo = Repository(expected, workspace['branch'], token)
+    token = hosting.token_for(org)
+    if not token:
+        raise SyncError('workspace_hosting_unavailable')
+    repo = Repository(workspace['repository'], workspace['branch'], token)
     if verify:
         if not workspace['repository_id']:
             raise SyncError('workspace_hosting_incomplete')
@@ -49,7 +40,6 @@ def configure(app_id, actor, data, old):
     # Called under the existing per-App configuration lock.
     if any(data.get(k) for k in ('repository', 'branch', 'directory', 'github_token')):
         raise SyncError('invalid_workspace_hosting_fields')
-    org, _ = settings()
     if not old:
         key = data.get('creation_key', '')
         if not isinstance(key, str) or not re.fullmatch('[a-f0-9]{32}', key):
@@ -60,6 +50,9 @@ def configure(app_id, actor, data, old):
         if existing:
             old = load(app_id, existing)
         else:
+            org = hosting.creation_org(seenical=True)
+            if not org:
+                raise SyncError('workspace_hosting_unavailable')
             wid = uuid.uuid4().hex
             name = org + '/seenical-materials-' + wid
             with materials._engine().begin() as conn:
@@ -74,6 +67,7 @@ def configure(app_id, actor, data, old):
     if old.get('repository_type') != 'managed':
         raise SyncError('workspace_hosting_type_fixed')
     if old['repository_id']:
+        managed_repository(old, verify=False)
         with materials._engine().begin() as conn:
             conn.execute(text('UPDATE seenical_workspace SET actor_json=:actor WHERE app_id=:a AND workspace_id=:w'),
                          dict(actor=json.dumps(actor), a=str(app_id), w=old['workspace_id']))
@@ -84,7 +78,8 @@ def configure(app_id, actor, data, old):
         info = repo.call('GET', accepted=(200, 404))
         if info.get('http_status') == 404:
             # A fixed API endpoint; name, owner and privacy are exclusively server-owned.
-            creator = Repository(repo.repository, 'main', settings()[1])
+            org = repo.repository.split('/')[0]
+            creator = Repository(repo.repository, 'main', hosting.token_for(org))
             creator.base = 'https://api.github.com/orgs/' + org + '/repos'
             info = creator.call('POST', body={
                 'name': old['repository'].split('/')[1], 'description': marker,

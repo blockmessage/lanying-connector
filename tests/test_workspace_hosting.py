@@ -63,12 +63,45 @@ class HostingTest(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.platform = Platform()
         self.fixture.stack.enter_context(mock.patch.dict(os.environ,
-            GITHUB_HOSTING_ORG='platform', GITHUB_HOSTING_TOKEN='platform-secret'))
+            GITHUB_HOSTING_ORG='platform', GITHUB_HOSTING_TOKEN='platform-secret',
+            SEENICAL_GITHUB_HOSTING_ORG='', SEENICAL_GITHUB_HOSTING_TOKEN=''))
         self.fixture.stack.enter_context(mock.patch.object(hosting, 'Repository', side_effect=self.platform.repository))
         self.data = dict(repository_type='managed', creation_key='a' * 32, confirmed=True)
 
     def create(self, **extra):
         return sync.configure('a', {'actor_subject_id': 'admin'}, dict(self.data, **extra))
+
+    def test_dual_hosting_keeps_reserved_org_and_uses_current_token_for_each_repository(self):
+        with mock.patch.object(hosting, 'Repository', side_effect=SyncError('github_unavailable')):
+            pending = self.create()
+        self.assertFalse(pending['configured'])
+        with mock.patch.dict(os.environ, SEENICAL_GITHUB_HOSTING_ORG='new-org', SEENICAL_GITHUB_HOSTING_TOKEN='second'):
+            legacy = self.create()
+            self.assertEqual(pending['workspace_id'], legacy['workspace_id'])
+            new = self.create(creation_key='b' * 32)
+            self.assertEqual(2, len(self.platform.creations))
+            for view, org, token in [(legacy, 'platform', 'platform-secret'), (new, 'new-org', 'second')]:
+                name = org + '/seenical-materials-' + view['workspace_id']
+                self.assertEqual(name, view['repository'])
+                self.assertTrue(any(r == name and t == token and b['private'] for r, t, b in self.platform.creations))
+                row = sync.load('a', view['workspace_id'])
+                with mock.patch.object(hosting, 'Repository', side_effect=self.platform.repository) as client:
+                    SYNC_REPOSITORY(row)
+                    sync.operation('a', {}, 'invite', dict(workspace_id=view['workspace_id'],
+                                                           github_username='octocat', confirmed=True))
+                    self.assertEqual([mock.call(name, 'main', token)] * 2, client.call_args_list)
+        with self.assertRaises(SyncError):
+            SYNC_REPOSITORY(row)
+
+    def test_partial_or_ambiguous_settings_never_create_in_legacy_org(self):
+        first = self.create()
+        for owner, token in [('new-org', ''), ('', 'second'), ('PLATFORM', 'second'), ('invalid/name', 'second')]:
+            with mock.patch.dict(os.environ, SEENICAL_GITHUB_HOSTING_ORG=owner, SEENICAL_GITHUB_HOSTING_TOKEN=token):
+                self.assertFalse(hosting.available())
+                with self.assertRaisesRegex(SyncError, 'hosting_unavailable'):
+                    self.create(creation_key='b' * 32)
+                SYNC_REPOSITORY(sync.load('a', first['workspace_id']))
+        self.assertEqual(1, len(self.platform.creations))
 
     def test_creation_is_private_and_idempotent_without_stored_platform_token(self):
         first = self.create()
@@ -159,6 +192,21 @@ class HostingTest(unittest.TestCase):
             cipher.return_value.decrypt.return_value = b'own-user-token'
             SYNC_REPOSITORY(sync.load('a', fixtures.WORKSPACE_ID))
             constructor.assert_called_once_with('owner/repo', 'main', 'own-user-token')
+
+    def test_reconfirm_without_owning_org_token_preserves_authorizing_actor(self):
+        with mock.patch.dict(os.environ, SEENICAL_GITHUB_HOSTING_ORG='new-org', SEENICAL_GITHUB_HOSTING_TOKEN='second'):
+            wid = self.create()['workspace_id']
+            before = sync.load('a', wid)
+            data = dict(workspace_id=wid, repository_type='managed', confirmed=True)
+            with mock.patch.dict(os.environ, SEENICAL_GITHUB_HOSTING_TOKEN=''), \
+                    self.assertRaisesRegex(SyncError, 'workspace_hosting_unavailable'):
+                sync.configure('a', {'actor_subject_id': 'new-admin'}, data)
+            self.assertEqual(before, sync.load('a', wid))
+            with mock.patch.object(hosting, 'Repository') as client:
+                sync.configure('a', {'actor_subject_id': 'new-admin'}, data)
+                client.return_value.verify_private.assert_not_called()
+                client.return_value.call.assert_not_called()
+            self.assertIn('new-admin', sync.load('a', wid)['actor_json'])
 
     def test_reconfirm_updates_authorizing_actor_without_resuming_a_paused_workspace(self):
         view = self.create()
