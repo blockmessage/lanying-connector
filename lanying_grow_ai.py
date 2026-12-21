@@ -7191,11 +7191,12 @@ def prepare_hosted_repository(site):
     if site.get('github_hosting_url'):
         fields = writable_repository_fields(site['github_hosting_url'], get_github_token())
     else:
-        template_name = 'seenical-gitbook' if site.get('site_template') == 'seenical' else 'growai-gitbook'
+        seenical = site.get('site_template') == 'seenical'
+        source = site_languages.TEMPLATE_REPOSITORY if seenical else 'maxim-top/growai-gitbook'
+        template_name = source.split('/')[1]
         name = f"{template_name}-{site['site_id']}-{site['create_time']}"
-        source = f'maxim-top/{template_name}'
         description = f'Created from {source}'
-        initializing_seenical = site.get('site_template') == 'seenical' and site.get('github_hosting') == 'on'
+        initializing_seenical = seenical and site.get('github_hosting') == 'on'
         try:
             github = get_github()
             organization = github.get_organization(org)
@@ -7206,7 +7207,9 @@ def prepare_hosted_repository(site):
             except Exception:
                 # Retry the same deterministic repository after an ambiguous create.
                 repo = github.get_repo(f'{org}/{name}')
-                if repo.description != description:
+                # A previous attempt may have used the original Seenical template.
+                old_seed = seenical and repo.description == 'Created from maxim-top/seenical-gitbook'
+                if repo.description != description and not old_seed:
                     raise ValueError('Repository exists with a different template.')
                 if initializing_seenical:
                     if repo.full_name.lower() != f'{org}/{name}'.lower():

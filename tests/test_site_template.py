@@ -17,7 +17,8 @@ class TemplateArchiveTest(unittest.TestCase):
         with patch.object(kb.requests, 'get') as download, patch.object(kb.requests, 'request') as api:
             download.return_value.content = archive.getvalue()
             files = kb.template_files({})
-            download.assert_called_once_with(f'{kb.languages.TEMPLATE_API}/zipball/{kb.KB_REF}', headers={}, timeout=25)
+            download.assert_called_once_with(f'https://api.github.com/repos/lanying-ai/seenical-gitbook/zipball/{kb.KB_REF}',
+                                             headers={}, timeout=25)
             api.assert_not_called()
         self.assertEqual(set(files), set(kb.OLD_BLOBS) | set(kb.NEW_FILES))
         self.assertEqual(files[kb.WORKFLOW], 'from archive: ' + kb.WORKFLOW)

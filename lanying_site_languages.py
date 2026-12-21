@@ -53,7 +53,8 @@ COPY_FIELDS = ('title', 'meta_keywords', 'copyright', 'footer_note', 'hook_sente
                'hook_sentence_image', 'official_website_url', 'lanying_link')
 URL_FIELDS = {'hook_sentence_image', 'official_website_url', 'lanying_link'}
 # Only build tooling is copied when the administrator explicitly adds a language.
-TEMPLATE_API = 'https://api.github.com/repos/maxim-top/seenical-gitbook'
+TEMPLATE_REPOSITORY = 'lanying-ai/seenical-gitbook'
+TEMPLATE_API = f'https://api.github.com/repos/{TEMPLATE_REPOSITORY}'
 # Flat-site upgrades copy a fixed file list. Keep that builder and its workflow
 # together at the last compatible revision before the eight-section template.
 LEGACY_TEMPLATE_REF = 'd75451318b6f59abd44a62fda0d10d4d7fcc2489'

@@ -728,7 +728,7 @@ class GrowAIPatchTest(unittest.TestCase):
         github = mock.Mock()
         name = 'seenical-gitbook-60-1796112925'
         full_name = f'Org/{name}'
-        source = 'maxim-top/seenical-gitbook'
+        source = 'lanying-ai/seenical-gitbook'
         template = mock.Mock()
         repo = mock.Mock(id=352, full_name=full_name, description=f'Created from {source}')
         github.get_repo.side_effect = {source: template, full_name: repo}.__getitem__
@@ -746,8 +746,35 @@ class GrowAIPatchTest(unittest.TestCase):
             self.assertEqual(initial, retry)
             self.assertEqual([mock.call(source), mock.call(source), mock.call(full_name)], github.get_repo.call_args_list)
             self.assertEqual([name, name], [call.kwargs['name'] for call in create.call_args_list])
+            # A site created from the old template can still be waiting for its binding.
+            create.side_effect = ValueError('already exists')
+            repo.description = 'Created from maxim-top/seenical-gitbook'
+            self.assertEqual(initial, grow.prepare_hosted_repository(site))
+            repo.description = 'Created from another/seenical-gitbook'
+            with self.assertRaisesRegex(ValueError, 'different template'):
+                grow.prepare_hosted_repository(site)
             http.get.assert_not_called()
             http.post.assert_not_called()
+
+    def test_switch_to_hosting_retries_old_seenical_template_with_write_check(self):
+        grow = self.module
+        site = dict(site_id='60', create_time=31, site_template='seenical', github_hosting='off')
+        github = mock.Mock()
+        github.get_organization.return_value.create_repo_from_template.side_effect = ValueError('already exists')
+        url = 'https://github.com/Org/seenical-gitbook-60-31'
+        repo = mock.Mock(html_url=url, description='Created from maxim-top/seenical-gitbook')
+        github.get_repo.side_effect = {'lanying-ai/seenical-gitbook': mock.Mock(),
+                                       'Org/seenical-gitbook-60-31': repo}.__getitem__
+        with mock.patch.object(grow, 'get_github', return_value=github), \
+                mock.patch.object(grow, 'get_github_org', return_value='Org'), \
+                mock.patch.object(grow, 'get_github_token', return_value='token'), \
+                mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True), \
+                mock.patch.object(grow, 'writable_repository_fields', return_value={'github_url': url}) as check:
+            self.assertEqual(url, grow.prepare_hosted_repository(site)['github_hosting_url'])
+            repo.description = 'Created from another/seenical-gitbook'
+            with self.assertRaisesRegex(ValueError, 'different template'):
+                grow.prepare_hosted_repository(site)
+            check.assert_called_once_with(url, 'token')
 
     def test_create_rejects_legacy_binding_under_former_repository_name(self):
         grow = self.module
@@ -893,7 +920,7 @@ class GrowAIPatchTest(unittest.TestCase):
     def test_hosted_template_selection_only_applies_to_new_repositories(self):
         grow = self.module
         github = mock.Mock()
-        for brand, template in [(None, 'growai-gitbook'), ('seenical', 'seenical-gitbook')]:
+        for brand, template in [(None, 'maxim-top/growai-gitbook'), ('seenical', 'lanying-ai/seenical-gitbook')]:
             with self.subTest(brand=brand):
                 site = {'site_id': 7, 'github_hosting': 'on', 'create_time': 31}
                 if brand:
@@ -905,7 +932,7 @@ class GrowAIPatchTest(unittest.TestCase):
                         mock.patch.object(grow, 'get_site', return_value=site), \
                         mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True):
                     grow.maybe_init_github_site_repo('app', site)
-                    github.get_repo.assert_called_once_with('maxim-top/' + template)
+                    github.get_repo.assert_called_once_with(template)
                     github.reset_mock()
                     site['github_hosting_url'] = 'https://github.com/org/existing'
                     self.assertIs(site, grow.maybe_init_github_site_repo('app', site))
