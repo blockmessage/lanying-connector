@@ -2705,8 +2705,15 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github SUMMARY.md not found'}
-        file_info = response.json()
-        summary_text = base64.b64decode(file_info['content']).decode('utf-8')
+        summary_too_large = {'result': 'error', 'retry': False,
+                             'message': 'SUMMARY.md exceeds the 4 MiB limit. Reduce its size before publishing.'}
+        try:
+            file_info = response.json()
+            if file_info['size'] > ontology.INDEX_AND_SUMMARY_LIMIT:
+                return summary_too_large
+            summary_text = ontology.read_verified_blob(repository, file_info).decode('utf-8')
+        except (KeyError, TypeError, ValueError, requests.RequestException):
+            return {'result': 'error', 'message': 'Could not read and verify SUMMARY.md. Retry publication.'}
         # 获取基础分支的树对象SHA
         response = requests.get(f"{github_api_url}/git/trees/{commit_sha}", headers=headers)
         if response.status_code != 200:
@@ -2797,10 +2804,11 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             tree.extend(missing_navigation_readmes(repository, commit_sha, navigation_pages))
         except (ValueError, requests.RequestException) as error:
             return {'result': 'error', 'message': str(error)}
-        new_summary_content = summary.to_markdown()
-        new_summary_content_base64 = base64.b64encode(new_summary_content.encode()).decode()
+        new_summary_content = summary.to_markdown().encode('utf-8')
+        if len(new_summary_content) > ontology.INDEX_AND_SUMMARY_LIMIT:
+            return summary_too_large
         blob_data = {
-            "content": new_summary_content_base64,
+            "content": base64.b64encode(new_summary_content).decode(),
             "encoding": "base64"
         }
         response = requests.post(f"{github_api_url}/git/blobs", headers=headers, json=blob_data)

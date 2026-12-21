@@ -1244,8 +1244,12 @@ class GrowAIPatchTest(unittest.TestCase):
             obj = mock.Mock(status_code=code)
             obj.json.return_value = data
             return obj
+        def contents(data):
+            return dict(size=len(data), sha=grow.ontology.blob_sha(data), encoding='base64',
+                        content=base64.b64encode(data).decode())
+        summary_info = contents(b'# Summary\n* [Home](README.md)\n')
         github.get.side_effect = lambda path, **kwargs: response(200,
-            {'content': base64.b64encode(b'# Summary\n* [Home](README.md)\n')} if '/contents/en/SUMMARY.md' in path
+            summary_info if '/contents/en/SUMMARY.md' in path
             else {'sha': 'base-tree'} if '/git/trees/' in path else {'object': {'sha': 'base'}})
         github.post.return_value = response(201, {'sha': 'tip', 'number': 7, 'html_url': 'pr'})
         github.patch.return_value = response(200, {})
@@ -1266,6 +1270,51 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'requests', github):
             with zipfile.ZipFile(archive.name, 'w') as zipped:
                 zipped.writestr('article.md', '# Article')
+            # Large Contents responses omit the text. Never publish a replacement from an empty buffer.
+            site['commit_type'] = 'branch'
+            patches.return_value = {}
+            original_info = summary_info
+            large = b'# Summary\n+ [Old](articles/old.md "Original")\n<!--' + b'x' * 1048576 + b'-->\n'
+            blob = contents(large)
+            summary_info = dict(blob, encoding='none', content='', size=grow.ontology.INDEX_AND_SUMMARY_LIMIT + 1)
+            result = grow.do_deploy_task_run_internal('app', 'run', False)
+            self.assertFalse(result['retry'])
+            repo.request.assert_not_called()
+            summary_info = dict(blob, encoding='none', content='')
+            repo.request.return_value = contents(b'!' + large[1:])  # Right length, wrong SHA.
+            result = grow.do_deploy_task_run_internal('app', 'run', False)
+            self.assertEqual('error', result['result'])
+            github.post.assert_not_called()
+            github.patch.assert_not_called()
+            blob_path = 'git/blobs/' + blob['sha']
+            repo.request.side_effect = lambda method, path, **kwargs: blob if path == blob_path else None
+            self.assertEqual('ok', grow.do_deploy_task_run_internal('app', 'run', False)['result'])
+            repo.request.assert_any_call('GET', blob_path)
+            updated = [base64.b64decode(c.kwargs['json']['content']) for c in github.post.call_args_list
+                       if c.args[0].endswith('/git/blobs')][-1]
+            self.assertTrue(updated.startswith(large))
+            self.assertIn(b'articles/article.md', updated)
+            # Include the new navigation lines when checking the UTF-8 byte limit.
+            limit = grow.ontology.INDEX_AND_SUMMARY_LIMIT
+            for extra in (0, 1):
+                padding = b'x' * (limit - len(updated) + extra - len('旧'.encode()))
+                blob = contents(large.replace(b'<!--', b'<!--' + '旧'.encode() + padding))
+                summary_info = dict(blob, encoding='none', content='')
+                blob_path = 'git/blobs/' + blob['sha']
+                github.reset_mock()
+                result = grow.do_deploy_task_run_internal('app', 'run', False)
+                if extra:
+                    self.assertEqual('error', result['result'])
+                    self.assertFalse(result['retry'])
+                    self.assertIn('4 MiB', result['message'])
+                    github.patch.assert_not_called()
+                    self.assertFalse(any(c.args[0].endswith('/git/commits') for c in github.post.call_args_list))
+                else:
+                    self.assertEqual('ok', result['result'])
+                    github.patch.assert_called_once()
+            summary_info = original_info
+            repo.request.side_effect = None
+            repo.request.return_value = None
             for mode, preview, pending in [('branch', None, True), ('pull_request', None, True),
                                            ('branch', 'preview-58', True), ('branch', None, False)]:
                 site['commit_type'] = mode
@@ -1424,16 +1473,13 @@ class GrowAIPatchTest(unittest.TestCase):
             repo.request.side_effect = None
             repo.request.return_value = {'type': 'file', 'sha': 'tip'}
             original = b'# Summary\n* [Home](README.md)\n  * [Custom](articles/article.md#section)\n'
-            previous_get = github.get.side_effect
-            github.get.side_effect = lambda path, **kwargs: (
-                response(200, {'content': base64.b64encode(original)}) if '/contents/en/SUMMARY.md' in path
-                else previous_get(path, **kwargs))
+            summary_info = contents(original)
             github.reset_mock()
             self.assertEqual('ok', grow.do_deploy_task_run_internal('app', 'run', False)['result'])
             blobs = [base64.b64decode(call.kwargs['json']['content']) for call in github.post.call_args_list
                      if call.args[0].endswith('/git/blobs')]
             self.assertEqual(original, blobs[-1])
-            github.get.side_effect = previous_get
+            summary_info = original_info
             repo.request.return_value = None
             # Language-less batches keep their original language even after the primary changes.
             site.update(language='zh-hans', legacy_article_language='en')

@@ -90,6 +90,20 @@ def entities_for(index, language):
         yield path, [name, *aliases], page
 
 
+def read_verified_blob(repo, entry):
+    """Use inline Contents data or fetch the exact blob pinned by Contents / Tree."""
+    sha = entry['sha']
+    if not re.fullmatch(r'[0-9a-f]{40}', sha):
+        raise ValueError('Invalid site blob SHA')
+    blob = entry if entry.get('encoding') == 'base64' else repo.request('GET', 'git/blobs/' + sha)
+    if blob['encoding'] != 'base64' or not isinstance(blob['content'], str):
+        raise ValueError('Invalid site blob encoding')
+    data = base64.b64decode(''.join(blob['content'].split()), validate=True)
+    if len(data) != entry['size'] or blob_sha(data) != sha:
+        raise ValueError('Site blob does not match the pinned tree')
+    return data
+
+
 def build_prompt(repo, commit, files, language, summary_type, section):
     """Build one context per worker slice. Only the public index supplies facts."""
     if files.get('truncated'):
@@ -111,17 +125,7 @@ def build_prompt(repo, commit, files, language, summary_type, section):
         if entry['size'] <= CONTENTS_LIMIT:
             return repo.read(path, commit)
 
-        # GitHub Contents omits inline data above 1 MiB. Use the pinned tree's blob.
-        sha = entry['sha']
-        if not re.fullmatch(r'[0-9a-f]{40}', sha):
-            raise ValueError('Invalid site blob SHA')
-        blob = repo.request('GET', 'git/blobs/' + sha)
-        if blob['encoding'] != 'base64' or not isinstance(blob['content'], str):
-            raise ValueError('Invalid site blob encoding')
-        data = base64.b64decode(''.join(blob['content'].split()), validate=True)
-        if len(data) != entry['size'] or blob_sha(data) != sha:
-            raise ValueError('Site blob does not match the pinned tree')
-        return data
+        return read_verified_blob(repo, entry)
 
     index = json.loads(read(INDEX).decode('utf-8'), object_pairs_hook=unique_fields, parse_constant=reject_constant)
     entries = list(entities_for(index, language))
