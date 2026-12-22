@@ -286,6 +286,242 @@ class LoopOntologyTest(unittest.TestCase):
                 self.assertEqual(bool(facts), 'seenical_ontology_facts' in ext)
                 self.assertNotIn('reset_prompt', ext['ai'])
 
+    def prepare_incomplete_run(self):
+        grow = self.grow
+        self.set_offer('团队版 229 元')
+        self.plan.update(auto_deploy='on', keywords='Team', title_reuse='off', article_language='en',
+                         reference_document_ids=['doc'],
+                         schedule='on', schedule_template='seenical')
+        self.run.update(auto_publish_site_ids=['7'], article_language_scoped='on')
+        grow.get_task = lambda *a: dict(self.plan)
+        grow.lanying_chatbot.get_chatbot = Mock(return_value={'user_id': 'bot'})
+        grow.send_task_run_notification = Mock()
+        grow.make_task_run_result_zip_file = Mock(return_value={'result': 'error', 'message': 'file not exist'})
+        grow.enqueue_task_run_publication = Mock()
+        self.redis.hincrby.return_value = 4
+
+    def test_incomplete_response_stops_batch_without_retry_or_publication(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        grow.set_task_schedule = Mock()
+        for reasons, snapshot, notice in (
+                (('length', 'length', 'length'), self.snapshot, 'length limit'),
+                (('length', 'length', 'max_tokens'), {}, 'length limit'),
+                (('content_filter',), {}, 'content filter'),
+                (('empty_reply',), {}, 'no article text'),
+                (('length', 'empty_reply'), self.snapshot, 'no article text'),
+                (('length', 'content_filter'), self.snapshot, 'content filter')):
+            self.snapshot = snapshot
+            self.mock_generation(*reasons)
+            result = grow.do_run_task('app', 'run', True)
+            self.assertEqual('error', result['result'])
+            self.assertFalse(result['retry'])
+            self.assertIn(notice, result['message'])
+            self.assertEqual(len(reasons), grow.request_to_ai.call_count)
+            grow.parse_content_metadata.assert_not_called()
+            grow.update_task_run_field.assert_called_with('app', 'run', 'status', 'error')
+            grow.enqueue_task_run_publication.assert_not_called()
+            self.redis.hdel.assert_called_with(grow.article_title_used_key('app', 'task', 'en'), 'Team')
+            grow.set_task_schedule.assert_not_called()
+
+    def test_incomplete_cycle_pauses_and_keeps_title_for_manual_recovery(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.snapshot.update(requested_reference_document_ids=['doc'], reference_document_ids=[])
+        self.run['cycle_type'] = 'cycle'
+        self.plan['keywords'] = 'Team\nOther'
+        self.pipe.hget.return_value = self.plan['revision']
+        grow.is_deduct_failed = Mock(return_value=False)
+        grow.run_task = Mock()
+        for reasons, template in ((('length',) * 3, 'seenical'), (('content_filter',), 'growai')):
+            self.plan.update(schedule='on', schedule_template=template)
+            if template == 'growai':
+                self.snapshot = {}
+            self.mock_generation(*reasons)
+            self.pipe.hmset.reset_mock()
+            self.redis.hdel.reset_mock()
+            result = grow.do_run_task('app', 'run', True)
+            self.assertFalse(result['retry'])
+            self.pipe.hmset.assert_called_once()
+            key, fields = self.pipe.hmset.call_args.args
+            self.assertEqual(grow.get_task_key('app', 'task'), key)
+            self.assertEqual('off', fields['schedule'])
+            self.assertEqual(template, fields['schedule_template'])
+            self.assertNotIn('keywords', fields)
+            self.redis.hdel.assert_called_once_with(grow.article_title_used_key('app', 'task', 'en'), 'Team')
+            self.plan.update(fields)
+            grow.handle_schedule({'module': 'lanying_grow_ai', 'args': {'app_id': 'app', 'task_id': 'task'}})
+            grow.run_task.assert_not_called()
+            grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_incomplete_old_run_does_not_pause_an_edited_schedule(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.run['cycle_type'] = 'cycle'
+        for snapshot, revision, cycle in (({'prompt': 'Previous prompt'}, 4, 'cycle'),
+                                           ({}, 5, 'cycle'), ({}, 4, 'none'),
+                                           ({'requested_reference_document_ids': ['old']}, 4, 'cycle'),
+                                           ({'reference_document_ids': []}, 4, 'cycle')):
+            self.plan['cycle_type'] = cycle
+            self.snapshot = snapshot
+            self.pipe.hget.return_value = revision
+            self.mock_generation('content_filter')
+            result = grow.do_run_task('app', 'run', True)
+            self.assertFalse(result['retry'])
+            self.pipe.hmset.assert_not_called()
+            grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_empty_cycle_releases_title_without_pausing(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.run['cycle_type'] = 'cycle'
+        grow.set_task_schedule = Mock()
+        self.mock_generation('length', 'empty_reply')
+        result = grow.do_run_task('app', 'run', True)
+        self.assertFalse(result['retry'])
+        grow.set_task_schedule.assert_not_called()
+        grow.enqueue_task_run_publication.assert_not_called()
+        self.redis.hdel.assert_called_once_with(grow.article_title_used_key('app', 'task', 'en'), 'Team')
+
+    def test_last_cycle_does_not_publish_or_pause_on_archive_failure(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.run.update(cycle_type='cycle', article_count=2)
+        grow.get_task_run = lambda *a: dict(self.run)
+        grow.set_task_schedule = Mock()
+        grow.do_run_task_article = Mock(return_value={'result': 'ok', 'article_info': {}})
+        grow.incrby_service_usage = Mock()
+        self.redis.hsetnx.side_effect = [1, 0]
+        grow.make_task_run_result_zip_file.return_value = {'result': 'error', 'message': 'download failed'}
+        self.assertEqual('download failed', grow.do_run_task_internal('app', 'run', False)['message'])
+        grow.set_task_schedule.assert_not_called()
+        grow.enqueue_task_run_publication.assert_not_called()
+        self.run.update(start_from=1, article_count=1)
+        self.redis.hmget.side_effect = lambda key, fields: [b'run', None]
+        grow.make_task_run_result_zip_file.return_value = {'result': 'ok'}
+        self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
+        grow.do_run_task_article.assert_called_once()
+        grow.enqueue_task_run_publication.assert_called_once()
+        grow.set_task_schedule.assert_called_once()
+
+    def test_retry_archive_does_not_pause_a_replenished_pool_or_repeat_publication(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.run.update(cycle_type='cycle', start_from=1, article_count=1)
+        grow.get_task_run = lambda *a: dict(self.run)
+        grow.make_task_run_result_zip_file.return_value = {'result': 'ok'}
+        grow.set_task_schedule = Mock()
+        self.plan['keywords'] = 'Team\nNew'
+        self.redis.hmget.side_effect = lambda key, fields: [b'run', None, None, None]
+        self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
+        grow.set_task_schedule.assert_not_called()
+        grow.enqueue_task_run_publication.assert_called_once()
+        self.redis.hsetnx.assert_not_called()
+
+    def test_pause_failure_preserves_original_error_and_releases_title(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.run['cycle_type'] = 'cycle'
+        grow.set_task_schedule = Mock(side_effect=grow.RedisError('unavailable'))
+        self.mock_generation('content_filter')
+        with self.assertLogs(level='ERROR'):
+            result = grow.do_run_task('app', 'run', True)
+        self.assertIn('content filter', result['message'])
+        self.assertIn('pause', result['message'])
+        self.assertFalse(result['retry'])
+        self.redis.hdel.assert_called_once_with(grow.article_title_used_key('app', 'task', 'en'), 'Team')
+        grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_title_release_failure_does_not_retry_a_stopped_cycle(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.run.update(cycle_type='cycle', article_count=2)
+        self.plan['keywords'] = 'Team\nOther\nNext'
+        self.pipe.hget.return_value = self.plan['revision']
+        self.redis.hdel.side_effect = grow.RedisError('unavailable')
+        for reasons, notice in ((('content_filter',), 'content filter'), (('length',) * 3, 'length limit')):
+            with self.subTest(reason=notice):
+                self.mock_generation(*reasons)
+                self.pipe.hmset.reset_mock()
+                self.redis.hdel.reset_mock()
+                with self.assertLogs(level='ERROR'):
+                    result = grow.do_run_task('app', 'run', True)
+                self.assertEqual('off', self.pipe.hmset.call_args.args[1]['schedule'])
+                self.redis.hdel.assert_called_once()
+                self.assertFalse(result['retry'])
+                self.assertIn(notice, result['message'])
+                self.assertIn('title', result['message'])
+                self.assertEqual(len(reasons), grow.request_to_ai.call_count)
+                grow.update_task_run_field.assert_called_with('app', 'run', 'status', 'error')
+                grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_upload_failure_retries_unsaved_title_instead_of_publishing_short_batch(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.plan['keywords'] = 'A\nB'
+        self.run.update(cycle_type='cycle', article_count=2, start_from=1)
+        grow.get_task_run = lambda *a: dict(self.run)
+        grow.clean_user_message_count = grow.incrby_service_usage = Mock()
+        grow.set_task_schedule = Mock()
+        grow.generate_article = Mock(return_value={'result': 'ok', 'article_text': '# B',
+            'article_url_prefix': 'b', 'message_quota_usage': 1})
+        grow.make_task_run_result_zip_file.return_value = {'result': 'ok'}
+        used = {'A': b'run'}
+        self.redis.hmget.side_effect = lambda key, fields: [used.get(field) for field in fields]
+        self.redis.hsetnx.side_effect = lambda key, title, run: used.setdefault(title, run) == run
+        self.redis.hdel.side_effect = lambda key, title: used.pop(title)
+        grow.lanying_file_storage.upload = Mock(side_effect=[
+            {'result': 'error', 'message': 'fail to upload file'}, {'result': 'ok'}])
+        with tempfile.TemporaryDirectory() as directory:
+            grow.lanying_utils.get_temp_filename = lambda app, ext: directory + '/test' + ext
+            self.assertEqual('error', grow.do_run_task_internal('app', 'run', True)['result'])
+            self.assertEqual({'A': b'run'}, used)
+            grow.enqueue_task_run_publication.assert_not_called()
+            self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
+        self.assertEqual(['B', 'B'], [c.args[3] for c in grow.generate_article.call_args_list])
+        grow.enqueue_task_run_publication.assert_called_once()
+
+    def test_unfinished_title_claim_cannot_turn_a_failed_cycle_into_a_short_success(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.plan['keywords'] = 'A\nB'
+        self.run.update(cycle_type='cycle', article_count=2, start_from=1)
+        grow.get_task_run = lambda *a: dict(self.run)
+        self.redis.hmget.side_effect = lambda key, fields: [b'run', None, b'run', None]
+        grow.make_task_run_result_zip_file.return_value = {'result': 'ok'}
+        grow.set_task_schedule = Mock()
+        self.assertEqual('error', grow.do_run_task_internal('app', 'run', False)['result'])
+        grow.enqueue_task_run_publication.assert_not_called()
+        grow.update_task_run_field.assert_not_called()
+
+    def test_last_cycle_uses_actual_count_and_original_publish_permission_before_pausing(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.plan['keywords'] = 'A\nB'
+        self.run.update(cycle_type='cycle', article_count=2)
+        grow.get_task_run = lambda *a: dict(self.run)
+        grow.incrby_service_usage = Mock()
+        grow.do_run_task_article = Mock(return_value={'result': 'ok', 'article_info': {}})
+        grow.make_task_run_result_zip_file.return_value = {'result': 'ok'}
+        grow.set_task_schedule = Mock()
+        events = Mock()
+        events.attach_mock(grow.enqueue_task_run_publication, 'publish')
+        events.attach_mock(grow.set_task_schedule, 'pause')
+        for sites, previous in ((['7'], True), ([], True), (['7'], False)):
+            used = {'A': 'first'} if previous else {}
+            self.redis.hmget.side_effect = lambda key, fields: [used.get(f) for f in fields]
+            self.redis.hsetnx.side_effect = lambda key, title, run: used.setdefault(title, run) == run
+            self.pipe.execute.return_value = [b'success']
+            self.run['auto_publish_site_ids'] = sites
+            events.reset_mock()
+            grow.update_task_run_field.reset_mock()
+            result = grow.do_run_task('app', 'run', True)
+            self.assertEqual('ok', result['result'])
+            if previous:
+                grow.update_task_run_field.assert_any_call('app', 'run', 'article_count', 1)
+            self.assertEqual(['publish', 'pause'] if sites else ['pause'], [c[0] for c in events.mock_calls])
+            self.assertTrue(grow.set_task_schedule.call_args.kwargs['adopt_seenical'])
+
     def test_does_not_use_rebound_repository_or_changed_branch(self):
         self.load()
         self.site['github_base_branch'] = 'other'
@@ -660,7 +896,7 @@ class LoopOntologyTest(unittest.TestCase):
             self.assertEqual('article titles are exhausted', result['message'])
             self.assertEqual(not change, grow.set_task_schedule.called)
         grow.set_task_schedule.assert_called_once_with('app', 'task', 'off', 'article titles are exhausted',
-                                                       expected_revision=plan['revision'])
+                                                       adopt_seenical=False, expected_revision=plan['revision'])
 
     def test_worker_scans_large_pool_once_and_still_claims_each_title(self):
         grow = self.grow

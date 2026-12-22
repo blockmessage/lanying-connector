@@ -3017,7 +3017,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
     def test_empty_im_model_reply_sends_one_notice_without_charging_or_saving_it_as_output(self):
         m = importlib.import_module('openai_service')
         adapter = importlib.import_module('lanying_vendor_openai')
-        materials = types.SimpleNamespace(retrieval_scope=lambda *_: None)
+        materials = types.SimpleNamespace(retrieval_scope=lambda *_: None, message_ext=lambda msg: msg['ext'])
         config = {'from_user_id': '1', 'to_user_id': '2', 'send_from': '1',
                   'reply_from': '2', 'reply_to': '1', 'request_msg_id': 'image-question'}
         usage = {'prompt_tokens': 4555, 'completion_tokens': 1024, 'total_tokens': 5579,
@@ -3049,10 +3049,13 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             group_history = stub(m.group_history_repository, 'save_pending_reply')
             warning = stub(m.logging, 'warning')
             get_notice = stub(m.lanying_config, 'get_message_404', return_value='来自当前应用的异常回复')
-            for msg_type, stream, refusal in [('CHAT', True, ''), ('GROUPCHAT', False, ''),
-                                              ('CHAT', True, '无法回答'), ('CHAT', False, '无法回答')]:
-                with self.subTest(msg_type=msg_type, stream=stream, refusal=refusal):
-                    choice = {'finish_reason': 'stop' if refusal else 'length'}
+            for msg_type, stream, refusal, loop in [
+                    ('CHAT', True, '', False), ('GROUPCHAT', False, '', False),
+                    ('CHAT', True, '无法回答', False), ('CHAT', False, '无法回答', False),
+                    ('CHAT', True, '', True), ('CHAT', False, '', True),
+                    ('CHAT', True, '无法回答', True), ('CHAT', False, '无法回答', True)]:
+                with self.subTest(msg_type=msg_type, stream=stream, refusal=refusal, loop=loop):
+                    choice = {'finish_reason': 'stop' if refusal or (loop and not stream) else 'length'}
                     content = {'content': None, 'refusal': refusal}
                     upstream.json.return_value = {'choices': [dict(choice, message=content)], 'usage': usage}
                     chunks = [{'choices': [dict(choice, delta=content)]}, {'choices': [], 'usage': usage}]
@@ -3060,10 +3063,14 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                         ('data: ' + json.dumps(chunk) + '\n\n').encode() for chunk in chunks] + [b'data: [DONE]\n\n']
                     m.handle_chat_message_with_config(
                         dict(config, reply_msg_type=msg_type), {'vendor': 'openai', 'token_limit': 10000}, 'openai',
-                        {'type': msg_type, 'appId': 'app', 'msgId': 'image-question', 'content': '介绍图片内容'},
+                        {'type': msg_type, 'appId': 'app', 'msgId': 'image-question', 'content': '介绍图片内容',
+                         'ext': {'seenical_task_run_id': 'run'} if loop else {}},
                         {'model': 'gpt-5-mini', 'stream': stream, 'max_tokens': 1024}, {}, {}, 'default', {}, 0)
                     send.assert_called_once()
                     self.assertEqual(refusal or '来自当前应用的异常回复', send.call_args.args[1])
+                    outcome = 'content_filter' if refusal else 'empty_reply'
+                    self.assertEqual(outcome if loop else choice['finish_reason'],
+                                     send.call_args.args[2]['ai']['finish_reason'])
                     self.assertEqual([] if refusal else [mock.call('app')], get_notice.call_args_list)
                     get_notice.reset_mock()
                     stat.assert_called_once()
@@ -3076,7 +3083,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                         self.assertEqual(refusal, group_history.call_args.args[-1]['content'])
                     empty_logs = [call.args[1:] for call in warning.call_args_list
                                   if str(call.args[0]).startswith('Empty IM model reply')]
-                    self.assertEqual([] if refusal else [('image-question', 'openai', 'gpt-5-mini', 'length', 1024, 1024)],
+                    self.assertEqual([] if refusal else [('image-question', 'openai', 'gpt-5-mini', choice['finish_reason'], 1024, 1024)],
                                      empty_logs)
                     warning.reset_mock()
                     send.reset_mock()

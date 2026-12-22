@@ -3,6 +3,7 @@ import lanying_site_languages as site_languages
 import lanying_site_template as site_template
 import lanying_loop_ontology as ontology
 import logging
+from collections import Counter
 from contextlib import nullcontext
 from html.parser import HTMLParser
 import time
@@ -1800,6 +1801,8 @@ def unused_titles(redis, app_id, task_id, keywords, language, legacy_language, o
     # Share the scan within a worker slice. Before reporting exhaustion after
     # a claim, recheck titles other workers may have released during generation.
     def scan():
+        if owners is not None:
+            owners.clear()  # Count the current claims only once, including on a rescan.
         for start in range(0, len(keywords), 1024):
             titles = keywords[start:start + 1024]
             fields = [field for title in titles for field in (title, title + '\n')]
@@ -1975,21 +1978,13 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     if task_run is None:
         return {'result': 'error', 'message': 'task_run not exist'}
     task_id = task_run['task_id']
-    task = get_task(app_id, task_id)
-    if task is None:
+    current_task = get_task(app_id, task_id)
+    if current_task is None:
         return {'result': 'error', 'message': 'task not exist'}
     snapshot = json.loads(task_run.get('material_input_snapshot', '{}'))
-    task.update(snapshot)
+    task = {**current_task, **snapshot}
     article_count = task_run['article_count']
     start_from = task_run['start_from']
-    if article_count > 0 and start_from == article_count:
-        # A packaging retry uses only saved results, even if the title file is offline.
-        return finish_task_run(app_id, task_run_id, task_run)
-    chatbot_id = task['chatbot_id']
-    chatbot_info = lanying_chatbot.get_chatbot(app_id, chatbot_id)
-    if chatbot_info is None:
-        return {'result': 'error', 'message': 'chatbot not exist'}
-    chatbot_user_id = chatbot_info['user_id']
     article_language = task_run.get('article_language')
     if article_language not in site_languages.LANGUAGES:
         article_language = resolve_article_language(task)
@@ -2000,26 +1995,42 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
         'article_title_legacy_language', task.get('article_title_legacy_language', '')
     )
     redis = lanying_redis.get_redis_connection()
-    keywords = parse_keywords(task['keywords'])
-    # Never recalculate the batch size or pause the schedule on a partial pool.
-    try:
-        keywords.extend(parse_file_keywords(app_id, task_id, task['file_list']))
-    except (KeyError, TypeError, ValueError, OSError, RedisError) as error:
-        logging.warning('LOOP title file unavailable | app_id:%s run:%s reason:%s',
-                        app_id, task_run_id, type(error).__name__)
-        return {'result': 'error', 'message': 'Could not read the LOOP title file. Retry the batch.', 'retry': True}
-    candidates = None
-    owners = set()
-    if task.get('title_reuse', 'off') == 'off':
-        keywords = list(dict.fromkeys(keywords))
-        language = article_language if article_language_scoped == 'on' else ''
-        candidates = unused_titles(redis, app_id, task_id, keywords, language, article_title_legacy_language, owners)
     cycle_type = task_run.get('cycle_type', 'none')
+    language = article_language if article_language_scoped == 'on' else ''
+    owners = Counter()
 
-    def pause_exhausted_pool():
+    def read_title_pool():
+        keywords = parse_keywords(task['keywords'])
+        keywords.extend(parse_file_keywords(app_id, task_id, task['file_list']))
+        if task.get('title_reuse', 'off') != 'off':
+            return keywords, None
+        keywords = list(dict.fromkeys(keywords))
+        return keywords, unused_titles(redis, app_id, task_id, keywords, language, article_title_legacy_language, owners)
+
+    def pause_incomplete_article(message):
+        if (cycle_type != 'cycle' or current_task.get('cycle_type') != 'cycle'
+                or current_task.get('schedule') != 'on'):
+            return
+        # A retry can still be using the old title pool or writing instructions.
+        fields = ('keywords', 'file_list', 'title_reuse', 'article_language', 'chatbot_id',
+                  'prompt', 'article_prompt', 'word_count_min', 'word_count_max')
+        if any(current_task.get(key) != task.get(key) for key in fields):
+            return
+        # Session references can change independently of the plan revision.
+        requested = snapshot.get('requested_reference_document_ids', snapshot.get('reference_document_ids'))
+        if requested is not None and requested != (get_task(app_id, task_id) or {}).get('reference_document_ids', []):
+            return
+        try:
+            set_task_schedule(app_id, task_id, 'off', message,
+                              adopt_seenical=current_task.get('schedule_template') == 'seenical',
+                              expected_revision=current_task.get('revision', 0))
+        except WatchError:
+            logging.info('Skipped automatic pause after concurrent LOOP edit | app_id:%s task:%s', app_id, task_id)
+
+    def pause_exhausted_pool(keywords):
         latest = get_task(app_id, task_id)
         fields = ('keywords', 'file_list', 'title_reuse', 'article_language')
-        if not latest or any(latest.get(key) != task.get(key) for key in fields):
+        if not latest or latest.get('cycle_type') != 'cycle' or any(latest.get(key) != task.get(key) for key in fields):
             return
         if (latest.get('article_language_scoped', 'off') != article_language_scoped
                 or resolve_article_language(latest) != article_language):
@@ -2040,6 +2051,7 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
                 return
         try:
             set_task_schedule(app_id, task_id, 'off', 'article titles are exhausted',
+                              adopt_seenical=latest.get('schedule_template') == 'seenical',
                               expected_revision=latest.get('revision', 0))
         except WatchError:
             logging.info('Skipped automatic pause after concurrent LOOP edit | app_id:%s task:%s', app_id, task_id)
@@ -2050,9 +2062,35 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
             return {**error, 'message': error['message'] + ' Could not package the completed articles for download.'}
         return error
 
+    def finish_batch(keywords=None, candidates=None):
+        result = finish_task_run(app_id, task_run_id, task_run)
+        if result['result'] == 'ok' and cycle_type == 'cycle' and task.get('title_reuse', 'off') == 'off':
+            # A packaging retry must not depend on the title file. Check only after publication is queued.
+            try:
+                if keywords is None:
+                    keywords, candidates = read_title_pool()
+                if next(candidates, None) is None:
+                    pause_exhausted_pool(keywords)
+            except Exception:
+                logging.exception('Could not pause exhausted LOOP | app_id:%s task:%s', app_id, task_id)
+        return result
+
+    if article_count > 0 and start_from == article_count:
+        return finish_batch()
+    chatbot_id = task['chatbot_id']
+    chatbot_info = lanying_chatbot.get_chatbot(app_id, chatbot_id)
+    if chatbot_info is None:
+        return {'result': 'error', 'message': 'chatbot not exist'}
+    chatbot_user_id = chatbot_info['user_id']
+    try:
+        keywords, candidates = read_title_pool()
+    except (KeyError, TypeError, ValueError, OSError, RedisError) as error:
+        logging.warning('LOOP title file unavailable | app_id:%s run:%s reason:%s',
+                        app_id, task_run_id, type(error).__name__)
+        return {'result': 'error', 'message': 'Could not read the LOOP title file. Retry the batch.', 'retry': True}
     if len(keywords) == 0:
         if cycle_type == 'cycle':
-            pause_exhausted_pool()
+            pause_exhausted_pool(keywords)
         return {'result': 'error', 'message': 'article title not exist', 'retry': False}
     if cycle_type == 'none':
         article_count = len(keywords)
@@ -2086,16 +2124,43 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
                 if cycle_type == 'none' and i > 0:
                     break
                 elif cycle_type == 'cycle':
-                    pause_exhausted_pool()
+                    if i > 0:
+                        # A failed save may have left a claim without a corresponding article.
+                        if owners[task_run_id] + owners[task_run_id.encode()] > i:
+                            return with_partial_archive({'result': 'error', 'retry': False,
+                                'message': 'Some selected titles have no saved article. Check the batch before publishing.'})
+                        # Keep the plan size unchanged. A packaging retry needs only the saved articles.
+                        update_task_run_field(app_id, task_run_id, 'article_count', i)
+                        break
+                    pause_exhausted_pool(keywords)
             return with_partial_archive(result)
         keyword = result['data']['title']
-        result = do_run_task_article(
-            app_id, task_run, task, article_id, chatbot_user_id, keyword,
-            article_language, article_language_scoped, facts_prompt=facts_prompt
-        )
+        try:
+            result = do_run_task_article(
+                app_id, task_run, task, article_id, chatbot_user_id, keyword,
+                article_language, article_language_scoped, facts_prompt=facts_prompt
+            )
+        except conversation_deletion.Cancelled:
+            raise
+        except Exception:
+            if candidates is not None:
+                del_article_title_used(app_id, task_id, keyword, article_language, article_language_scoped)
+            raise
         if result['result'] == 'error':
             logging.info(f"do_run_task error | app_id:{app_id}, task_run_id:{task_run_id}, article_id:{article_id}, keyword:{keyword}, result:{result}")
-            if result['message'] == 'quota_not_enough':
+            if result.pop('pause_schedule', False):
+                try:
+                    pause_incomplete_article(result['message'])
+                except Exception:
+                    logging.exception('Could not pause incomplete LOOP | app_id:%s task:%s', app_id, task_id)
+                    result['message'] += ' Could not confirm the pause. Check the schedule.'
+                try:
+                    del_article_title_used(app_id, task_id, keyword, article_language, article_language_scoped)
+                except RedisError:
+                    # Cleanup must not turn a terminal generation error into a batch retry.
+                    logging.error('Could not confirm LOOP title release | app_id:%s run:%s', app_id, task_run_id)
+                    result['message'] += ' Could not confirm title release. Check the title pool before restarting.'
+            elif result['message'] == 'quota_not_enough':
                 if cycle_type == 'cycle':
                     set_task_schedule(app_id, task_id, "off", result['message'])
             return with_partial_archive(result)
@@ -2119,7 +2184,7 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
         if article_generate_num >= max_article_generate_num and i < article_count - 1:
             logging.info(f"do_run_task_internal partially finish | app_id:{app_id}, task_run_id:{task_run_id}, progress:{i+1}/{article_count}")
             return {'result': 'continue'}
-    return finish_task_run(app_id, task_run_id, task_run)
+    return finish_batch(keywords, candidates)
 
 
 def finish_task_run(app_id, task_run_id, task_run):
@@ -3930,6 +3995,16 @@ def parse_keywords(keywords):
 def handle_ai_response_error(result, default_error_message, app_id, task_id, title,
                              article_language='', article_language_scoped='off'):
     message = result['message']
+    if message == 'article_length_limit':
+        return {'result': 'error', 'retry': False, 'pause_schedule': True,
+                'message': 'Article reached the length limit before completion. Shorten the requested article and start a new run.'}
+    if message == 'article_content_filter':
+        return {'result': 'error', 'retry': False, 'pause_schedule': True,
+                'message': 'A content filter stopped generation. Review the title and writing instructions before starting a new run.'}
+    if message == 'article_empty_reply':
+        del_article_title_used(app_id, task_id, title, article_language, article_language_scoped)
+        return {'result': 'error', 'retry': False,
+                'message': 'The model returned no article text. Start a new run.'}
     if message in ["rate_limit_reached", "no_quota", "quota_not_enough", "message_per_month_per_user_limit_reached", "deduct_failed", "service_is_expired"]:
         del_article_title_used(
             app_id, task_id, title, article_language, article_language_scoped
@@ -4001,6 +4076,10 @@ def generate_article(app_id, task_id, task_run_id, keyword, from_user_id, chatbo
         ext = lanying_utils.safe_json_loads(text_result['data']['messages'][0].get('ext',''))
         ai = ext.get('ai', {})
         finish_reason = ai.get('finish_reason', '')
+        if finish_reason == 'content_filter':
+            return {'result': 'error', 'message': 'article_content_filter'}
+        if finish_reason == 'empty_reply' or not article_text.strip():
+            return {'result': 'error', 'message': 'article_empty_reply'}
         logging.info(f"generate_article got article_text | finish_reason: {finish_reason}, i={i}, app_id:{app_id}, task_run_id:{task_run_id}, article_text_len={len(article_text)}, word_count_expect_min:{word_count_expect_min}, word_count_expect_max:{word_count_expect_max}")
         if len(article_text) < 100:
             antispam_message = lanying_config.get_message_antispam(app_id)
@@ -4019,6 +4098,8 @@ def generate_article(app_id, task_id, task_run_id, keyword, from_user_id, chatbo
                            '从断点继续，只输出后续正文，不要重复标题、元数据或上文。')
         else:
             text_prompt = "请接着上次的回答继续生成，直接输出内容，保持文章连贯，不要有多余内容。"
+    else:
+        return {'result': 'error', 'message': 'article_length_limit'}
     metadata, now_article_text = parse_content_metadata(now_article_text)
     article_url_prefix = find_metadata_key(metadata, 'url', '')
     return {'result': 'ok', 'article_text': now_article_text, 'article_url_prefix': article_url_prefix,  "message_quota_usage": message_quota_usage}
@@ -4154,6 +4235,12 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
         )
     article_url_prefix = text_result['article_url_prefix']
     article_text = text_result['article_text']
+
+    def save_failed(error):
+        if task.get('title_reuse', 'off') == 'off':
+            del_article_title_used(app_id, task_id, keyword, article_language, article_language_scoped)
+        return error
+
     generated_title = find_title_from_content(article_text)
     if generated_title == '无标题':
         generated_title = keyword
@@ -4199,7 +4286,7 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
         increase_task_field_by_float(app_id, task_id, "image_message_quota_usage", article_image_message_quota_usage)
         image_attachment = lanying_utils.safe_json_loads(image_result['data']['messages'][0]['attachment'])
         if 'url' not in image_attachment:
-            return {'result': 'error', 'message': 'failed to generate image'}
+            return save_failed({'result': 'error', 'message': 'failed to generate image'})
         url = image_attachment['url']
         config = get_dummy_lanying_connector(app_id)
         image_png_filename = lanying_utils.get_temp_filename(app_id, ".png")
@@ -4207,12 +4294,12 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
         extra = {'image_type': '1'}
         result = lanying_im_api.download_url(config, app_id, chatbot_user_id, url, image_png_filename, extra)
         if result['result'] == 'error':
-            return result
+            return save_failed(result)
         lanying_image.png_to_jpg(image_png_filename, image_jpg_filename)
         image_object_name = f"{article_id}_{now}_1.jpg"
         result = lanying_file_storage.upload(image_object_name, image_jpg_filename)
         if result['result'] == 'error':
-            return result
+            return save_failed(result)
         article_info['image_file'] = image_object_name
         article_info['image_message_quota_usage'] = article_image_message_quota_usage
         image_str = f'![]({image_object_name})'
@@ -4231,7 +4318,7 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
         markdown_object_name = make_clean_url(f"{article_url_prefix}-{article_id}-{now}") + ".md"
     result = lanying_file_storage.upload(markdown_object_name, markdown_filename)
     if result['result'] == 'error':
-        return result
+        return save_failed(result)
     article_info['markdown_file'] = markdown_object_name
     article_info['summary'] = article_text[:100]
     incr_article_title_statistic(

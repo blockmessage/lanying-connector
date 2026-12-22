@@ -1662,6 +1662,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
                     delta = next((part for index, part in choices if index == 0), None)
                     if delta is None:
                         continue
+                    if delta.get('refusal'):
+                        response['_refused'] = True
                     delta_content = delta.get('content') or delta.get('refusal') or ''
                     delta_reasoning_content = delta.get('reasoning_content') or ''
                     if delta.get('finish_reason'):
@@ -2380,6 +2382,14 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
     reply = reply_result.reply
     audio_reply = reply_result.audio_reply
     reply_ext = reply_result.reply_ext
+    if run_ext.get('seenical_task_run_id'):
+        # Preserve the model outcome before IM substitutes a user-facing notice.
+        choices = tool_result.response.get('choices')
+        ai = reply_ext['ai']
+        if tool_result.response.get('_refused') or (choices and choices[0]['message'].get('refusal')):
+            ai['finish_reason'] = 'content_filter'
+        elif reply_result.empty_notice and ai.get('finish_reason') != 'content_filter':
+            ai['finish_reason'] = 'empty_reply'
     command = reply_result.command
     stream_msg_id = reply_result.stream_msg_id
     is_stream = reply_result.is_stream
