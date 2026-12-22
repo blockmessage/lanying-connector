@@ -7,12 +7,15 @@ import types
 import unittest
 from unittest import mock
 
+from requests.exceptions import RequestException
+from sqlalchemy.exc import OperationalError
+
 
 def load_agent_tools():
     module_name = "lanying_agent_tools_test"
     sys.modules.pop(module_name, None)
     stubs = {
-        "requests": types.SimpleNamespace(RequestException=Exception),
+        "requests": types.SimpleNamespace(RequestException=RequestException),
         "lanying_ai_plugin": types.SimpleNamespace(),
         "lanying_chatbot": types.SimpleNamespace(get_chatbot=lambda app_id, chatbot_id: None),
         "lanying_grow_ai": types.SimpleNamespace(
@@ -273,6 +276,29 @@ class AgentToolsTest(unittest.TestCase):
             self.assertEqual(set(m.WRITING_TEMPLATE_FILES), set(catalog["writing_template"]["files"]))
             self.assertTrue(m.sync_public_catalog()["unchanged"])
             tree.assert_called_once()
+            config.update(owner="lanying-ai", repository_url="https://github.com/lanying-ai/seenical-skills")
+            # A partial migration must not replace a working catalog with a legacy one.
+            commit.return_value = "b" * 40
+            tree.return_value = paths - template.keys()
+            with mock.patch.object(m.lanying_agent_tools_storage, "save_public_skill_catalog",
+                                   return_value={"result": "ok"}) as save:
+                result = m.sync_public_catalog()
+                self.assertEqual("error", result["result"])
+                self.assertIn("writing template missing", result["message"])
+                save.assert_not_called()
+            self.assertEqual(catalog, m.public_catalog_view())
+            # The new repository may start from the very same commit as the original.
+            commit.return_value = "a" * 40
+            tree.return_value = paths
+            with mock.patch.object(m.lanying_agent_tools_storage, "save_public_skill_catalog",
+                                   side_effect=OperationalError("INSERT", {}, TimeoutError("write timeout"))):
+                result = m.sync_public_catalog()
+                self.assertEqual({"result": "error", "message": "failed to save public Skill catalog"}, result)
+                self.assertEqual(catalog, m.public_catalog_view())
+            self.assertEqual("ok", m.sync_public_catalog()["result"])
+            catalog = m.public_catalog_view()
+            self.assertEqual(config["repository_url"], m.get_public_catalog()["repository_url"])
+            self.assertEqual(set(m.WRITING_TEMPLATE_FILES), set(catalog["writing_template"]["files"]))
             commit.return_value = "b" * 40
             for path, extra in ((entry, "{{session_title}}"), (entry, "[typo](references/ontolgy.md)"),
                                 (guide, "[typo](publish.md)"),
@@ -292,7 +318,8 @@ class AgentToolsTest(unittest.TestCase):
         m = self.module
         config = dict(owner="maxim-top", repo="seenical-skills", ref="main")
         paths = {m.WRITING_TEMPLATE_ROOT + name for name in m.WRITING_TEMPLATE_FILES}
-        for override in ({"owner": "other"}, {"repo": "other"}, {"ref": "feature"}):
+        for override in ({"owner": "other"}, {"repo": "other"}, {"ref": "feature"},
+                         {"owner": "lanying-ai", "repo": "other"}, {"owner": "lanying-ai", "ref": "feature"}):
             with self.assertRaisesRegex(ValueError, "untrusted"):
                 m._read_writing_template({**config, **override}, "a"*40, paths, 1000)
         with self.assertRaisesRegex(ValueError, "unsupported"):
@@ -634,6 +661,22 @@ class AgentToolsTest(unittest.TestCase):
                 "get_active_public_skill_catalog", side_effect=RuntimeError("mysql down")), mock.patch.object(
                 self.module.logging, "exception"):
             self.assertIsNone(self.module.get_public_catalog())
+
+    def test_catalog_sync_stops_when_active_catalog_read_fails(self):
+        m = self.module
+        config = dict(owner="lanying-ai", repo="seenical-skills", ref="main")
+        with mock.patch.object(m, "_redis", return_value=self.redis), \
+                mock.patch.object(m, "_public_repository_config", return_value=config), \
+                mock.patch.object(m, "_github_commit", return_value="a" * 40), \
+                mock.patch.object(m, "_github_tree") as tree, \
+                mock.patch.object(m.lanying_agent_tools_storage, "get_active_public_skill_catalog",
+                                  side_effect=TimeoutError("read timeout")), \
+                mock.patch.object(m.lanying_agent_tools_storage, "save_public_skill_catalog") as save:
+            result = m.sync_public_catalog()
+            self.assertEqual("error", result["result"])
+            tree.assert_not_called()
+            save.assert_not_called()
+            self.assertIsNone(self.redis.get(m.PUBLIC_CATALOG_CACHE_KEY))
 
     def test_matching_seenical_capability_loads_complete_official_skill(self):
         catalog = self.activate_catalog()

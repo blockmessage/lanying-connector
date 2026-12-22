@@ -22,6 +22,7 @@ from urllib.parse import parse_qsl, urlparse, urlunparse
 
 import requests
 import yaml
+from sqlalchemy.exc import SQLAlchemyError
 
 import lanying_ai_plugin
 import lanying_agent_tools_storage
@@ -2486,8 +2487,8 @@ def _writing_markdown_links(name, content):
 
 def _read_writing_template(config, source_commit, paths, remaining_bytes):
     # These two Python files are distributed as text, never run on the server.
-    if (config['owner'].lower(), config['repo'].lower(), config['ref']) != (
-            'maxim-top', 'seenical-skills', 'main'):
+    if (config['owner'].lower() not in ('maxim-top', 'lanying-ai')
+            or config['repo'].lower() != 'seenical-skills' or config['ref'] != 'main'):
         raise ValueError('untrusted writing template source')
     if not re.fullmatch(r'[0-9a-f]{40}', source_commit):
         raise ValueError('invalid writing template revision')
@@ -2683,13 +2684,16 @@ def _cache_public_catalog(catalog):
     pipe.execute()
 
 
-def get_public_catalog():
+def get_public_catalog(*, for_sync=False):
     cached = _load(_redis().get(PUBLIC_CATALOG_CACHE_KEY), None)
     if cached:
         return cached
     try:
         catalog = lanying_agent_tools_storage.get_active_public_skill_catalog()
-    except Exception:
+    except Exception as error:
+        if for_sync:
+            # A failed read cannot establish that this is the first sync.
+            raise ValueError('failed to load active public Skill catalog') from error
         logging.exception('failed to load public Skill catalog from MySQL')
         return None
     if catalog:
@@ -2727,7 +2731,7 @@ def sync_public_catalog():
         config = _public_repository_config()
         source_commit = _github_commit(
             config['owner'], config['repo'], config['ref'], '')
-        current = get_public_catalog()
+        current = get_public_catalog(for_sync=True)
         # A previous Connector may have cached this SHA before it knew about templates.
         if (current and current.get('source_commit') == source_commit
                 and current.get('repository_url') == config['repository_url']
@@ -2742,9 +2746,7 @@ def sync_public_catalog():
         catalog = _normalize_public_skill_catalog(
             config, source_commit, manifest_text, manifest_sha,
             repository_files)
-        if (current and current.get('writing_template') and not catalog.get('writing_template')
-                and current.get('repository_url') == config['repository_url']
-                and current.get('ref') == config['ref']):
+        if current and current.get('writing_template') and not catalog.get('writing_template'):
             raise ValueError('writing template missing from repository')
         persisted = lanying_agent_tools_storage.save_public_skill_catalog(catalog)
         if persisted.get('result') != 'ok':
@@ -2756,6 +2758,8 @@ def sync_public_catalog():
         return {'result': 'error', 'message': str(error)}
     except requests.RequestException:
         return {'result': 'error', 'message': 'failed to read public Skill repository'}
+    except SQLAlchemyError:
+        return {'result': 'error', 'message': 'failed to save public Skill catalog'}
 
 
 def _rate_limit_notification(remote_addr):
