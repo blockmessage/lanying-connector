@@ -37,21 +37,6 @@ def decode(raw):
     return json.loads(raw, object_pairs_hook=ontology.unique_fields, parse_constant=ontology.reject_constant)
 
 
-def download(url, limit):
-    # Only platform URLs derived from a validated site name and local paths.
-    # No redirects, environment credentials, GitHub headers or client cookies.
-    with requests.Session() as session:
-        session.trust_env = False
-        with session.get(url, stream=True, timeout=(2, 4), allow_redirects=False,
-                         headers={'Cache-Control': 'no-cache', 'Accept-Encoding': 'identity'}) as response:
-            if response.status_code != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity':
-                raise ValueError('Not publicly accessible')
-            body = response.raw.read(limit + 1)
-            if not body or len(body) > limit:
-                raise ValueError('Invalid public response')
-            return body
-
-
 def public_path(source, root_language, advertised):
     # Do not fetch an arbitrary URL supplied by the index. Use a canonical GitBook
     # article path, excluding directory pages, fragments and double encoding.
@@ -67,7 +52,7 @@ def public_path(source, root_language, advertised):
         return quote(expected)
 
 
-def article(row):
+def article(row, download):
     body = download(row['url'], 2 * 1024 * 1024)
     html = BeautifulSoup(body, 'html.parser')
     for node in html.find_all('script', type='application/ld+json'):
@@ -82,7 +67,7 @@ def article(row):
     raise ValueError('No current public article')
 
 
-def evidence(rows, preview_seed=None, *, name_count=0, exact_count=0):
+def evidence(rows, site, *, preview_seed=None, name_count=0, exact_count=0):
     preview = preview_seed is not None
     page_keys = [(row['url'], row['source_blob_sha']) for row in rows]
     keys = list(dict.fromkeys(page_keys))
@@ -107,7 +92,7 @@ def evidence(rows, preview_seed=None, *, name_count=0, exact_count=0):
             continue
         if key not in pages:
             try:
-                pages[key] = article(row)
+                pages[key] = article(row, site.download)
             except (ValueError, OSError, TransportError):  # raw.read can raise urllib3 errors directly
                 pages[key] = None
         if pages[key]:
@@ -118,6 +103,11 @@ def evidence(rows, preview_seed=None, *, name_count=0, exact_count=0):
                 break
     if rows and not results:
         raise ValueError('No verified pages')
+    if results:
+        # Only change the public links after verification on the hosted origin.
+        base = site.citation_base()
+        for item in results:
+            item['url'] = base + urlsplit(item['url']).path
     return results
 
 
@@ -178,6 +168,39 @@ class Published:
             raise ValueError('Ambiguous site')
         self.base = grow.make_site_full_url(self.name).rstrip('/')
 
+    def citation_base(self):
+        first = None
+        try:
+            for domain in self.grow.bound_site_domains(self.site):
+                if (domain.get('site_name') != self.name or domain.get('state') != 'ready'
+                        or domain.get('cdn_status', 'online') != 'online'):
+                    continue
+                base = 'https://' + domain['domain_name']
+                if domain['domain_id'] == self.site.get('domain_id'):
+                    return base
+                first = first or base
+        except (RedisError, TimeoutError) as error:
+            logging.warning('MCP display domain unavailable for %s (%s)', self.name, type(error).__name__)
+            return self.base
+        return first or self.base
+
+    def download(self, url, limit):
+        # The hosted origin is fixed by the site binding. Never forward its token to a redirect.
+        if not url.startswith(self.base + '/'):
+            raise ValueError('Unexpected site URL')
+        headers = {'Cache-Control': 'no-cache', 'Accept-Encoding': 'identity',
+                   'Cdn-Token': self.site['site_cdn_token']}
+        with requests.Session() as session:
+            session.trust_env = False
+            with session.get(url, stream=True, timeout=(2, 4), allow_redirects=False,
+                             headers=headers) as response:
+                if response.status_code != 200 or response.headers.get('Content-Encoding', 'identity') != 'identity':
+                    raise ValueError('Hosted page unavailable')
+                body = response.raw.read(limit + 1)
+                if not body or len(body) > limit:
+                    raise ValueError('Invalid public response')
+                return body
+
     def active(self):
         return (self.site.get('status') == 'normal'
                 and (self.grow.get_service_status(self.app_id) or {}).get('status') == 'normal')
@@ -197,7 +220,7 @@ class Published:
                 or release.get('branch') != (site.get('github_base_branch') or 'master')
                 or not valid_scope(scope, site)):
             raise ValueError('Unverified publication')
-        raw = download(self.base + '/' + ontology.INDEX, ontology.INDEX_AND_SUMMARY_LIMIT)
+        raw = self.download(self.base + '/' + ontology.INDEX, ontology.INDEX_AND_SUMMARY_LIMIT)
         index = decode(raw)
         # Cache release metadata and stale positions, never facts, credentials or grants.
         digest = blob_sha(raw)
@@ -244,7 +267,7 @@ class Published:
         return bool(self.access.get('languages'))
 
     def view(self, access):
-        data = dict(status='ok', enabled=bool(access.get('languages')), website=self.base + '/',
+        data = dict(status='ok', enabled=bool(access.get('languages')), website=self.citation_base() + '/',
                     revision=access.get('revision', ''))
         if data['enabled']:
             data.update(languages=access['languages'], sections=access['sections'],
@@ -289,7 +312,7 @@ class Published:
             token = seed + hashlib.sha256(json.dumps(check, sort_keys=True).encode()).hexdigest()
             if action == 'enable' and (data.get('confirmed') is not True or data.get('preview') != token):
                 return {'status': 'changed'}
-            samples = evidence([row for _, row in rows], preview_seed=seed)
+            samples = evidence([row for _, row in rows], self, preview_seed=seed)
             if not self.active():
                 return {'status': 'unavailable'}
             if action == 'preview':
@@ -339,7 +362,8 @@ class Published:
                 text = ' '.join([*labels, row['facts']]).casefold()
                 if all(word in text for word in words):
                     hits.append(row)
-        results = evidence(names + aliases + hits, name_count=len(names), exact_count=len(names) + len(aliases))
+        results = evidence(names + aliases + hits, self, name_count=len(names),
+                           exact_count=len(names) + len(aliases))
         if not self.active() or not self.current(self.redis):
             raise ValueError('Publication changed')
         return results

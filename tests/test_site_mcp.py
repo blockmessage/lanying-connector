@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import os
+from io import BytesIO
 from pathlib import Path
 import sys
 import unittest
@@ -21,6 +22,7 @@ class SiteMcpTest(unittest.TestCase):
         grow = self.grow = load_grow_ai()
         grow.get_github_org = lambda: 'team'
         grow.get_service_status = Mock(return_value={'status': 'normal'})
+        grow.calc_site_cdn_token = Mock(return_value='test-site-secret')
         grow.lanying_utils = Mock()
         grow.lanying_utils.get_internet_connector_server.return_value = 'https://api.example.org/'
         grow.lanying_redis = mcp.lanying_redis
@@ -37,15 +39,16 @@ class SiteMcpTest(unittest.TestCase):
         redis.hget.side_effect = lambda k, f: redis.hgetall(k).get(f.encode())
         redis.hmget.side_effect = lambda k, *fields: [redis.hget(k, f) for f in fields]
         redis.hexists.side_effect = lambda k, f: f in hashes.get(k, {})
-        redis.hset.side_effect = lambda k, f=None, v=None, mapping=None: hashes[k].update(mapping or {f: v})
+        redis.hset.side_effect = lambda k, f=None, v=None, mapping=None: hashes.setdefault(k, {}).update(mapping or {f: v})
         redis.hdel.side_effect = lambda k, f: hashes[k].pop(f, None)
         redis.transaction.side_effect = lambda fn, *a, **kw: fn(redis)
         redis.get.side_effect = strings.get
         redis.setex.side_effect = lambda k, ttl, v: strings.update({k: v.encode()})
         redis.incr.return_value = 1
+        self.get_page = Mock(side_effect=self.download)
         for mocker in [patch.object(mcp.lanying_redis, 'get_redis_connection', return_value=redis),
                        patch.dict(os.environ, LANYING_CONNECTOR_ACCESS_TOKEN='internal'),
-                       patch.object(mcp, 'download', side_effect=self.download)]:
+                       patch.object(mcp.requests.Session, 'get', self.get_page)]:
             mocker.start()
             self.addCleanup(mocker.stop)
         self.repo = Mock()
@@ -80,9 +83,15 @@ class SiteMcpTest(unittest.TestCase):
         entries.append(dict(path=mcp.ontology.INDEX, mode='100644', sha=mcp.blob_sha(raw)))
         self.repo.request.return_value = dict(tree=entries, truncated=False)
 
-    def download(self, url, limit):
-        self.assertTrue(url.startswith('https://abcdef.site.chatai101.com/'))
-        return self.pages[mcp.urlsplit(url).path]
+    def download(self, url, *, headers, allow_redirects, **kwargs):
+        path = mcp.urlsplit(url).path
+        self.assertEqual(url, 'https://abcdef.site.chatai101.com' + path)
+        self.assertFalse(allow_redirects)
+        self.assertEqual(headers['Cdn-Token'], 'test-site-secret')
+        response = mcp.requests.Response()
+        response.status_code = 200
+        response.raw = BytesIO(self.pages[path])
+        return response
 
     def manage(self, action, **params):
         data = dict(app_id='app', site_id='7', action=action, revision='')
@@ -149,8 +158,9 @@ class SiteMcpTest(unittest.TestCase):
         self.site['deploy_result'] = 'failed'
         self.assertEqual(self.call().status_code, 503)
         self.site['deploy_result'] = 'success'
-        with patch.object(mcp, 'article', side_effect=lambda row: self.site.pop('mcp_access')):
+        with patch.object(mcp, 'article', side_effect=lambda row, download: self.site.pop('mcp_access')):
             self.assertEqual(self.call().status_code, 503)
+        self.assertNotIn('mcp_access', self.site)
 
     def test_root_language_is_not_necessarily_the_default(self):
         self.site['site_languages_published_default'] = 'en'
@@ -223,17 +233,57 @@ class SiteMcpTest(unittest.TestCase):
 
     def test_restrict_requires_strict_subset_and_no_network(self):
         rev = self.enable(('pricing', 'wiki'))
-        mcp.download.reset_mock()
+        self.get_page.reset_mock()
         self.site['deploy_result'] = 'failed'
         for sections in (['wiki', 'pricing'], ['qa'], ['pricing', 'qa']):
             result = self.manage('restrict', revision=rev, languages=['zh-hans'], sections=sections)
             self.assertEqual(result['status'], 'invalid')
         saved = self.manage('restrict', revision=rev, languages=['zh-hans'], sections=['pricing'])
         self.assertEqual(saved['sections'], ['pricing'])
-        mcp.download.assert_not_called()
+        self.get_page.assert_not_called()
         self.assertEqual(self.manage('disable', revision=rev)['status'], 'changed')
         self.site['deploy_result'] = 'success'
         self.assertEqual(self.call(dict(self.args, section='wiki')).json['result']['content'][0]['text'], mcp.EMPTY)
+
+    def test_domain_timeout_does_not_block_revocation(self):
+        rev = self.enable(('pricing', 'wiki'))
+        self.site['domain_id'] = '9'
+
+        def transaction(fn, *args, **kwargs):
+            with patch.object(self.grow, 'get_custom_domain_info') as domain:
+                result = fn(self.redis)
+                domain.assert_not_called()
+            return result
+
+        self.redis.transaction.side_effect = transaction
+        with patch.object(self.grow, 'get_custom_domain_info', side_effect=mcp.RedisError('domain timeout')):
+            current = self.manage('get')
+            self.assertEqual(current['website'], 'https://abcdef.site.chatai101.com/')
+            saved = self.manage('restrict', revision=rev, languages=['zh-hans'], sections=['pricing'])
+            self.assertEqual(saved['sections'], ['pricing'])
+            self.assertEqual(self.manage('get')['sections'], ['pricing'])
+            self.assertEqual(self.call(dict(self.args, section='wiki')).json['result']['content'][0]['text'], mcp.EMPTY)
+            result = self.call(dict(self.args, section='pricing'))
+            self.assertEqual(result.status_code, 200)
+            row, = json.loads(result.json['result']['content'][0]['text'])
+            self.assertEqual(row['url'], 'https://abcdef.site.chatai101.com/pricing/plan.html')
+            self.assertFalse(self.manage('disable', revision=saved['revision'])['enabled'])
+        self.assertEqual(self.call().status_code, 404)
+
+    def test_domain_timeout_only_changes_citation_links(self):
+        self.site['domain_id'] = '9'
+        key = self.grow.get_custom_domain_info_key('app', '7', '9')
+        self.redis.hset(key, mapping=dict(domain_id='9', domain_name='kb.example.org', site_name='abcdef', state='ready'))
+        scope = dict(languages=['zh-hans'], sections=['pricing'])
+        with patch.object(self.grow, 'get_custom_domain_info', side_effect=TimeoutError()):
+            preview = self.manage('preview', **scope)
+            self.assertEqual(preview['status'], 'ok')
+            self.assertEqual(preview['sample']['url'], 'https://abcdef.site.chatai101.com/pricing/plan.html')
+            saved = self.manage('enable', confirmed=True, preview=preview['preview'], **scope)
+            tested = self.manage('test', arguments=self.args, revision=saved['revision'])
+            self.assertEqual(tested['results'], [preview['sample']])
+        row, = json.loads(self.call().json['result']['content'][0]['text'])
+        self.assertEqual(row, dict(preview['sample'], url='https://kb.example.org/pricing/plan.html'))
 
     def test_failed_access_write_is_not_a_display_error(self):
         rev = self.enable()
@@ -330,15 +380,15 @@ class SiteMcpTest(unittest.TestCase):
                 self.assertEqual(self.manage('preview', **params)['status'], 'unavailable')
                 self.assertEqual(self.call(dict(self.args, query='每月')).status_code, 503)
                 sample.side_effect = lambda keys, n: keys[-n:]
-                mcp.download.reset_mock()
+                self.get_page.reset_mock()
                 preview = self.manage('preview', **params)
                 self.assertEqual((preview['count'], preview['candidates']), (1, 6))
-                self.assertEqual(mcp.download.call_count, 6)  # index + five pages
+                self.assertEqual(self.get_page.call_count, 6)  # index + five pages
                 self.assertEqual(self.call(dict(self.args, query='每月')).status_code, 200)
-            mcp.download.reset_mock()
+            self.get_page.reset_mock()
             self.assertEqual(self.call().status_code, 200)
-            self.assertTrue(mcp.download.call_args_list[1].args[0].endswith('/pricing/plan.html'))
-            self.assertLessEqual(mcp.download.call_count, 6)
+            self.assertTrue(self.get_page.call_args_list[1].args[0].endswith('/pricing/plan.html'))
+            self.assertLessEqual(self.get_page.call_count, 6)
 
     def test_fallback_id_is_searchable_but_does_not_outrank_an_alias(self):
         self.enable(('pricing', 'wiki'))
@@ -395,7 +445,7 @@ class SiteMcpTest(unittest.TestCase):
             # Several entities can cite one article. That page costs only one read.
             index['entities'].insert(0, dict(index['entities'][0], name='同页条目'))
             self.replace_index(index)
-            mcp.download.reset_mock()
+            self.get_page.reset_mock()
             with patch.object(mcp.random.Random, 'sample', side_effect=lambda keys, n: keys[-n:]) as sample:
                 result = self.call()
             if position == 5:
@@ -404,7 +454,7 @@ class SiteMcpTest(unittest.TestCase):
             rows = json.loads(result.json['result']['content'][0]['text'])
             self.assertIn('299 元', rows[0]['facts'])
             self.assertEqual(len(rows), 1 + (5 - position))
-            self.assertEqual(mcp.download.call_count, 6)  # index + five distinct pages
+            self.assertEqual(self.get_page.call_count, 6)  # index + five distinct pages
 
     def test_confirmation_rechecks_the_same_sample_and_rejects_stale_pages(self):
         self.six_pages(5)
@@ -414,14 +464,14 @@ class SiteMcpTest(unittest.TestCase):
             self.pages[url] = self.pages['/pricing/plan.html'].replace(b'/pricing/plan.html', url.encode())
         preview = self.manage('preview', **data)
         self.assertEqual(preview['count'], 5)
-        sampled = mcp.download.call_args_list[:]
+        sampled = self.get_page.call_args_list[:]
         for url in self.pages:
             if url.endswith('.html'):
                 self.pages[url] = b'<html>Sign in</html>'
-        mcp.download.reset_mock()
+        self.get_page.reset_mock()
         result = self.manage('enable', confirmed=True, preview=preview['preview'], **data)
         self.assertEqual(result['status'], 'unavailable')
-        self.assertEqual(mcp.download.call_args_list, sampled)
+        self.assertEqual(self.get_page.call_args_list, sampled)
         self.assertFalse(self.manage('get')['enabled'])
 
     def test_layout_timeout_recovers_at_deployed_sha_only(self):
@@ -460,11 +510,11 @@ class SiteMcpTest(unittest.TestCase):
 
     def test_one_network_failure_is_isolated_and_closure_during_lookup_is_honored(self):
         self.enable(('wiki', 'pricing'))
-        def fetch(url, limit):
+        def fetch(url, **kwargs):
             if '/pricing/' in url:
                 raise mcp.TransportError('response interrupted')
-            return self.download(url, limit)
-        with patch.object(mcp, 'download', side_effect=fetch):
+            return self.download(url, **kwargs)
+        with patch.object(mcp.requests.Session, 'get', side_effect=fetch):
             self.assertIn('仅限百科', self.call().json['result']['content'][0]['text'])
         self.grow.get_service_status.side_effect = [{'status': 'normal'}, {'status': 'stopped'}]
         self.assertEqual(self.call().status_code, 503)
@@ -478,6 +528,66 @@ class SiteMcpTest(unittest.TestCase):
         self.assertEqual(self.call(dict(self.args, language='en')).json['result']['content'][0]['text'], mcp.EMPTY)
         self.site['mcp_access'] = self.grow.trim_mcp_access(self.site['mcp_access'], set(), True)
         self.assertEqual(self.call().status_code, 404)
+
+    def test_cdn_token_stays_on_the_bound_host(self):
+        self.site.update(domain_id='9', custom_site_url='https://customer.example.org/')
+        domain = dict(domain_id='9', domain_name='customer.example.org', site_name='abcdef', state='ready')
+        self.redis.hset(self.grow.get_custom_domain_info_key('app', '7', '9'), mapping=domain)
+        scope = dict(languages=['zh-hans'], sections=['pricing'])
+        preview = self.manage('preview', **scope)
+        saved = self.manage('enable', confirmed=True, preview=preview['preview'], **scope)
+        result = self.call(headers={'Cdn-Token': 'untrusted-client-token'})
+        self.assertEqual(result.status_code, 200)
+        row, = json.loads(result.json['result']['content'][0]['text'])
+        self.assertIn('99 元', row['facts'])
+        self.assertEqual(saved['website'], 'https://customer.example.org/')
+        self.assertEqual(row['url'], 'https://customer.example.org/pricing/plan.html')
+        self.assertEqual(preview['sample']['url'], row['url'])
+        self.assertNotIn('test-site-secret', json.dumps([preview, saved, result.json, self.site]))
+        self.assertNotIn('test-site-secret', str(self.redis.setex.call_args_list))
+
+        self.get_page.reset_mock()
+        site = mcp.Published(self.grow, self.redis, 'app', '7')
+        with self.assertRaises(ValueError):
+            site.download('https://abcdef.site.chatai101.com.other.invalid/article.html', 100)
+        self.get_page.assert_not_called()
+
+        redirect = mcp.requests.Response()
+        redirect.status_code = 302
+        redirect.headers['Location'] = self.site['custom_site_url']
+        redirect.raw = BytesIO()
+        self.get_page.side_effect = [redirect]
+        with self.assertLogs(level='WARNING') as logs:
+            self.assertEqual(self.call().status_code, 503)
+        self.get_page.assert_called_once()
+        self.assertFalse(self.get_page.call_args.kwargs['allow_redirects'])
+        self.assertNotIn('test-site-secret', str(logs.output))
+
+    def test_citations_follow_live_domains_without_changing_download_origin(self):
+        self.site.update(domain_id='2', domain_ids='["1","2"]', custom_site_url='https://stale.example.org/')
+
+        def update(domain_id, **fields):
+            key = self.grow.get_custom_domain_info_key('app', '7', domain_id)
+            self.redis.hset(key, mapping=dict(fields, domain_id=domain_id))
+
+        def check(host):
+            row, = json.loads(self.call().json['result']['content'][0]['text'])
+            self.assertEqual(row['url'], 'https://' + host + '/pricing/plan.html')
+
+        for domain_id, host in [('1', 'other.example.org'), ('2', 'main.example.org')]:
+            update(domain_id, domain_name=host, site_name='abcdef', state='ready', cdn_status='online')
+        self.enable()
+        check('main.example.org')
+        update('2', cdn_status='offline')
+        check('other.example.org')
+        update('1', site_name='ghijkl')
+        check('abcdef.site.chatai101.com')
+        update('2', cdn_status='online', state='wait_cname')
+        check('abcdef.site.chatai101.com')
+        update('2', state='ready')
+        check('main.example.org')
+        self.pages['/pricing/plan.html'] = b'<html>No current version</html>'
+        self.assertEqual(self.call().status_code, 503)
 
     def test_transport_and_url_boundaries(self):
         self.enable()
