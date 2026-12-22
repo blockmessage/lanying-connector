@@ -80,11 +80,14 @@ class HostingTest(unittest.TestCase):
             self.assertEqual(pending['workspace_id'], legacy['workspace_id'])
             new = self.create(creation_key='b' * 32)
             self.assertEqual(2, len(self.platform.creations))
-            for view, org, token in [(legacy, 'platform', 'platform-secret'), (new, 'new-org', 'second')]:
-                name = org + '/seenical-materials-' + view['workspace_id']
+            for view, prefix, token in [(legacy, 'platform/seenical-materials-', 'platform-secret'),
+                                        (new, 'new-org/seenical-raw-', 'second')]:
+                name = prefix + view['workspace_id']
                 self.assertEqual(name, view['repository'])
                 self.assertTrue(any(r == name and t == token and b['private'] for r, t, b in self.platform.creations))
                 row = sync.load('a', view['workspace_id'])
+                with self.assertRaisesRegex(SyncError, 'identity_changed'):
+                    hosting.managed_repository(dict(row, repository=prefix + 'other'), verify=False)
                 with mock.patch.object(hosting, 'Repository', side_effect=self.platform.repository) as client:
                     SYNC_REPOSITORY(row)
                     sync.operation('a', {}, 'invite', dict(workspace_id=view['workspace_id'],

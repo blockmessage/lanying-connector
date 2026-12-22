@@ -20,10 +20,15 @@ def available():
     return bool(hosting.creation_org(seenical=True))
 
 
+def managed_name(org, workspace_id):
+    prefix = 'seenical-materials' if org.lower() == hosting.legacy_org().lower() else 'seenical-raw'
+    return f'{prefix}-{workspace_id}'
+
+
 def managed_repository(workspace, verify=True):
     owner, _, name = workspace['repository'].partition('/')
     org = hosting.configured_org(owner)
-    if not org or workspace.get('repository_type') != 'managed' or name != 'seenical-materials-' + workspace['workspace_id']:
+    if not org or workspace.get('repository_type') != 'managed' or name != managed_name(org, workspace['workspace_id']):
         raise SyncError('workspace_hosting_identity_changed')
     token = hosting.token_for(org)
     if not token:
@@ -54,7 +59,7 @@ def configure(app_id, actor, data, old):
             if not org:
                 raise SyncError('workspace_hosting_unavailable')
             wid = uuid.uuid4().hex
-            name = org + '/seenical-materials-' + wid
+            name = org + '/' + managed_name(org, wid)
             with materials._engine().begin() as conn:
                 conn.execute(text('INSERT INTO seenical_workspace '
                     '(app_id,workspace_id,repository_type,creation_key,repository,repository_id,branch,directory,'
