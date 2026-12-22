@@ -27,6 +27,7 @@ import lanying_grow_ai
 import lanying_schedule
 import lanying_utils
 import lanying_agent_tools
+import lanying_slack
 from celery.schedules import crontab
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError, WatchError
 
@@ -119,7 +120,33 @@ def gift_quota_settlement_retry():
 # )
 
 
-@normal_queue.task(bind=True, max_retries=3, default_retry_delay=30)
+def _notify_public_skill_sync_failure(self, exc, task_id, args, kwargs, einfo):
+    # Celery calls on_failure only on terminal failure. Keep raw errors out of Slack.
+    try:
+        error = str(exc)
+        if error in ('failed to load active public Skill catalog', 'failed to save public Skill catalog',
+                     'Agent Tools MySQL disabled'):
+            reason = 'MySQL 目录读写失败'
+        elif error.startswith(('repository revision is unavailable', 'repository tree is unavailable',
+                               'repository file unavailable:', 'failed to read public Skill repository')):
+            reason = 'GitHub 仓库读取失败，请检查访问权限和限流'
+        elif error == 'public Skill repository is not configured':
+            reason = '未配置公共 Skill 仓库'
+        elif error.startswith(('writing template missing', 'invalid writing template',
+                               'untrusted writing template', 'incomplete or unsupported writing template')):
+            reason = '写作模板缺失或校验失败'
+        else:
+            reason = '请按任务 ID 查看 Worker 日志'
+        lanying_slack.async_send_grafana_message(
+            f'【Seenical】公共 Skill 同步失败，已重试 {self.request.retries} 次。'
+            f'{reason}。'
+            f'任务 {self.name}，ID {task_id}，异常类型 {type(exc).__name__}')
+    except Exception:
+        logging.warning('Could not queue public Skill sync alert | task_id=%s', task_id)
+
+
+@normal_queue.task(bind=True, max_retries=3, default_retry_delay=30,
+                   on_failure=_notify_public_skill_sync_failure)
 def public_skill_catalog_sync_task(self, lock_value):
     result = lanying_agent_tools.run_public_catalog_sync(
         lock_value, release_lock=False)
@@ -141,7 +168,7 @@ def public_skill_catalog_sync_task(self, lock_value):
     return result
 
 
-@normal_queue.task
+@normal_queue.task(on_failure=_notify_public_skill_sync_failure)
 def public_skill_catalog_recovery_task():
     redis = lanying_redis.get_redis_connection()
     if not redis.get(lanying_agent_tools.PUBLIC_CATALOG_DIRTY_KEY):
