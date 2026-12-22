@@ -10,6 +10,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from bs4 import BeautifulSoup
 from flask import make_response, request
+from redis.exceptions import RedisError
 import requests
 from urllib3.exceptions import HTTPError as TransportError
 
@@ -242,18 +243,18 @@ class Published:
     def enabled(self):
         return bool(self.access.get('languages'))
 
-    def view(self):
-        data = dict(status='ok', enabled=self.enabled, website=self.base + '/',
-                    revision=self.access.get('revision', ''))
-        if self.enabled:
-            data.update(languages=self.access['languages'], sections=self.access['sections'],
+    def view(self, access):
+        data = dict(status='ok', enabled=bool(access.get('languages')), website=self.base + '/',
+                    revision=access.get('revision', ''))
+        if data['enabled']:
+            data.update(languages=access['languages'], sections=access['sections'],
                         endpoint=public_origin(self.grow) + '/grow_ai/mcp/' + self.name)
         return data
 
     def configure(self, data):
         action = data.get('action')
         if action == 'get':
-            return self.view()
+            return self.view(self.access)
         if data.get('revision') != self.access.get('revision', ''):
             return {'status': 'changed'}
         if action in ('test', 'preview', 'enable') and not self.active():
@@ -299,18 +300,23 @@ class Published:
         else:
             return {'status': 'invalid'}
 
+        # Check the public endpoint before granting access. Revocation commits before any display lookup.
+        granted = self.view(access) if action == 'enable' else None
+
         def save(pipe):
             # Site rebinding invalidates the grant in the same watched site hash.
             # Only an expansion also depends on the previewed deployment.
             unchanged = self.current(pipe) if action == 'enable' else pipe.hget(self.key, SCOPE) == self.stamp[0]
             if not unchanged:
-                return {'status': 'changed'}
+                return False
             pipe.multi()
             pipe.hset(self.key, SCOPE, json.dumps(access))
-            self.access = access
-            return self.view()
+            return True
 
-        return self.redis.transaction(save, self.key, value_from_callable=True)
+        if not self.redis.transaction(save, self.key, value_from_callable=True):
+            return {'status': 'changed'}
+        self.access = access
+        return granted if granted is not None else self.view(access)
 
     def search(self, args):
         query = args.get('query')

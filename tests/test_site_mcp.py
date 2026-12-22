@@ -235,6 +235,13 @@ class SiteMcpTest(unittest.TestCase):
         self.site['deploy_result'] = 'success'
         self.assertEqual(self.call(dict(self.args, section='wiki')).json['result']['content'][0]['text'], mcp.EMPTY)
 
+    def test_failed_access_write_is_not_a_display_error(self):
+        rev = self.enable()
+        self.redis.transaction.side_effect = mcp.RedisError('write failed')
+        self.assertEqual(self.manage('disable', revision=rev)['status'], 'unavailable')
+        self.assertEqual(self.manage('get')['revision'], rev)
+        self.assertEqual(self.call().status_code, 200)
+
     def test_base_directory_switch_drops_grant_in_the_site_write(self):
         revision = self.enable()
         grow = self.grow
