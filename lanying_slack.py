@@ -5,54 +5,41 @@ import logging
 import lanying_redis
 from datetime import datetime
 
-def send_message(text, retry_times):
-    url = os.getenv('LANYING_CONNECTOR_SLACK_NOTIFY_URL')
-    if url is None:
+
+def _send_message(text, retry_times, webhook_env):
+    url = os.getenv(webhook_env)
+    if not url:
         return
-    logging.info(f"send slack message start | text={text}, retry_times={retry_times}")
     try:
-        headers = {"Content-Type": "application/json"}
-        body = {
-            'text': text
-        }
-        response = requests.post(url, headers=headers, json=body)
+        response = requests.post(url, headers={"Content-Type": "application/json"},
+                                 json={'text': text}, timeout=10)
         if response.status_code == 200:
-            logging.info(f"send slack message success | text={text}, retry_times={retry_times}")
             return
-        logging.info(f"send slack message bad status | text={text}, retry_times={retry_times}, status:{response.status_code}, resp:{response.text}")
-    except Exception as e:
-        pass
-    if retry_times > 0:
-        logging.info(f"send slack message retrying | text={text}, retry_times={retry_times}")
-        executor.submit(send_message, retry_times - 1)
+        reason = f'HTTP {response.status_code}'
+        # Do not immediately retry 429 or block the shared executor waiting for it.
+        retryable = 500 <= response.status_code < 600
+    except Exception as error:
+        reason = type(error).__name__
+        retryable = isinstance(error, requests.RequestException)
+
+    if retryable and retry_times > 0:
+        logging.info('Slack send retry | channel=%s reason=%s retries_left=%s', webhook_env, reason, retry_times)
+        executor.submit(_send_message, text, retry_times - 1, webhook_env)
     else:
-        logging.info(f"send slack message finally failed | text={text}, retry_times={retry_times}")
+        logging.warning('Slack send failed | channel=%s reason=%s', webhook_env, reason)
+
+
+def send_message(text, retry_times):
+    _send_message(text, retry_times, 'LANYING_CONNECTOR_SLACK_NOTIFY_URL')
+
 
 def async_send_message(text):
     executor.submit(send_message, text, 3)
-    
+
+
 def send_grafana_message(text, retry_times):
-    url = os.getenv('LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL')
-    if url is None:
-        return
-    logging.info(f"send slack grafana message start | text={text}, retry_times={retry_times}")
-    try:
-        headers = {"Content-Type": "application/json"}
-        body = {
-            'text': text
-        }
-        response = requests.post(url, headers=headers, json=body)
-        if response.status_code == 200:
-            logging.info(f"send slack grafana message success | text={text}, retry_times={retry_times}")
-            return
-        logging.info(f"send slack grafana message bad status | text={text}, retry_times={retry_times}, status:{response.status_code}, resp:{response.text}")
-    except Exception as e:
-        pass
-    if retry_times > 0:
-        logging.info(f"send slack grafana message retrying | text={text}, retry_times={retry_times}")
-        executor.submit(send_message, retry_times - 1)
-    else:
-        logging.info(f"send slack grafana message finally failed | text={text}, retry_times={retry_times}")
+    _send_message(text, retry_times, 'LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL')
+
 
 def async_send_grafana_message(text):
     executor.submit(send_grafana_message, text, 3)
