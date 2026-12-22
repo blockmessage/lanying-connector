@@ -7323,8 +7323,9 @@ def prepare_hosted_repository(site):
         fields = writable_repository_fields(saved_url, token)
     else:
         source = site_languages.TEMPLATE_REPOSITORY if seenical else 'maxim-top/growai-gitbook'
-        template_name = source.split('/')[1]
-        name = f"{template_name}-{site['site_id']}-{site['create_time']}"
+        # Retries in the original organization must keep the original repository name.
+        prefix = 'seenical-kb' if seenical and org.lower() != hosting.legacy_org().lower() else source.split('/')[1]
+        name = f"{prefix}-{site['site_id']}-{site['create_time']}"
         description = f'Created from {source}'
         initializing_seenical = seenical and site.get('github_hosting') == 'on'
         try:

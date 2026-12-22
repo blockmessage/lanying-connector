@@ -759,16 +759,28 @@ class GrowAIPatchTest(unittest.TestCase):
         self.assertNotIn('second', str(site))
         legacy = dict(site)
         del legacy['github_hosting_org']
-        for row, org, token in [(site, 'New-Org', 'second'), (legacy, 'org', 'token'),
-                                (dict(site_id=8, create_time=1, site_template='growai'), 'org', 'token')]:
+        growai = dict(site_id=8, create_time=1, site_template='growai')
+        for row, org, token, prefix in [(site, 'New-Org', 'second', 'seenical-kb'),
+                                        (legacy, 'org', 'token', 'seenical-gitbook'),
+                                        (growai, 'org', 'token', 'growai-gitbook')]:
             with mock.patch.object(grow, 'Github') as client, mock.patch.object(grow, 'verify_repository_token_write'), \
                     mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True):
                 github = client.return_value
-                github.get_organization.return_value.create_repo_from_template.return_value = mock.Mock(
-                    id=8, full_name=org + '/site')
+                name = f"{prefix}-{row['site_id']}-{row['create_time']}"
+                create = github.get_organization.return_value.create_repo_from_template
+                create.return_value = mock.Mock(id=8, full_name=f'{org}/{name}')
                 fields = grow.prepare_hosted_repository(row)
                 client.assert_called_once_with(token)
                 github.get_organization.assert_called_once_with(org)
+                self.assertEqual(name, create.call_args.kwargs['name'])
+                self.assertFalse(create.call_args.kwargs['private'])
+                if row is site:
+                    github.get_repo.assert_called_once_with('lanying-ai/seenical-gitbook')
+                    create.side_effect = ValueError('already exists')
+                    github.get_repo.return_value = mock.Mock(id=8, full_name=f'{org}/{name}',
+                        description='Created from lanying-ai/seenical-gitbook')
+                    self.assertEqual(fields, grow.prepare_hosted_repository(row))
+                    github.get_repo.assert_called_with(f'{org}/{name}')
                 self.assertEqual(org, fields['github_hosting_org'])
                 self.assertEqual('', fields['github_token'])
         with mock.patch.dict('os.environ', SEENICAL_GITHUB_HOSTING_TOKEN=''), \
