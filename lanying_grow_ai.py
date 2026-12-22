@@ -117,6 +117,10 @@ class SiteLanguageSyncSuperseded(Exception):
     """Another save or task has already taken responsibility for this site."""
 
 
+def site_repository_lock_key(repository):
+    return f'lanying-connector-deploy-task-lock:{repository.lower()}'
+
+
 class SiteRepositoryLock(Lock):
     """Keep the existing repository lease, but release it without a Redis script."""
 
@@ -2650,7 +2654,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
     if len(github_token) == 0:
         return {'result': 'error', 'message': 'deploy token is bad', 'retry': False}
     redis = lanying_redis.get_redis_connection()
-    lock_key = f'lanying-connector-deploy-task-lock:{github_owner}/{github_repo}'
+    lock_key = site_repository_lock_key(f'{github_owner}/{github_repo}')
     lock_start_time = time.perf_counter()
     logging.info(f"start wait for lock: {lock_key}")
     with redis.lock(lock_key, timeout=1200, lock_class=SiteRepositoryLock):
@@ -2714,7 +2718,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                     for folder in (task['target_dir'], task['target_summary_dir'] or task['target_dir']):
                         site_languages.scoped_directory('/', folder, reserved=reserved)
                     commit_sha = site_languages.adopt_growai_repository(
-                        repository, commit_sha, base_branch, site, layout, layout_path, manifest, book=book)
+                        repository, commit_sha, base_branch, site_with_logo_domain(site), layout, layout_path, manifest, book=book)
                     layout, layout_path, manifest = site_languages.read_site_layout(repository, commit_sha, site)
                 language = site_languages.release_language(layout, task_run, legacy_language)
                 if language and language == layout.get('legacy_root_language'):
@@ -3470,7 +3474,7 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
     site = context['site']
     base_branch = site.get('github_base_branch', 'master')
     redis = lanying_redis.get_redis_connection()
-    lock_key = f"lanying-connector-deploy-task-lock:{context['repository']}"
+    lock_key = site_repository_lock_key(context['repository'])
     with redis.lock(lock_key, timeout=1200, lock_class=SiteRepositoryLock):
         base_response = requests.get(f"{context['api_url']}/git/refs/heads/{base_branch}", headers=context['headers'])
         branch_response = requests.get(f"{context['api_url']}/git/refs/heads/{preview['branch_name']}", headers=context['headers'])
@@ -3874,7 +3878,7 @@ def rollback_site_deployment(app_id, site_id):
                        for value in [current_commit, pending_commit])):
         return {'result': 'error', 'message': 'no recoverable deployment version'}
     base_branch = site.get('github_base_branch', 'master')
-    lock_key = f"lanying-connector-deploy-task-lock:{context['repository']}"
+    lock_key = site_repository_lock_key(context['repository'])
     redis = lanying_redis.get_redis_connection()
     with redis.lock(lock_key, timeout=1200, lock_class=SiteRepositoryLock):
         branch_response = requests.get(
@@ -5913,11 +5917,11 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     changes_repository = ('github_url' in fields and
                           parse_github_url(fields['github_url']) != parse_github_url(site_info.get('github_url') or ''))
 
-    def persist_settings(upgrade_head=''):
+    def persist_settings(upgrade_head='', upgrade_digest=''):
         nonlocal saved_settings
         if upgrade_head:
             fields['language_upgrade_head'] = upgrade_head
-            fields['language_upgrade_digest'] = site_languages.upgrade_digest(candidate)
+            fields['language_upgrade_digest'] = upgrade_digest
         # Domain creation and repository changes must agree on the directory saved with a binding.
         lock = custom_domain_lock(redis, app_id) if changes_repository else nullcontext()
         with lock, redis.pipeline(transaction=True) as pipe:
@@ -5956,10 +5960,15 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             owner_key = None
             if fields.get('github_repository_id'):
                 owner_key = check_new_site_binding(pipe, fields, site_key, binding_token)
+            # An empty URL requests logo repair only for the book that lost its domain.
+            clear_removed_domain = (site_book_target(site_info) != site_book_target(candidate)
+                                    and pipe.hget(site_key, 'custom_site_url') == b'')
             pipe.multi()
             if owner_key:
                 pipe.set(owner_key, site_key)
-            pipe.hsetnx(site_key, 'book_sync_state', json.dumps(site_languages.book_sync_state(site_info, initial_baseline=True)))
+            if clear_removed_domain:
+                pipe.hdel(site_key, 'custom_site_url')
+            pipe.hsetnx(site_key, 'book_sync_state', json.dumps(site_languages.book_sync_state(site_info)))
             pipe.hmset(site_key, fields)
             pipe.execute()
         saved_settings = True
@@ -6272,10 +6281,7 @@ def site_language_sync_failure(error):
 
 
 def maybe_sync_to_github(old_site, site):
-    # A running language job may already have read the old primary domain.
-    # A background sync checks the latest site again under the same repository lock.
-    if (site.get('site_languages_sync_status') == 'queued'
-            and old_site.get('custom_site_url') == site.get('custom_site_url')):
+    if site.get('site_languages_sync_status') == 'queued':
         enqueue_site_language_sync(site)
         return
     try:
@@ -6319,7 +6325,7 @@ def configure_site_template(app_id, site_id, revision=None):
     repo, owner, repo_name = managed_site_repository(site)
     name = f'{owner}/{repo_name}'
     redis = lanying_redis.get_redis_connection()
-    lock = redis.lock(f'lanying-connector-deploy-task-lock:{name}', timeout=1200, blocking_timeout=5,
+    lock = redis.lock(site_repository_lock_key(name), timeout=1200, blocking_timeout=5,
                       lock_class=SiteRepositoryLock) if revision is not None else nullcontext()
 
     def current_site(latest):
@@ -6375,7 +6381,7 @@ def site_book_baseline(old_site):
         return {}
     key = get_site_key(old_site['app_id'], old_site['site_id'])
     raw = lanying_redis.get_redis_connection().hget(key, 'book_sync_state')
-    return json.loads(raw) if raw else site_languages.book_sync_state(old_site, initial_baseline=True)
+    return json.loads(raw) if raw else site_languages.book_sync_state(old_site)
 
 
 def site_book_directory_changed(old_site, site, previous):
@@ -6389,12 +6395,27 @@ def site_book_directory_changed(old_site, site, previous):
     return previous_dir != site_languages.book_sync_state(site)[primary]['github_base_dir']
 
 
+def save_book_sync_result(site, updates):
+    """A Git write can finish after the site has switched to another repository, branch or directory."""
+    key = get_site_key(site['app_id'], site['site_id'])
+    fields = ('github_url', 'github_base_branch', 'github_base_dir')
+
+    def record(pipe):
+        current = {field: value.decode() for field, value in zip(fields, pipe.hmget(key, *fields)) if value is not None}
+        if site_book_target(current) != site_book_target(site):
+            return
+        pipe.multi()
+        pipe.hmset(key, updates)
+
+    lanying_redis.get_redis_connection().transaction(record, key)
+
+
 def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False, before_publish=None, queued=False,
                           adopt_seenical=False):
     repository, owner, name = managed_site_repository(site)
     branch = site.get('github_base_branch', 'master')
     redis = lanying_redis.get_redis_connection()
-    with redis.lock(f'lanying-connector-deploy-task-lock:{owner}/{name}', timeout=1200, lock_class=SiteRepositoryLock):
+    with redis.lock(site_repository_lock_key(f'{owner}/{name}'), timeout=1200, lock_class=SiteRepositoryLock):
         if queued:
             def check_queued_version():
                 latest = get_site(site['app_id'], site['site_id'])
@@ -6418,7 +6439,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                 if not site:
                     return {'stale': True}
 
-            def before_publish(upgrade_head):
+            def before_publish(upgrade_head, upgrade_digest):
                 def record_publish(pipe):
                     revision = int(pipe.hget(site_key, 'agent_tools_revision') or 0)
                     status = lanying_redis.redis_hget(pipe, site_key, 'site_languages_sync_status')
@@ -6428,7 +6449,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                     pipe.hdel(site_key, 'site_languages_withdrawable')
                     if upgrade_head and upgrade_head != site.get('language_upgrade_head'):
                         pipe.hmset(site_key, {'language_upgrade_head': upgrade_head,
-                                              'language_upgrade_digest': site_languages.upgrade_digest(site)})
+                                              'language_upgrade_digest': upgrade_digest})
                     return True
                 if not redis.transaction(record_publish, site_key, value_from_callable=True):
                     raise SiteLanguageSyncSuperseded()
@@ -6436,10 +6457,11 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         if background:
             latest = get_site(site['app_id'], site['site_id'])
             if (not latest or latest.get('agent_tools_revision') != site.get('agent_tools_revision')
-                    or latest.get('custom_site_url') != site.get('custom_site_url')
                     or latest.get('site_languages_sync_pending') == 'on'
                     or latest.get('site_languages_sync_status') == 'queued'):
                 return {'stale': True}
+            site = latest
+        book_site = site_with_logo_domain(site, refresh=not (background or queued))
         # GitHub can acknowledge template creation before its initial branch is readable.
         wait_for_ref = background and site.get('template_initialization') == 'pending'
         parent = repository.request('GET', f'git/ref/heads/{branch}', wait_for_ref=wait_for_ref)['object']['sha']
@@ -6453,6 +6475,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         site_key = get_site_key(site['app_id'], site['site_id'])
         upgrade_head = ''
         upgrade_url = ''
+        digest = ''
         # A saved empty language selection on a flat site also applies to later copy-only saves.
         if layout is None and site.get('site_languages') and not site['site_languages']['overrides']:
             adopt = False
@@ -6462,7 +6485,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
             # A withdrawn upgrade leaves the original flat book in place.
             if (site.get('language_upgrade_url') or site.get('language_upgrade_head')) and repository.has_open_upgrade(site, branch):
                 raise ValueError('Close the existing language upgrade before changing its settings.')
-            result = sync_single_language_book(old_site, site, before_write=lambda: before_publish(''))
+            result = sync_single_language_book(old_site, book_site, before_write=lambda: before_publish('', ''))
             if result['result'] != 'ok':
                 raise ValueError(result['message'])
             updates = {'language_upgrade_url': '', 'language_upgrade_head': '', 'language_upgrade_digest': '',
@@ -6476,7 +6499,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
             saved_head = (old_site.get('language_upgrade_head', '')
                           if old_site.get('site_languages_sync_pending') == 'on' else '')
             use_pr = site.get('commit_type') == 'pull_request'
-            digest = site_languages.upgrade_digest(site)
+            digest = site_languages.upgrade_digest(book_site)
             saved_digest = old_site.get('language_upgrade_digest') or ''
             saved_url = old_site.get('language_upgrade_url')
             matches = digest == saved_digest
@@ -6493,7 +6516,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                 upgrade_url = saved_url
             if upgrade_url and not matches:
                 if upgrade_url != saved_url:
-                    update_site_field(site['app_id'], site['site_id'], 'language_upgrade_url', upgrade_url)
+                    save_book_sync_result(site, {'language_upgrade_url': upgrade_url})
                 raise ValueError('Close the existing language upgrade before changing its settings.')
             if not upgrade_url and use_pr and not upgrade_head:
                 upgrade_head = 'seenical-language-upgrade-' + uuid.uuid4().hex[:12]
@@ -6503,7 +6526,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
             return None
         if upgrade_url:
             if before_publish:
-                before_publish(upgrade_head)
+                before_publish(upgrade_head, digest)
         else:
             previous = site_book_baseline(old_site)
             if layout and old_site.get('language_upgrade_url'):
@@ -6513,37 +6536,37 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
             original_parent = parent
             if needs_adoption:
                 parent = site_languages.adopt_growai_repository(
-                    repository, parent, branch, site, layout, layout_path, manifest, book=adopt_book)
+                    repository, parent, branch, book_site, layout, layout_path, manifest, book=adopt_book)
                 if parent != original_parent:
                     layout, layout_path, manifest = site_languages.read_site_layout(repository, parent, layout_site)
             deletions = site.get('site_languages_pending_deletions', []) if queued else ()
-            bound_site_urls = ready_custom_domain_urls(site) if deletions else []
+            # Existing CSS can reference any verified binding, even while its CDN is suspended.
+            bound_site_urls = ready_custom_domain_urls(site, include_offline=True) if deletions else []
             upgrade_url = site_languages.sync(
-                repository, branch, '', parent, layout, site,
+                repository, branch, '', parent, layout, book_site,
                 lambda setting, book, changed=None: transform_site_to_book_json(setting, book, owner, name, branch, changed),
                 read_site_language_image, upgrade_head=upgrade_head, previous=previous, manifest=manifest,
                 layout_path=layout_path, publish_parent=parent != original_parent,
                 delete_languages=deletions, bound_site_urls=bound_site_urls,
-                before_publish=(lambda: before_publish(upgrade_head)) if before_publish else None)
+                before_publish=(lambda: before_publish(upgrade_head, digest)) if before_publish else None)
         updates = {'site_languages_sync_pending': 'off', 'site_language_seed_pending': 'off',
                    'language_upgrade_url': upgrade_url, 'language_upgrade_head': '', 'language_upgrade_digest': ''}
         snapshot = json.dumps(site_languages.book_sync_state(site))
         if upgrade_url:
-            updates['language_upgrade_digest'] = site_languages.upgrade_digest(site)
+            updates['language_upgrade_digest'] = digest
             updates['language_upgrade_sync_state'] = snapshot
         else:
             updates['site_languages_enabled'] = 'on'
             updates['book_sync_state'] = snapshot
             updates['language_upgrade_sync_state'] = ''
         if queued:
-            # This baseline describes what reached GitHub, even if another save
-            # queued a newer revision before GitHub responded.
-            if not upgrade_url:
-                redis.hset(site_key, 'book_sync_state', snapshot)
             if not transition_site_language_sync(site, 'queued', 'synced', updates):
+                # A newer save on the same target still needs the baseline that reached Git.
+                if not upgrade_url:
+                    save_book_sync_result(site, {'book_sync_state': snapshot})
                 raise SiteLanguageSyncSuperseded()
         else:
-            redis.hmset(site_key, updates)
+            save_book_sync_result(site, updates)
     return {'upgrade_url': upgrade_url}
 
 
@@ -6558,12 +6581,20 @@ def sync_to_github(old_site, site):
         except (RedisError, ValueError, requests.RequestException) as error:
             logging.warning('Site language sync failed for site %s: %s', site['site_id'], error)
             return {'result': 'error', 'message': 'Could not synchronize the site languages.'}
+    repository = site_repository_name(site.get('github_url'))
+    if site.get('type') == 'gitbook' and repository:
+        redis = lanying_redis.get_redis_connection()
+        with redis.lock(site_repository_lock_key(repository), timeout=1200, lock_class=SiteRepositoryLock):
+            latest = get_site(site['app_id'], site['site_id'])
+            if (not latest or latest.get('type') != 'gitbook' or site_book_target(latest) != site_book_target(site)
+                    or latest.get('agent_tools_revision') != site.get('agent_tools_revision')):
+                return {'result': 'ok'}
+            return sync_single_language_book(old_site, site_with_logo_domain(latest))
     return sync_single_language_book(old_site, site)
 
 
 def sync_single_language_book(old_site, site, before_write=None):
     github_url = site.get('github_url', '')
-    github_token = site_github_token(site)
     result = parse_github_url(github_url)
     if result['result'] == 'error':
         return result
@@ -6585,11 +6616,31 @@ def sync_single_language_book(old_site, site, before_write=None):
             return {'result': 'error', 'message': 'Could not upload the site image to GitBook. Save again to retry.'}
     github_owner = result['github_owner']
     github_repo = result['github_repo']
-    github_api_url = f"https://api.github.com/repos/{github_owner}/{github_repo}"
     base_branch = site.get('github_base_branch', 'master')
+
+    def transform_root(book):
+        return transform_site_to_book_json(site, book, github_owner, github_repo, base_branch,
+                                           None if not old_site or directory_changed else changed)
+
+    def synced():
+        updates = {'book_sync_state': json.dumps(state)}
+        if site.get('site_language_seed_pending') == 'on':
+            updates['site_language_seed_pending'] = 'off'
+        save_book_sync_result(site, updates)
+        return {'result': 'ok'}
+
+    if 'custom_site_url' in site and before_write is None:
+        # A self-managed site can also have localized books. Repair them with the same commit.
+        repo, _, _ = managed_site_repository(site)
+        try:
+            site_languages.sync_logo_links(repo, site, transform_root=transform_root)
+        except (ValueError, requests.RequestException):
+            return {'result': 'error', 'message': 'github fail to commit'}
+        return synced()
+    github_api_url = f"https://api.github.com/repos/{github_owner}/{github_repo}"
     base_dir = site.get('github_base_dir', '/').strip("/")
     headers = {
-        "Authorization": f"token {github_token}",
+        "Authorization": f"token {site_github_token(site)}",
         "Accept": "application/vnd.github.v3+json"
     }
     book_file = os.path.join(base_dir, "book.json")
@@ -6606,8 +6657,7 @@ def sync_single_language_book(old_site, site, before_write=None):
         book_json = json.loads(book_text)
     except Exception as e:
         return {'result': 'error', 'message': 'book.json is not json'}
-    new_book_json = transform_site_to_book_json(
-        site, book_json, github_owner, github_repo, base_branch, None if not old_site or directory_changed else changed)
+    new_book_json = transform_root(book_json)
     if new_book_json != book_json:
         new_book_text = json.dumps(new_book_json, ensure_ascii=False, indent=4) + "\n"
         new_book_base64 = base64.b64encode(new_book_text.encode()).decode()
@@ -6624,10 +6674,7 @@ def sync_single_language_book(old_site, site, before_write=None):
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github fail to commit'}
-    update_site_field(site['app_id'], site['site_id'], 'book_sync_state', json.dumps(state))
-    if site.get('site_language_seed_pending') == 'on':
-        update_site_field(site['app_id'], site['site_id'], 'site_language_seed_pending', 'off')
-    return {'result': 'ok'}
+    return synced()
 
 
 def upload_file_to_github(site, download_url, commit_message):
@@ -6691,12 +6738,12 @@ def transform_site_to_book_json(site, book_json, github_owner, github_repo, base
             'canonical_link', 'footer_note', 'lanying_link', 'hook_sentence_slogan', 'hook_sentence_image'}):
         new_book_json.setdefault('pluginsConfig', {}).setdefault(plugin_key, {})
     dependencies = {
-        'logo_site_url': {'official_website_url'}, 'sitemap_hostname': {'canonical_link'},
+        'logo_site_url': {'official_website_url', 'logo_site_url'}, 'sitemap_hostname': {'canonical_link'},
         'github_buttons': {'github_url'}, 'edit_link': {'github_url', 'github_base_branch'},
         'copyright': {'copyright', 'official_website_url', 'icp_number', 'language'},
     }
-    if plugin_key == 'seenical':
-        dependencies['logo_site_url'].add('custom_site_url')
+    if plugin_key == 'seenical' and 'custom_site_url' in site and changed is not None:
+        changed = changed | {'logo_site_url'}
     for field in ['language','title', 'github_buttons', 'copyright', 'edit_link', 'logo_site_url', 'canonical_link', 'meta_keywords', 'baidu_token', 'footer_note', 'lanying_link', 'sitemap_hostname', 'google_token', 'hook_sentence_slogan', 'hook_sentence_image']:
         if changed is not None and not (dependencies.get(field, {field}) & changed):
             continue
@@ -7733,10 +7780,10 @@ def bound_site_domains(site):
             yield domain
 
 
-def ready_custom_domain_urls(site, *, verify_origin=False):
+def ready_custom_domain_urls(site, *, verify_origin=False, include_offline=False):
     urls = []
     for domain in bound_site_domains(site):
-        if domain.get('state') == 'ready' and domain.get('cdn_status', 'online') == 'online':
+        if domain.get('state') == 'ready' and (include_offline or domain.get('cdn_status', 'online') == 'online'):
             if verify_origin and domain.get('site_name') != site['site_name']:
                 raise ValueError(f"Rebind {domain['domain_name']} to this site before publishing.")
             urls.append(f"https://{domain['domain_name']}/")
@@ -7845,6 +7892,8 @@ def apply_domain_cdn_status(app_id, domain, within_limit):
     else:
         lanying_cdn.stop_cdn(domain['domain_name'])
     update_custom_domain_info(app_id, domain['site_id'], domain['domain_id'], 'cdn_status', desired)
+    if domain.get('is_primary'):
+        queue_primary_domain_logo(app_id, domain['site_id'])
 
 
 @custom_domain_operation
@@ -7987,10 +8036,54 @@ def primary_domain_fields(domain):
             'custom_site_url': f"https://{domain['domain_name']}/" if domain else ''}
 
 
-def sync_primary_domain_logo(site, fields):
-    if site.get('type') == 'gitbook' and site.get('github_url') and (
-            site.get('site_template') == 'seenical' or is_standard_hosted_site(site)):
-        maybe_sync_to_github(site, {**site, **fields})
+def site_with_logo_domain(site, *, refresh=False):
+    """A settings save can outlive a domain switch. Resolve the binding under the repository lock."""
+    latest = site
+    if refresh and 'domain_id' in site:
+        latest = get_site(site['app_id'], site['site_id']) or {}
+    url = latest.get('custom_site_url', '')
+    if url and latest.get('domain_id'):
+        domain = get_custom_domain_info(latest['app_id'], latest['site_id'], latest['domain_id'])
+        if domain.get('state') != 'ready' or domain.get('cdn_status', 'online') != 'online':
+            url = ''
+    return site if url == site.get('custom_site_url', '') else {**site, 'custom_site_url': url}
+
+
+def site_book_target(site):
+    return (site_repository_name(site.get('github_url')), site.get('github_base_branch') or 'master',
+            (site.get('github_base_dir') or '').strip('/'))
+
+
+def queue_primary_domain_logo(app_id, site_id, *, site=None, analytics_tag=None):
+    try:
+        site = site or get_site(app_id, site_id)
+        if site and site.get('type') == 'gitbook' and site.get('github_url'):
+            executor.submit(sync_primary_domain_logo, app_id, site_id, site_book_target(site), analytics_tag)
+    except (RuntimeError, RedisError):
+        logging.warning('Could not queue logo update for site %s', site_id)
+
+
+def sync_primary_domain_logo(app_id, site_id, target, analytics_tag=None):
+    try:
+        if not target[0]:
+            return
+        redis = lanying_redis.get_redis_connection()
+        with redis.lock(site_repository_lock_key(target[0]), timeout=1200, lock_class=SiteRepositoryLock):
+            latest = get_site(app_id, site_id)
+            if not latest or latest.get('type') != 'gitbook' or site_book_target(latest) != target:
+                return
+            repo, _, _ = managed_site_repository(latest)
+            book_site = site_with_logo_domain(latest)
+            if analytics_tag != latest.get('google_token'):
+                analytics_tag = None
+            published = None
+            if not book_site.get('custom_site_url'):
+                snapshot = redis.hget(get_site_key(app_id, site_id), 'book_sync_state')
+                if snapshot:
+                    published = json.loads(snapshot)
+            site_languages.sync_logo_links(repo, book_site, published=published, analytics_tag=analytics_tag)
+    except (RedisError, ValueError, requests.RequestException) as error:
+        logging.warning('Could not sync logo for site %s: %s', site_id, type(error).__name__)
 
 
 @custom_domain_operation
@@ -8005,7 +8098,7 @@ def set_primary_custom_domain(app_id, site_id, domain_id):
         return {'result': 'error', 'message': 'domain_not_ready'}
     fields = primary_domain_fields(domain)
     lanying_redis.get_redis_connection().hset(get_site_key(app_id, site_id), mapping=fields)
-    sync_primary_domain_logo(site, fields)
+    queue_primary_domain_logo(app_id, site_id, site=site)
     return {'result': 'ok', 'data': {'success': True, 'site_id': site_id, 'domain_id': domain_id}}
 
 
@@ -8039,7 +8132,7 @@ def remove_custom_domain(app_id, site_id, domain_id):
         pipe.hdel(custom_domain_renew_schedule_key(), f'{app_id}_{site_id}_{domain_id}')
         pipe.execute()
     if primary:
-        sync_primary_domain_logo(site, fields)
+        queue_primary_domain_logo(app_id, site_id, site=site)
     limit = custom_domain_limit(app_id)
     if limit is not None:
         try:
@@ -8345,13 +8438,13 @@ def do_cdn_config_task_run_internal(app_id, site_id, domain_id, domain_info, ten
         update_custom_domain_info(app_id, site_id, domain_id, "state", 'ready')
         update_custom_domain_info(app_id, site_id, domain_id, "cert_ready", "ready")
         old_site = get_site(app_id, site_id)
-        if (str(old_site.get('domain_id', '')) == str(domain_id)
-                or (not old_site.get('domain_id') and domain_within_limit(app_id, domain_id))):
+        primary = (str(old_site.get('domain_id', '')) == str(domain_id)
+                   or (not old_site.get('domain_id') and domain_within_limit(app_id, domain_id)))
+        if primary:
             lanying_redis.get_redis_connection().hset(get_site_key(app_id, site_id), mapping=primary_domain_fields(domain_info))
-        maybe_init_analytics(app_id, site_id)
-        site = get_site(app_id, site_id)
-        if site:
-            maybe_sync_to_github(old_site, site)
+        analytics_tag = maybe_init_analytics(app_id, site_id)
+        if primary or analytics_tag:
+            queue_primary_domain_logo(app_id, site_id, site=old_site, analytics_tag=analytics_tag)
         return {
             'result': 'ok'
         }
@@ -8610,8 +8703,12 @@ def maybe_init_analytics(app_id, site_id):
                                     new_google_analytics_streams = json.dumps(google_analytics_streams)
                                     update_site_field(app_id, site_id, 'google_token', new_token)
                                     update_site_field(app_id, site_id, 'google_analytics_streams', new_google_analytics_streams)
+                                    return new_token
                     else:
-                        update_site_field(app_id, site_id, 'google_token', google_analytics_streams[site_url]['token'])
+                        new_token = google_analytics_streams[site_url]['token']
+                        if new_token != old_token:
+                            update_site_field(app_id, site_id, 'google_token', new_token)
+                            return new_token
         except Exception as e:
             logging.exception(e)
 

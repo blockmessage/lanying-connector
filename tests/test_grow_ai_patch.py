@@ -122,6 +122,13 @@ def task(revision=4, schedule="off"):
     }
 
 
+def book_sync_redis(stored):
+    redis = mock.MagicMock()
+    redis.transaction.side_effect = lambda fn, *_a, **_kw: fn(redis)
+    redis.hmget.side_effect = lambda key, *fields: [stored[f].encode() if f in stored else None for f in fields]
+    return redis
+
+
 class GrowAIPatchTest(unittest.TestCase):
     def setUp(self):
         self.module = load_grow_ai()
@@ -1026,6 +1033,28 @@ class GrowAIPatchTest(unittest.TestCase):
             check.assert_not_called()
         pipe.hmset.assert_called_once()
 
+    def test_rebinding_clears_removed_domain_logo_repair_only_on_target_change(self):
+        grow = self.module
+        old = dict(app_id='app', site_id='7', language='en', github_hosting='off', type='gitbook',
+                   github_url='https://github.com/org/old', domain_id='', custom_site_url='')
+        settings = mock.Mock(app_id='app', baidu_token='', github_hosting='off')
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.hget.side_effect = lambda key, field: old.get(field, '').encode()
+        with mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
+                mock.patch.object(grow, 'get_site', return_value=old), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'maybe_register_github_site'), mock.patch.object(grow, 'maybe_sync_to_github'), \
+                mock.patch.object(grow, 'maybe_invite_github_member'), mock.patch.object(grow, 'maybe_init_analytics'), \
+                mock.patch.object(grow, 'writable_repository_fields', return_value=grow.repository_fields(19, 'org/new')), \
+                mock.patch.object(grow, 'check_new_site_binding', return_value='owner'):
+            for url in (old['github_url'], 'https://github.com/org/new'):
+                settings.to_hmset_fields.return_value = dict(github_url=url, github_hosting='off', language='en')
+                self.assertEqual('ok', grow.configure_site('7', settings)['result'])
+                if url == old['github_url']:
+                    pipe.hdel.assert_not_called()
+            pipe.hdel.assert_called_once_with(grow.get_site_key('app', '7'), 'custom_site_url')
+
     def test_hosted_template_selection_only_applies_to_new_repositories(self):
         grow = self.module
         github = mock.Mock()
@@ -1796,7 +1825,7 @@ class GrowAIPatchTest(unittest.TestCase):
         book = {'pluginsConfig': {'lanying-grow-ai': {}, 'edit-link': {'base': 'github'}}}
         repo.json.side_effect = lambda path, *_a, **_kw: book if path == 'book.json' else None
         repo.commit.return_value = ''
-        redis = mock.Mock()
+        redis = book_sync_redis(site)
         redis.lock.return_value = nullcontext()
         redis.hget.return_value = None
         persist = mock.Mock()
@@ -1805,7 +1834,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(languages, 'legacy_upgrade_entries', return_value={}) as prepare:
             result = grow.sync_hosted_languages(old, site, allow_upgrade=True, before_publish=persist)
         prepare.assert_called_once_with(repo, 'base', 'zh-hans', 'release')
-        persist.assert_called_once_with('')
+        persist.assert_called_once_with('', languages.upgrade_digest(site))
         self.assertEqual({'upgrade_url': ''}, result)
         self.assertEqual(('release', ''), repo.commit.call_args.args[2:])
         self.assertEqual('on', redis.hmset.call_args.args[1]['site_languages_enabled'])
@@ -1822,7 +1851,7 @@ class GrowAIPatchTest(unittest.TestCase):
         repo.json.return_value = None
         repo.read.return_value = None
         repo.upgrade_is_open.return_value = True
-        redis = mock.Mock()
+        redis = book_sync_redis(site)
         redis.lock.side_effect = lambda *_a, **_kw: nullcontext()
         redis.hget.return_value = json.dumps(languages.book_sync_state(site))
         persist = mock.Mock()
@@ -1837,7 +1866,7 @@ class GrowAIPatchTest(unittest.TestCase):
             changed = {**site, 'site_languages': {**site['site_languages'], 'default_language': 'en'}}
             with self.assertRaisesRegex(ValueError, 'existing language upgrade'):
                 grow.sync_hosted_languages(site, changed, allow_upgrade=True, before_publish=persist)
-        self.assertEqual([mock.call('')] * 2, persist.call_args_list)
+        self.assertEqual([mock.call('', languages.upgrade_digest(site))] * 2, persist.call_args_list)
         repo.upgrade_is_open.assert_called_with(url)
         sync.assert_not_called()
         repo.commit.assert_not_called()
@@ -1854,7 +1883,7 @@ class GrowAIPatchTest(unittest.TestCase):
         repo.request.return_value = {'object': {'sha': 'base'}}
         repo.json.return_value = repo.read.return_value = None
         repo.upgrade_is_open.return_value = True
-        redis = mock.Mock()
+        redis = book_sync_redis(site)
         redis.lock.side_effect = lambda *_a, **_kw: nullcontext()
         redis.hget.return_value = json.dumps(grow.site_languages.book_sync_state(site))
         with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
@@ -1878,7 +1907,7 @@ class GrowAIPatchTest(unittest.TestCase):
             'default_language': 'zh-hans', 'overrides': {'en': {'title': 'Docs'}}}}
         old_state = json.dumps(languages.book_sync_state(old))
         state = {'book_sync_state': old_state}
-        redis = mock.Mock()
+        redis = book_sync_redis(site)
         redis.lock.side_effect = lambda *_args, **_kw: nullcontext()
         redis.hget.side_effect = lambda _key, field: state.get(field)
         redis.hmset.side_effect = lambda _key, values: state.update(values)
@@ -1915,7 +1944,7 @@ class GrowAIPatchTest(unittest.TestCase):
         site['language_upgrade_url'] = url
         stored = {'book_sync_state': json.dumps(languages.book_sync_state(old)),
                   'language_upgrade_sync_state': json.dumps(languages.book_sync_state(site))}
-        redis = mock.Mock()
+        redis = book_sync_redis(site)
         redis.lock.side_effect = lambda *_args, **_kw: nullcontext()
         redis.hget.side_effect = lambda _key, field: stored.get(field)
         redis.hmset.side_effect = lambda _key, fields: stored.update(fields)
@@ -1937,6 +1966,29 @@ class GrowAIPatchTest(unittest.TestCase):
         self.assertEqual({}, repo.commit.call_args.args[1])
         self.assertEqual(languages.book_sync_state(site), json.loads(stored['book_sync_state']))
 
+    def test_late_git_response_cannot_replace_another_books_sync_state(self):
+        grow = self.module
+        site = dict(app_id='app', site_id='7', type='gitbook', github_url='https://github.com/org/site',
+                    language='en', custom_site_url='', site_language_seed_pending='on')
+        stored = dict(site)
+        redis = book_sync_redis(stored)
+        grow.lanying_redis.get_redis_connection = lambda: redis
+        grow.get_site = lambda *_: dict(stored)
+        grow.site_book_baseline = mock.Mock(return_value={})
+        grow.managed_site_repository = mock.Mock(return_value=(mock.Mock(), 'org', 'site'))
+        for change in ({'github_url': 'https://github.com/org/other'}, {'github_base_branch': 'next'},
+                       {'github_base_dir': '/other'}):
+            with self.subTest(change=change), mock.patch.dict(stored), \
+                    mock.patch.object(grow.site_languages, 'sync_logo_links', side_effect=lambda *_a, **_kw: stored.update(change)):
+                self.assertEqual({'result': 'ok'}, grow.sync_to_github(site, site))
+                redis.hmset.assert_not_called()
+                redis.hset.assert_not_called()
+        with mock.patch.object(grow.site_languages, 'sync_logo_links', side_effect=lambda *_a, **_kw: stored.update(
+                agent_tools_revision='2', github_url='https://github.com/Org/Site.git')):
+            grow.sync_to_github(site, site)
+        redis.hmset.assert_called_once_with(grow.get_site_key('app', '7'), {
+            'book_sync_state': json.dumps(grow.site_languages.book_sync_state(site)), 'site_language_seed_pending': 'off'})
+
     def test_old_console_configures_new_gitbook_directory(self):
         grow = self.module
         old = {'app_id': 'app', 'site_id': 7, 'name': 'Docs', 'language': 'zh-hans',
@@ -1954,7 +2006,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.requests, 'put', return_value=mock.Mock(status_code=200), create=True) as write, \
                 mock.patch.object(grow, 'upload_file_to_github', side_effect=[
                     {'result': 'error'}, {'result': 'ok'}]) as upload, \
-                mock.patch.object(grow, 'update_site_field') as update:
+                mock.patch.object(grow, 'save_book_sync_result') as update:
             failed = grow.sync_to_github(old, new)
             self.assertEqual('error', failed['result'])
             self.assertIn('Save again', failed['message'])
@@ -2323,6 +2375,7 @@ class GrowAIPatchTest(unittest.TestCase):
         redis, pipe, repo = mock.MagicMock(), mock.Mock(), mock.Mock()
         redis.transaction.side_effect = lambda fn, _key, **kwargs: fn(pipe)
         pipe.hget.side_effect = lambda _key, field: site.get(field)
+        pipe.hmget.side_effect = lambda _key, *fields: [site[f].encode() if f in site else None for f in fields]
         pipe.hmset.side_effect = lambda _key, fields: site.update(fields)
         pipe.hdel.side_effect = lambda _key, *fields: [site.pop(field, None) for field in fields]
         repo.request.return_value = {'object': {'sha': 'head'}}
@@ -2427,6 +2480,46 @@ class GrowAIPatchTest(unittest.TestCase):
             create.assert_called_once()
             redis.hset.assert_not_called()
 
+    def test_synchronous_upgrade_uses_rendered_domain_when_pr_response_is_lost(self):
+        grow = self.module
+        url = 'https://github.com/org/site'
+        site = dict(app_id='app', site_id='7', language='zh-hans', github_hosting='on', github_url=url,
+                    github_hosting_url=url, commit_type='pull_request', domain_id='1', custom_site_url='https://kb.test/')
+        setting = mock.Mock(app_id='app', type='gitbook', baidu_token='', github_hosting='on')
+        setting.to_hmset_fields.return_value = dict(github_hosting='on', github_url='', github_token='',
+                                                   github_base_branch='master', language='zh-hans')
+        redis = book_sync_redis(site)
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.hget.return_value = b'0'
+        repo = mock.Mock()
+        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.json.return_value = repo.read.return_value = None
+        repo.open_upgrade.return_value = url + '/pull/7'
+        grow.get_site = lambda *_: dict(site)
+        grow.get_custom_domain_info = lambda *_: dict(state='ready', cdn_status='offline')
+        grow.managed_site_repository = lambda *_: (repo, 'org', 'site')
+        grow.lanying_redis.get_redis_connection = lambda: redis
+        grow.site_book_baseline = mock.Mock(return_value={})
+
+        def lose_response(*args, before_publish, **kwargs):
+            before_publish()
+            raise TimeoutError()
+
+        with mock.patch.object(grow.requests, 'RequestException', OSError, create=True), \
+                mock.patch.object(grow.site_languages, 'sync', side_effect=lose_response) as create:
+            result = grow.configure_site('7', setting, {'default_language': 'en', 'overrides': {'en': {}}})
+            self.assertEqual('error', result['result'])
+            site.update(pipe.hmset.call_args.args[1])
+            site['site_languages'] = json.loads(site['site_languages'])
+            self.assertEqual('', create.call_args.args[5]['custom_site_url'])
+            self.assertEqual(grow.site_languages.upgrade_digest(create.call_args.args[5]), site['language_upgrade_digest'])
+            self.assertEqual({'upgrade_url': url + '/pull/7'}, grow.sync_hosted_languages(site, site, allow_upgrade=True))
+            grow.get_custom_domain_info = lambda *_: dict(state='ready', cdn_status='online')
+            with self.assertRaisesRegex(ValueError, 'existing language upgrade'):
+                grow.sync_hosted_languages(site, site, allow_upgrade=True)
+            redis.hmset.assert_called_with(grow.get_site_key('app', '7'), {'language_upgrade_url': url + '/pull/7'})
+            create.assert_called_once()
+
     def test_first_language_upgrade_still_returns_its_pr(self):
         grow = self.module
         old = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'agent_tools_revision': '4',
@@ -2443,7 +2536,7 @@ class GrowAIPatchTest(unittest.TestCase):
 
         def sync(_original, _candidate, *, allow_upgrade, before_publish, adopt_seenical=False):
             self.assertTrue(allow_upgrade)
-            before_publish('upgrade-branch')
+            before_publish('upgrade-branch', grow.site_languages.upgrade_digest(_candidate))
             return {'upgrade_url': 'https://github.com/org/site/pull/1'}
 
         with mock.patch.object(grow, 'check_site_setting', return_value={'result': 'ok'}), \
@@ -2514,7 +2607,7 @@ class GrowAIPatchTest(unittest.TestCase):
             grow.sync_queued_site_languages('app', '7')
         transition.assert_called_once_with(site, 'queued', 'failed', {'site_languages_sync_error': 'repository_sync'})
 
-    def test_language_deletion_uses_only_active_domains_bound_to_this_site(self):
+    def test_language_deletion_includes_suspended_bindings_without_refreshing_them(self):
         grow = self.module
         site = {'app_id': 'app', 'site_id': '7', 'language': 'en', 'domain_id': '1', 'domain_ids': '["1", "2", "3", "4"]',
                 'agent_tools_revision': '4', 'site_languages_sync_status': 'queued',
@@ -2535,15 +2628,25 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.site_languages, 'sync', return_value='') as sync, \
                 mock.patch.object(grow, 'transition_site_language_sync', return_value=True):
             grow.sync_hosted_languages(site, site, queued=True)
-            self.assertEqual(['https://primary.test/', 'https://alias.test/'], sync.call_args.kwargs['bound_site_urls'])
+            expected = ['https://primary.test/', 'https://alias.test/', 'https://offline.test/']
+            self.assertEqual(expected, sync.call_args.kwargs['bound_site_urls'])
             self.assertEqual([mock.call('app', '7', key) for key in domains], lookup.call_args_list)
+            site['custom_site_url'] = 'https://primary.test/'
+            domains['1']['cdn_status'] = 'offline'
+            grow.sync_hosted_languages(site, site, queued=True)
+            self.assertFalse(sync.call_args.args[5].get('custom_site_url'))
+            self.assertEqual(expected, sync.call_args.kwargs['bound_site_urls'])
+            site.update(domain_id='2', custom_site_url='https://alias.test/')
+            grow.sync_hosted_languages(site, site, queued=True)
+            self.assertEqual(expected, sync.call_args.kwargs['bound_site_urls'])
+            self.assertEqual(['https://alias.test/'], grow.ready_custom_domain_urls(site))
 
     def test_queued_sync_keeps_new_revision_pending_after_github_commit(self):
         grow = self.module
         site = {'app_id': 'app', 'site_id': '7', 'language': 'zh-hans', 'agent_tools_revision': '4',
                 'site_languages_sync_status': 'queued',
                 'site_languages': {'default_language': 'en', 'overrides': {'en': {}}}}
-        redis = mock.MagicMock()
+        redis = book_sync_redis(site)
         repository = mock.Mock()
         repository.request.return_value = {'object': {'sha': 'head'}}
         repository.json.return_value = grow.site_languages.layout_for('zh-hans', site['site_languages'])
@@ -2556,7 +2659,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'transition_site_language_sync', return_value=False) as transition:
             grow.sync_queued_site_languages('app', '7')
             sync.assert_called_once()
-            redis.hset.assert_called_once_with(key, 'book_sync_state', json.dumps(grow.site_languages.book_sync_state(site)))
+            redis.hmset.assert_called_once_with(key, {'book_sync_state': json.dumps(grow.site_languages.book_sync_state(site))})
             self.assertNotIn('site_languages_published_default', transition.call_args.args[-1])
             transition.assert_called_once_with(site, 'queued', 'synced', mock.ANY)
             self.assertEqual('on', transition.call_args.args[-1]['site_languages_enabled'])

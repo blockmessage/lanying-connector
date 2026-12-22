@@ -173,8 +173,8 @@ def validate_language_layout(layout, filename):
             raise SiteLayoutError(filename, 'language_fields')
 
 
-def read_repository_manifest(repository, parent, *, optional_identity=False):
-    raw = repository.read('seenical.json', parent, optional=True)
+def read_repository_manifest(repository, parent, *, optional_identity=False, base_dir=''):
+    raw = repository.read(posixpath.join(base_dir, 'seenical.json'), parent, optional=True)
     if raw is None:
         return {}
     try:
@@ -200,24 +200,24 @@ def read_repository_manifest(repository, parent, *, optional_identity=False):
     return manifest
 
 
-def read_site_layout(repository, parent, site):
+def read_site_layout(repository, parent, site, *, base_dir=''):
     # The template builder also reads site-layout.json first when both files exist.
     try:
-        legacy = repository.json('site-layout.json', parent, optional=True)
+        legacy = repository.json(posixpath.join(base_dir, 'site-layout.json'), parent, optional=True)
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise SiteLayoutError('site-layout.json', 'json') from None
     if legacy is not None and not isinstance(legacy, dict):
         raise SiteLayoutError('site-layout.json', 'object')
     manifest = None
     if site.get('site_template') == 'seenical':
-        manifest = read_repository_manifest(repository, parent)
+        manifest = read_repository_manifest(repository, parent, base_dir=base_dir)
     elif legacy is None:
         # An adopted branch can be published before its site settings are saved.
         if (site.get('site_languages') or {}).get('overrides'):
-            manifest = read_repository_manifest(repository, parent)
+            manifest = read_repository_manifest(repository, parent, base_dir=base_dir)
         else:
-            manifest = read_repository_manifest(repository, parent, optional_identity=True) or None
-    elif (site.get('site_languages') or {}).get('overrides') and repository.read('seenical.json', parent, optional=True) is None:
+            manifest = read_repository_manifest(repository, parent, optional_identity=True, base_dir=base_dir) or None
+    elif (site.get('site_languages') or {}).get('overrides') and repository.read(posixpath.join(base_dir, 'seenical.json'), parent, optional=True) is None:
         manifest = {}
     if legacy is not None:
         if type(legacy.get('version')) is not int or (manifest and legacy['version'] != 2):
@@ -587,6 +587,8 @@ def adopt_growai_repository(repository, parent, branch, site, layout, layout_pat
             if any(k in existing and existing[k] != v for k, v in old.items()):
                 raise ValueError(f'Conflicting GrowAI and Seenical plugin settings in {path}.')
             config['seenical'] = {**old, **existing}
+        if active == 'lanying-grow-ai' and site.get('custom_site_url'):
+            updated.setdefault('pluginsConfig', {}).setdefault('logo', {})['url'] = site['custom_site_url']
         if updated != local:
             changes[path] = json_bytes(updated)
     changes['seenical.json'] = json_bytes({**manifest, 'patch_level': PATCH_LEVEL})
@@ -621,17 +623,62 @@ def logo_url(site, plugin_key):
     return site.get('official_website_url') or '/'
 
 
-def book_sync_state(site, *, initial_baseline=False):
+def sync_logo_links(repository, site, *, published=None, analytics_tag=None, transform_root=None):
+    """Use one revision for existing books. Only an ordinary settings save can transform the root."""
+    branch = site.get('github_base_branch') or 'master'
+    base = site.get('github_base_dir', '/').strip('/')
+    parent = repository.request('GET', 'git/ref/heads/' + quote(branch, safe='/'))['object']['sha']
+    root = posixpath.join(base, 'book.json')
+    original = repository.json(root, parent)
+    book = transform_root(original) if transform_root else copy.deepcopy(original)
+    analytics = book.get('pluginsConfig', {}).get('ga4')
+    if analytics_tag and isinstance(analytics, dict):
+        analytics['tag'] = analytics_tag
+    entries = {}
+
+    if site_plugin_key(book) == 'seenical':
+        layout, _, _ = read_site_layout(repository, parent, site, base_dir=base)
+        pending = (site.get('site_languages_sync_pending') == 'on'
+                   or site.get('site_languages_sync_status') in ('queued', 'failed')
+                   or site.get('language_upgrade_url') or site.get('language_upgrade_head'))
+        state = book_sync_state(site) if published is not None else {}
+
+        def target(code):
+            if site.get('custom_site_url'):
+                return site['custom_site_url']
+            # Never publish an unconfirmed website URL as a side effect of a domain event.
+            if published is not None:
+                if code not in state or 'official_website_url' in changed_fields(state, published, code):
+                    return '/'
+            elif not transform_root and pending:
+                return '/'
+            return logo_url(localized_settings(site, code), 'seenical')
+
+        if not layout or layout['version'] == 2:
+            book.setdefault('pluginsConfig', {}).setdefault('logo', {})['url'] = target(site.get('language', 'zh-hans'))
+            # Self-managed GitBooks may have language overrides without a Seenical manifest.
+            for code in layout['languages'] if layout else LANGUAGES:
+                path = posixpath.join(base, code, 'book.json')
+                local = repository.json(path, parent, optional=True)
+                if local is not None:
+                    logo = local.setdefault('pluginsConfig', {}).setdefault('logo', {})
+                    url = target(code)
+                    if logo.get('url') != url:
+                        logo['url'] = url
+                        entries[path] = entry(path, repository.blob(json_bytes(local)))
+    if book != original:
+        entries[root] = entry(root, repository.blob(json_bytes(book)))
+    if entries:
+        repository.commit(parent, entries, branch, '')
+
+
+def book_sync_state(site):
     """Remember which Console inputs reached Git, without storing tokens or copy."""
     if not site:
         return {}
     primary = site.get('language', 'zh-hans')
     keys = (*COPY_FIELDS, 'language', 'canonical_link', 'icp_number',
             'baidu_token', 'google_token', 'github_url', 'github_base_branch', 'github_base_dir')
-    # Old sites without a sync receipt have never applied the primary domain to the logo.
-    # Removal writes an explicit empty URL so the next sync restores the localized links.
-    if not initial_baseline and 'custom_site_url' in site:
-        keys += ('custom_site_url',)
     state = {}
     for code in [primary, *site.get('site_languages', {}).get('overrides', {})]:
         fields = localized_settings(site, code)
@@ -685,6 +732,9 @@ def upgrade_digest(site):
     fields = (*COPY_FIELDS, 'language', 'site_languages', 'canonical_link', 'icp_number',
               'google_token', 'baidu_token', 'github_base_dir', 'github_base_branch',
               'max_latest_num', 'commit_type', 'collaborator')
+    # Preserve existing digests for sites without a primary domain.
+    if site.get('custom_site_url'):
+        fields += ('custom_site_url',)
     payload = json.dumps({key: site.get(key, '') for key in fields}, sort_keys=True)
     return 'v2:' + hashlib.sha256(payload.encode()).hexdigest()
 
@@ -1368,10 +1418,10 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         localized = localized_settings(site, code)
         new_language = code not in previous or not current or code not in current['languages']
         changed = changed_fields(state, {} if new_language else previous, code)
-        # Existing languages discovered from the repository can have a synthetic baseline.
-        if plugin_key == 'seenical' and 'custom_site_url' in primary_changes:
-            changed.add('custom_site_url')
         overrides = local_books[code]
+        update_logo = 'official_website_url' in changed or (
+            plugin_key == 'seenical' and 'custom_site_url' in site
+            and overrides.get('pluginsConfig', {}).get('logo', {}).get('url') != logo_url(localized, plugin_key))
         local_edit = overrides.get('pluginsConfig', {}).get('edit-link', {})
         localize_edit_label = (plugin_key == 'seenical' and code != 'zh-hans' and 'label' not in local_edit
                                and common['pluginsConfig'].get('edit-link', {}).get('label') == '在GitHub上编辑')
@@ -1380,7 +1430,7 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         selector_options = language_options(layout, code) if language_selector else None
         selector_changed = (language_selector and
                             overrides.get('pluginsConfig', {}).get('versions', {}).get('options') != selector_options)
-        if not changed and not repair_edit_link and not localize_edit_label and not selector_changed:
+        if not changed and not update_logo and not repair_edit_link and not localize_edit_label and not selector_changed:
             continue
         language_book = transform({**localized, 'copyright': localized.get('copyright') or ' '}, common, changed)
         original_overrides = overrides
@@ -1403,7 +1453,7 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             plugins.setdefault('intopic-toc', {})['label'] = {'en': 'Contents', 'ja': '目次', 'zh-hant': '目錄'}.get(code, '内容')
         if changed & {'copyright', 'official_website_url', 'icp_number'}:
             plugins.setdefault('tbfed-pagefooter', {})['copyright'] = rendered.get('tbfed-pagefooter', {}).get('copyright', '')
-        if 'official_website_url' in changed or (plugin_key == 'seenical' and 'custom_site_url' in changed):
+        if update_logo:
             plugins.setdefault('logo', {})['url'] = logo_url(localized, plugin_key)
         if 'meta_keywords' in changed:
             update_keywords(plugins, localized.get('meta_keywords', ''), common['pluginsConfig'].get('meta', {}).get('data', []))

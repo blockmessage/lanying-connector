@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import json
 import unittest
@@ -29,13 +30,14 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.request.return_value = {'tree': {'sha': 'tree'}}
         repo.blob.side_effect = lambda content: content
         repo.create_commit.return_value = ('new', 'tree2')
-        site = {'language': 'zh-hans'}
+        site = {'language': 'zh-hans', 'custom_site_url': 'https://primary.test/'}
         self.assertEqual('new', languages.adopt_growai_repository(
             repo, 'base', 'master', site, layout, 'seenical.json', manifest))
         changes = repo.create_commit.call_args.args[2]
         self.assertEqual(set(files) | {'seenical.json'}, set(changes))
         for path, old in list(files.items()):
             updated = json.loads(changes[path]['sha'])
+            self.assertEqual('https://primary.test/', updated['pluginsConfig']['logo']['url'])
             self.assertEqual(old['pluginsConfig']['lanying-grow-ai'], updated['pluginsConfig']['seenical'])
             self.assertNotIn('lanying-grow-ai', updated['pluginsConfig'])
             self.assertEqual(old.get('title'), updated.get('title'))
@@ -578,8 +580,6 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual({'base': base, 'label': '编辑'}, update['pluginsConfig']['edit-link'])
 
     def test_primary_domain_updates_only_seenical_logo_across_languages(self):
-        from test_grow_ai_patch import load_grow_ai
-        transform = load_grow_ai().transform_site_to_book_json
         settings = {'default_language': 'zh-hans', 'overrides': {
             'en': {'official_website_url': 'https://brand.test/en'}, 'ja': {}}}
         site = {'name': 'Docs', 'language': 'zh-hans', 'site_languages': settings,
@@ -593,21 +593,21 @@ class SiteLanguagesTest(unittest.TestCase):
                  for prefix in ('', 'zh-hans/', 'en/', 'ja/')}
         books['book.json']['plugins'] = ['seenical@^1.0.2']
         repo = Mock()
-        set_repository_files(repo, {code + '/README.md': b'# Home' for code in layout['languages']})
-        repo.json.side_effect = lambda path, *_a, **_kw: books.get(path)
+        repo.request.return_value = {'object': {'sha': 'head'}}
+        repo.json.side_effect = lambda path, *_a, **_kw: layout if path == 'site-layout.json' else (
+            copy.deepcopy(books.get(path)))
         repo.blob.side_effect = lambda data: data
 
-        def sync(before, after, **options):
-            languages.sync(repo, 'master', '', 'head', layout, after,
-                           lambda s, b, changes: transform(s, b, 'org', 'site', 'master', changes),
-                           None, previous=languages.book_sync_state(before, **options))
+        def sync(after):
+            repo.commit.reset_mock()
+            languages.sync_logo_links(repo, after)
+            if not repo.commit.called:
+                return {}
             return {path: json.loads(entry['sha']) for path, entry in repo.commit.call_args.args[1].items()}
 
         for url in ('https://docs.first.test/', 'https://help.other.test/', ''):
             updated = dict(site, custom_site_url=url)
-            changes = sync(site, updated)
-            if 'custom_site_url' not in site:
-                self.assertEqual(changes, sync(updated, updated, initial_baseline=True))
+            changes = sync(updated)
             self.assertEqual(books.keys(), changes.keys())
             for path, book in changes.items():
                 fallback = {'en/book.json': 'https://brand.test/en', 'ja/book.json': '/'}.get(
@@ -615,9 +615,122 @@ class SiteLanguagesTest(unittest.TestCase):
                 books[path]['pluginsConfig']['logo']['url'] = url or fallback
                 self.assertEqual(books[path], book)
             site = updated
-            self.assertEqual({}, sync(site, site))
+            self.assertEqual({}, sync(site))
         books['book.json']['plugins'] = ['lanying-grow-ai']
-        self.assertEqual({}, sync(site, dict(site, custom_site_url='https://legacy.test/')))
+        self.assertEqual({}, sync(dict(site, custom_site_url='https://legacy.test/')))
+
+    def test_logo_sync_ignores_pending_language_upgrade_and_absent_books(self):
+        repo = Mock()
+        repo.request.return_value = {'object': {'sha': 'published'}}
+        repo.blob.side_effect = lambda data: data
+        site = {'language': 'zh-hans', 'custom_site_url': 'https://kb.test/',
+                'github_base_dir': '/docs/', 'github_base_branch': 'release',
+                'language_upgrade_url': 'pending', 'site_languages': {
+                    'overrides': {'ja': {'title': 'Not approved'}}}}
+        layout = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {'en': {}}})
+        books = {'docs/book.json': {'plugins': ['seenical']},
+                 'docs/en/book.json': {'title': 'Published', 'pluginsConfig': {'logo': {'url': '/old'}}},
+                 'docs/ja/book.json': {'title': 'Unmanaged'}, 'docs/site-layout.json': layout}
+        repo.json.side_effect = lambda path, *_a, **_kw: books.get(path)
+        repo.read.return_value = None
+        languages.sync_logo_links(repo, site)
+        parent, entries, branch, head = repo.commit.call_args.args
+        self.assertEqual(('published', 'release', ''), (parent, branch, head))
+        self.assertEqual({'docs/book.json', 'docs/en/book.json'}, set(entries))
+        self.assertEqual('Published', json.loads(entries['docs/en/book.json']['sha'])['title'])
+        repo.commit.reset_mock()
+        books['docs/book.json']['plugins'] = ['lanying-grow-ai']
+        languages.sync_logo_links(repo, site)
+        repo.commit.assert_not_called()
+
+    def test_self_managed_book_without_manifest_updates_existing_locale_only(self):
+        repo = Mock()
+        repo.request.return_value = {'object': {'sha': 'head'}}
+        repo.blob.side_effect = lambda data: data
+        repo.read.return_value = None
+        books = {'book.json': {'plugins': ['seenical']},
+                 'en/book.json': {'pluginsConfig': {'logo': {'url': 'https://old.test/'}}}}
+        repo.json.side_effect = lambda path, *_a, **_kw: books.get(path)
+        languages.sync_logo_links(repo, {'language': 'zh-hans', 'custom_site_url': 'https://kb.test/'})
+        entries = repo.commit.call_args.args[1]
+        self.assertEqual(books.keys(), entries.keys())
+        for change in entries.values():
+            self.assertEqual('https://kb.test/', json.loads(change['sha'])['pluginsConfig']['logo']['url'])
+
+    def test_domain_fallback_does_not_publish_unsynced_localized_websites(self):
+        repo = Mock()
+        repo.request.return_value = {'object': {'sha': 'head'}}
+        repo.blob.side_effect = lambda data: data
+        repo.read.return_value = None
+        books = {'book.json': {'plugins': ['seenical']}, 'en/book.json': {}, 'ja/book.json': {}}
+        repo.json.side_effect = lambda path, *_a, **_kw: copy.deepcopy(books.get(path))
+        site = {'language': 'zh-hans', 'custom_site_url': '', 'official_website_url': 'https://live.test/',
+                'site_languages': {'overrides': {'en': {'official_website_url': 'https://old.test/'},
+                                                 'ja': {'official_website_url': 'https://jp.test/'}}}}
+        previous = languages.book_sync_state(site)
+        site['site_languages']['overrides']['en']['official_website_url'] = 'https://unpublished.test/'
+        languages.sync_logo_links(repo, site, published=previous)
+        urls = {p: json.loads(v['sha'])['pluginsConfig']['logo']['url'] for p, v in repo.commit.call_args.args[1].items()}
+        self.assertEqual({'book.json': 'https://live.test/', 'en/book.json': '/', 'ja/book.json': 'https://jp.test/'}, urls)
+        for flags in ({'site_languages_sync_status': 'failed'}, {'site_languages_sync_pending': 'on'},
+                      {'language_upgrade_url': 'pending'}):
+            languages.sync_logo_links(repo, {**site, **flags})
+            for change in repo.commit.call_args.args[1].values():
+                self.assertEqual('/', json.loads(change['sha'])['pluginsConfig']['logo']['url'])
+            languages.sync_logo_links(repo, {**site, **flags, 'title': 'Unsynced'}, published=previous)
+            self.assertEqual(urls, {p: json.loads(v['sha'])['pluginsConfig']['logo']['url']
+                                    for p, v in repo.commit.call_args.args[1].items()})
+
+    def test_ordinary_save_repairs_failed_domain_removal_in_hosted_and_self_managed_books(self):
+        from test_grow_ai_patch import load_grow_ai
+        grow = load_grow_ai()
+        settings = {'default_language': 'zh-hans', 'overrides': {'en': {'official_website_url': 'https://en.test/'}}}
+        layout = languages.layout_for('zh-hans', settings)
+        old = {'app_id': 'app', 'site_id': '7', 'type': 'gitbook', 'language': 'zh-hans',
+               'github_url': 'https://github.com/org/docs', 'custom_site_url': 'https://removed.test/',
+               'official_website_url': 'https://brand.test/', 'site_languages': settings}
+        site = dict(old, custom_site_url='', title='New')
+        repo = Mock()
+        books = {p: {'pluginsConfig': {'logo': {'url': old['custom_site_url']}}}
+                 for p in ('book.json', 'zh-hans/book.json', 'en/book.json')}
+        books['book.json']['plugins'] = ['seenical']
+        books['site-layout.json'] = layout
+        repo.json.side_effect = lambda path, *_a, **_kw: copy.deepcopy(books.get(path))
+        repo.read.side_effect = lambda p, *_a, **_kw: b'# Home' if p.endswith('/README.md') else None
+        repo.request.return_value = {'object': {'sha': 'head'}}
+        repo.blob.side_effect = lambda data: data
+        grow.managed_site_repository = Mock(return_value=(repo, 'org', 'docs'))
+        grow.site_book_baseline = Mock(return_value=languages.book_sync_state(old))
+        grow.save_book_sync_result = Mock()
+        for hosted in (True, False):
+            repo.commit.reset_mock()
+            if hosted:
+                languages.sync(repo, 'master', '', 'head', layout, site,
+                               lambda s, b, changes: grow.transform_site_to_book_json(s, b, 'org', 'docs', 'master', changes),
+                               None, previous=languages.book_sync_state(old))
+            else:
+                self.assertEqual({'result': 'ok'}, grow.sync_single_language_book(old, site))
+                grow.save_book_sync_result.assert_called_once_with(
+                    site, {'book_sync_state': json.dumps(languages.book_sync_state(site))})
+            repo.commit.assert_called_once()
+            updated = {path: json.loads(change['sha']) for path, change in repo.commit.call_args.args[1].items()}
+            self.assertEqual('New', updated['book.json']['title'])
+            for path in ('book.json', 'zh-hans/book.json', 'en/book.json'):
+                url = 'https://en.test/' if path.startswith('en/') else 'https://brand.test/'
+                self.assertEqual(url, updated[path]['pluginsConfig']['logo']['url'])
+
+    def test_settings_save_applies_active_domain_without_changing_official_footer(self):
+        from test_grow_ai_patch import load_grow_ai
+        transform = load_grow_ai().transform_site_to_book_json
+        site = {'custom_site_url': 'https://primary.test/', 'official_website_url': 'https://brand.test/'}
+        book = {'plugins': ['seenical'], 'pluginsConfig': {'tbfed-pagefooter': {}}}
+        updated = transform(site, book, 'org', 'site', 'master', {'official_website_url'})
+        plugins = updated['pluginsConfig']
+        self.assertIn('https://brand.test/', plugins['tbfed-pagefooter']['copyright'])
+        self.assertEqual('https://primary.test/', plugins['logo']['url'])
+        self.assertEqual('https://primary.test/', transform(
+            site, book, 'org', 'site', 'master', set())['pluginsConfig']['logo']['url'])
+        self.assertEqual(languages.book_sync_state(site), languages.book_sync_state(dict(site, custom_site_url='')))
 
     def test_title_and_keywords_preserve_per_language_repository_overrides(self):
         from test_grow_ai_patch import load_grow_ai
@@ -1401,11 +1514,12 @@ class SiteLanguagesTest(unittest.TestCase):
         saved = {'language': 'zh-hans', 'site_languages': {'default_language': 'en'},
                  'baidu_token': 'old', 'google_token': 'old'}
         digest = languages.upgrade_digest(saved)
-        for field in ('baidu_token', 'google_token', 'site_languages'):
+        for field in ('baidu_token', 'google_token', 'site_languages', 'custom_site_url'):
             with self.subTest(field=field):
                 self.assertNotEqual(digest, languages.upgrade_digest({**saved, field: 'changed'}))
         self.assertEqual(digest, languages.upgrade_digest({**saved, 'agent_tools_revision': 2}))
         self.assertEqual(digest, languages.upgrade_digest({**saved, 'name': 'Renamed'}))
+        self.assertEqual(digest, languages.upgrade_digest({**saved, 'custom_site_url': ''}))
 
     def test_pending_upgrade_can_be_found_before_receipt_is_saved(self):
         repo = languages.Repository('https://api.github.test/repos/owner/site', {})
