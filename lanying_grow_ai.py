@@ -5959,7 +5959,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             pipe.multi()
             if owner_key:
                 pipe.set(owner_key, site_key)
-            pipe.hsetnx(site_key, 'book_sync_state', json.dumps(site_languages.book_sync_state(site_info)))
+            pipe.hsetnx(site_key, 'book_sync_state', json.dumps(site_languages.book_sync_state(site_info, initial_baseline=True)))
             pipe.hmset(site_key, fields)
             pipe.execute()
         saved_settings = True
@@ -6272,7 +6272,10 @@ def site_language_sync_failure(error):
 
 
 def maybe_sync_to_github(old_site, site):
-    if site.get('site_languages_sync_status') == 'queued':
+    # A running language job may already have read the old primary domain.
+    # A background sync checks the latest site again under the same repository lock.
+    if (site.get('site_languages_sync_status') == 'queued'
+            and old_site.get('custom_site_url') == site.get('custom_site_url')):
         enqueue_site_language_sync(site)
         return
     try:
@@ -6372,7 +6375,7 @@ def site_book_baseline(old_site):
         return {}
     key = get_site_key(old_site['app_id'], old_site['site_id'])
     raw = lanying_redis.get_redis_connection().hget(key, 'book_sync_state')
-    return json.loads(raw) if raw else site_languages.book_sync_state(old_site)
+    return json.loads(raw) if raw else site_languages.book_sync_state(old_site, initial_baseline=True)
 
 
 def site_book_directory_changed(old_site, site, previous):
@@ -6433,6 +6436,7 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         if background:
             latest = get_site(site['app_id'], site['site_id'])
             if (not latest or latest.get('agent_tools_revision') != site.get('agent_tools_revision')
+                    or latest.get('custom_site_url') != site.get('custom_site_url')
                     or latest.get('site_languages_sync_pending') == 'on'
                     or latest.get('site_languages_sync_status') == 'queued'):
                 return {'stale': True}
@@ -6691,6 +6695,8 @@ def transform_site_to_book_json(site, book_json, github_owner, github_repo, base
         'github_buttons': {'github_url'}, 'edit_link': {'github_url', 'github_base_branch'},
         'copyright': {'copyright', 'official_website_url', 'icp_number', 'language'},
     }
+    if plugin_key == 'seenical':
+        dependencies['logo_site_url'].add('custom_site_url')
     for field in ['language','title', 'github_buttons', 'copyright', 'edit_link', 'logo_site_url', 'canonical_link', 'meta_keywords', 'baidu_token', 'footer_note', 'lanying_link', 'sitemap_hostname', 'google_token', 'hook_sentence_slogan', 'hook_sentence_image']:
         if changed is not None and not (dependencies.get(field, {field}) & changed):
             continue
@@ -6734,12 +6740,9 @@ def transform_site_to_book_json(site, book_json, github_owner, github_repo, base
             elif field == 'edit_link':
                 new_book_json['pluginsConfig']['edit-link']['base'] = f'https://github.com/{github_owner}/{github_repo}/blob/{base_branch}'
             elif field == 'logo_site_url':
-                official_website_url = site.get('official_website_url', '')
-                if len(official_website_url) > 0:
-                    site_url = official_website_url
-                else:
-                    site_url = '/'
-                new_book_json['pluginsConfig']['logo']['url'] = site_url
+                if plugin_key == 'seenical':
+                    new_book_json.setdefault('pluginsConfig', {}).setdefault('logo', {})
+                new_book_json['pluginsConfig']['logo']['url'] = site_languages.logo_url(site, plugin_key)
             elif field == 'canonical_link':
                 canonical_link = site.get('canonical_link','')
                 if len(canonical_link) == 0:
@@ -7984,6 +7987,12 @@ def primary_domain_fields(domain):
             'custom_site_url': f"https://{domain['domain_name']}/" if domain else ''}
 
 
+def sync_primary_domain_logo(site, fields):
+    if site.get('type') == 'gitbook' and site.get('github_url') and (
+            site.get('site_template') == 'seenical' or is_standard_hosted_site(site)):
+        maybe_sync_to_github(site, {**site, **fields})
+
+
 @custom_domain_operation
 def set_primary_custom_domain(app_id, site_id, domain_id):
     site = get_site(app_id, site_id)
@@ -7994,7 +8003,9 @@ def set_primary_custom_domain(app_id, site_id, domain_id):
     if (domain.get('state') != 'ready' or domain.get('cdn_status', 'online') != 'online'
             or not domain_within_limit(app_id, domain_id)):
         return {'result': 'error', 'message': 'domain_not_ready'}
-    lanying_redis.get_redis_connection().hset(get_site_key(app_id, site_id), mapping=primary_domain_fields(domain))
+    fields = primary_domain_fields(domain)
+    lanying_redis.get_redis_connection().hset(get_site_key(app_id, site_id), mapping=fields)
+    sync_primary_domain_logo(site, fields)
     return {'result': 'ok', 'data': {'success': True, 'site_id': site_id, 'domain_id': domain_id}}
 
 
@@ -8027,6 +8038,8 @@ def remove_custom_domain(app_id, site_id, domain_id):
         pipe.delete(get_custom_domain_info_key(app_id, site_id, domain_id))
         pipe.hdel(custom_domain_renew_schedule_key(), f'{app_id}_{site_id}_{domain_id}')
         pipe.execute()
+    if primary:
+        sync_primary_domain_logo(site, fields)
     limit = custom_domain_limit(app_id)
     if limit is not None:
         try:

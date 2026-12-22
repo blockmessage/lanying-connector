@@ -615,13 +615,23 @@ def localized_settings(site, code):
     return fields
 
 
-def book_sync_state(site):
+def logo_url(site, plugin_key):
+    if plugin_key == 'seenical' and site.get('custom_site_url'):
+        return site['custom_site_url']
+    return site.get('official_website_url') or '/'
+
+
+def book_sync_state(site, *, initial_baseline=False):
     """Remember which Console inputs reached Git, without storing tokens or copy."""
     if not site:
         return {}
     primary = site.get('language', 'zh-hans')
     keys = (*COPY_FIELDS, 'language', 'canonical_link', 'icp_number',
             'baidu_token', 'google_token', 'github_url', 'github_base_branch', 'github_base_dir')
+    # Old sites without a sync receipt have never applied the primary domain to the logo.
+    # Removal writes an explicit empty URL so the next sync restores the localized links.
+    if not initial_baseline and 'custom_site_url' in site:
+        keys += ('custom_site_url',)
     state = {}
     for code in [primary, *site.get('site_languages', {}).get('overrides', {})]:
         fields = localized_settings(site, code)
@@ -1358,6 +1368,9 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
         localized = localized_settings(site, code)
         new_language = code not in previous or not current or code not in current['languages']
         changed = changed_fields(state, {} if new_language else previous, code)
+        # Existing languages discovered from the repository can have a synthetic baseline.
+        if plugin_key == 'seenical' and 'custom_site_url' in primary_changes:
+            changed.add('custom_site_url')
         overrides = local_books[code]
         local_edit = overrides.get('pluginsConfig', {}).get('edit-link', {})
         localize_edit_label = (plugin_key == 'seenical' and code != 'zh-hans' and 'label' not in local_edit
@@ -1390,8 +1403,8 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             plugins.setdefault('intopic-toc', {})['label'] = {'en': 'Contents', 'ja': '目次', 'zh-hant': '目錄'}.get(code, '内容')
         if changed & {'copyright', 'official_website_url', 'icp_number'}:
             plugins.setdefault('tbfed-pagefooter', {})['copyright'] = rendered.get('tbfed-pagefooter', {}).get('copyright', '')
-        if 'official_website_url' in changed:
-            plugins.setdefault('logo', {})['url'] = localized.get('official_website_url') or '/'
+        if 'official_website_url' in changed or (plugin_key == 'seenical' and 'custom_site_url' in changed):
+            plugins.setdefault('logo', {})['url'] = logo_url(localized, plugin_key)
         if 'meta_keywords' in changed:
             update_keywords(plugins, localized.get('meta_keywords', ''), common['pluginsConfig'].get('meta', {}).get('data', []))
         if plugin_key:

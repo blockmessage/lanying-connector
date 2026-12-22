@@ -577,6 +577,48 @@ class SiteLanguagesTest(unittest.TestCase):
         update = json.loads(entries['zh-hans/book.json']['sha'])
         self.assertEqual({'base': base, 'label': '编辑'}, update['pluginsConfig']['edit-link'])
 
+    def test_primary_domain_updates_only_seenical_logo_across_languages(self):
+        from test_grow_ai_patch import load_grow_ai
+        transform = load_grow_ai().transform_site_to_book_json
+        settings = {'default_language': 'zh-hans', 'overrides': {
+            'en': {'official_website_url': 'https://brand.test/en'}, 'ja': {}}}
+        site = {'name': 'Docs', 'language': 'zh-hans', 'site_languages': settings,
+                'official_website_url': 'https://brand.test/zh'}
+        layout = languages.layout_for('zh-hans', settings)
+        books = {prefix + 'book.json': {'pluginsConfig': {
+            'logo': {'logo': prefix + 'brand.png', 'url': '/original'},
+            'tbfed-pagefooter': {'copyright': 'Custom footer'},
+            'canonical-link': {'base': 'https://seo.test/'},
+            'seenical': {'sitemap_hostname': 'https://seo.test/'}}}
+                 for prefix in ('', 'zh-hans/', 'en/', 'ja/')}
+        books['book.json']['plugins'] = ['seenical@^1.0.2']
+        repo = Mock()
+        set_repository_files(repo, {code + '/README.md': b'# Home' for code in layout['languages']})
+        repo.json.side_effect = lambda path, *_a, **_kw: books.get(path)
+        repo.blob.side_effect = lambda data: data
+
+        def sync(before, after, **options):
+            languages.sync(repo, 'master', '', 'head', layout, after,
+                           lambda s, b, changes: transform(s, b, 'org', 'site', 'master', changes),
+                           None, previous=languages.book_sync_state(before, **options))
+            return {path: json.loads(entry['sha']) for path, entry in repo.commit.call_args.args[1].items()}
+
+        for url in ('https://docs.first.test/', 'https://help.other.test/', ''):
+            updated = dict(site, custom_site_url=url)
+            changes = sync(site, updated)
+            if 'custom_site_url' not in site:
+                self.assertEqual(changes, sync(updated, updated, initial_baseline=True))
+            self.assertEqual(books.keys(), changes.keys())
+            for path, book in changes.items():
+                fallback = {'en/book.json': 'https://brand.test/en', 'ja/book.json': '/'}.get(
+                    path, site['official_website_url'])
+                books[path]['pluginsConfig']['logo']['url'] = url or fallback
+                self.assertEqual(books[path], book)
+            site = updated
+            self.assertEqual({}, sync(site, site))
+        books['book.json']['plugins'] = ['lanying-grow-ai']
+        self.assertEqual({}, sync(site, dict(site, custom_site_url='https://legacy.test/')))
+
     def test_title_and_keywords_preserve_per_language_repository_overrides(self):
         from test_grow_ai_patch import load_grow_ai
         transform = load_grow_ai().transform_site_to_book_json

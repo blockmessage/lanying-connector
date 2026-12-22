@@ -468,6 +468,44 @@ class CustomDomainsTest(unittest.TestCase):
         site=self.g.get_site('app','s1')
         self.assertEqual('https://second.test/',site['custom_site_url'])
         self.assertEqual('https://seo.test/',site['canonical_link'])
+    def test_primary_domain_switch_and_removal_sync_site_logo(self):
+        self.r.hset(self.g.get_site_key('app', 's1'), mapping={
+            'type': 'gitbook', 'site_template': 'seenical', 'github_url': 'https://github.com/org/docs',
+            'official_website_url': 'https://brand.test/'})
+        sync = self.g.maybe_sync_to_github = mock.Mock()
+        first = self.ready(self.add('docs.first.test'))
+        second = self.ready(self.add('help.other.test'))
+        for domain in (first, second):
+            self.assertEqual('ok', self.g.set_primary_custom_domain('app', 's1', domain)['result'])
+        self.assertEqual('ok', self.g.remove_custom_domain('app', 's1', first)['result'])
+        self.assertEqual(2, sync.call_count)
+        self.assertEqual('ok', self.g.remove_custom_domain('app', 's1', second)['result'])
+        self.assertEqual([('', 'https://docs.first.test/'),
+                          ('https://docs.first.test/', 'https://help.other.test/'),
+                          ('https://help.other.test/', '')],
+                         [(old.get('custom_site_url', ''), new['custom_site_url'])
+                          for (old, new), _ in sync.call_args_list])
+        for (_, site), _ in sync.call_args_list:
+            self.assertEqual('https://brand.test/', site['official_website_url'])
+            self.assertEqual('https://seo.test/', site['canonical_link'])
+
+    def test_domain_change_during_language_sync_rechecks_latest_site_under_lock(self):
+        old = {'app_id': 'app', 'site_id': 's1', 'site_languages_sync_status': 'queued',
+               'custom_site_url': 'https://first.test/'}
+        new = dict(old, custom_site_url='https://second.test/')
+        self.g.executor = mock.Mock()
+        self.g.enqueue_site_language_sync = mock.Mock()
+        self.g.maybe_sync_to_github(old, old)
+        self.g.enqueue_site_language_sync.assert_called_once_with(old)
+        self.g.maybe_sync_to_github(old, new)
+        self.g.executor.submit.assert_called_once_with(self.g.sync_to_github, old, new)
+        repo = mock.Mock()
+        self.g.managed_site_repository = mock.Mock(return_value=(repo, 'org', 'docs'))
+        self.g.lanying_redis.get_redis_connection = mock.MagicMock()
+        self.g.get_site = mock.Mock(return_value=dict(new, site_languages_sync_status='synced'))
+        self.assertEqual({'stale': True}, self.g.sync_hosted_languages(old, old, background=True))
+        repo.request.assert_not_called()
+
     def test_remove_requires_primary_switch_and_releases_quota(self):
         first=self.ready(self.add('first.test',2)); second=self.ready(self.add('second.test',2))
         self.g.set_primary_custom_domain('app','s1',first)
@@ -527,6 +565,7 @@ class CustomDomainsTest(unittest.TestCase):
             result=self.g.do_cdn_config_task_run('app','s1',domain_id,'tenant',False,0,1)
             self.assertEqual('ok',result['result'])
             self.assertEqual(second,self.g.get_site('app','s1')['domain_id'])
+            self.assertEqual('https://second.test/', self.g.maybe_sync_to_github.call_args.args[1]['custom_site_url'])
         self.assertEqual('https://seo.test/',self.g.get_site('app','s1')['canonical_link'])
     def test_legacy_pending_primary_gets_url_when_configuration_completes(self):
         domain_id = self.add('legacy.test')['data']['domain_id']
