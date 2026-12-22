@@ -2061,7 +2061,7 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
     run_result_key = get_task_run_result_key(app_id, task_run_id)
     article_generate_num = 0
     max_article_generate_num = 5
-    facts_prompt = ''
+    facts_prompt = None
     needs_facts = bool(snapshot.get('ontology_source'))
     for i in range(start_from, article_count):
         conversation_deletion.check_run(app_id, task_run_id)
@@ -2071,7 +2071,7 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
             continue
         if needs_facts:
             try:
-                facts_prompt = load_loop_facts(app_id, task, task_run, snapshot) or ''
+                facts_prompt = load_loop_facts(app_id, task, task_run, snapshot)
             except ontology.READ_ERRORS as error:
                 failure = ontology_failure(app_id, task_run_id, error)
                 return with_partial_archive(failure) if i else failure
@@ -3958,7 +3958,8 @@ def handle_ai_response_error(result, default_error_message, app_id, task_id, tit
         return {"result":"error", "message": "quota_not_enough", "retry": retry}
     return {'result': 'error', 'message': default_error_message, "retry": retry}
 
-def generate_article(app_id, task_id, task_run_id, keyword, from_user_id, chatbot_user_id, text_prompt, word_count_min, word_count_max, embedding_condition):
+def generate_article(app_id, task_id, task_run_id, keyword, from_user_id, chatbot_user_id, text_prompt,
+                     word_count_min, word_count_max, embedding_condition, *, loop_fact_context=''):
     now_article_text = ''
     message_quota_usage = 0.0
     word_count_expect_min = word_count_min
@@ -3984,6 +3985,8 @@ def generate_article(app_id, task_id, task_run_id, keyword, from_user_id, chatbo
         clean_user_message_count(app_id, from_user_id)
         if (get_task_run(app_id, task_run_id) or {}).get('material_input_snapshot'):
             prompt_ext['seenical_task_run_id'] = task_run_id
+            if loop_fact_context:
+                prompt_ext['seenical_ontology_facts'] = True
         logging.info(f"generate_article start | i={i}, app_id:{app_id}, task_run_id:{task_run_id}")
         conversation_deletion.check_run(app_id, task_run_id)
         text_result = request_to_ai(app_id, from_user_id, chatbot_user_id, text_prompt, prompt_ext)
@@ -4009,7 +4012,13 @@ def generate_article(app_id, task_id, task_run_id, keyword, from_user_id, chatbo
             break
         word_count_expect_min = word_count_min - now_article_len
         word_count_expect_max = word_count_max - now_article_len
-        text_prompt = f"请接着上次的回答继续生成，直接输出内容，保持文章连贯，不要有多余内容。"
+        if loop_fact_context:
+            # Long replies can evict both the original task and the previous answer.
+            text_prompt = (f'{loop_fact_context}原始文章标题为：{keyword}\n'
+                           f'已写正文末尾（仅供衔接）：\n{now_article_text[-500:]}\n'
+                           '从断点继续，只输出后续正文，不要重复标题、元数据或上文。')
+        else:
+            text_prompt = "请接着上次的回答继续生成，直接输出内容，保持文章连贯，不要有多余内容。"
     metadata, now_article_text = parse_content_metadata(now_article_text)
     article_url_prefix = find_metadata_key(metadata, 'url', '')
     return {'result': 'ok', 'article_text': now_article_text, 'article_url_prefix': article_url_prefix,  "message_quota_usage": message_quota_usage}
@@ -4070,7 +4079,7 @@ def make_clean_url(url):
 
 def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
                         keyword, article_language=None,
-                        article_language_scoped='off', facts_prompt=''):
+                        article_language_scoped='off', facts_prompt=None):
     dry_run = task.get('dry_run', 'off')
     task_run_id = task_run['task_run_id']
     task_id = task['task_id']
@@ -4119,7 +4128,8 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
                       '如果生成计划的额外要求明确指定了标题语言或形式，优先遵循额外要求。'
                       '文章第一行和 metadata.title 必须使用处理后的标题。\n')
     extra_prompt = f'注意：一定不要生成图片。正文及元数据中除 url 和标题中需要保留的原文外，文本一定要使用{action_language}。\n'
-    text_prompt = f'{action_prompt}{article_prompt_text}{word_prompt}{image_placeholder_prompt}{meta_prompt}{facts_prompt}{keyword_prompt}{subject_prompt}{extra_prompt}'
+    facts_text = facts_prompt.text if facts_prompt else ''
+    text_prompt = f'{action_prompt}{article_prompt_text}{word_prompt}{image_placeholder_prompt}{meta_prompt}{facts_text}{keyword_prompt}{subject_prompt}{extra_prompt}'
     clean_user_message_count(app_id, from_user_id)
     if dry_run == 'on':
         logging.info(f"dry_run generate_article text: app_id:{app_id}, task_id:{task_id}, task_run_id:{task_run_id}, article_id:{article_id}")
@@ -4130,7 +4140,13 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
             'message_quota_usage': 0.0
         }
     else:
-        text_result = generate_article(app_id, task_id, task_run_id, keyword, from_user_id, chatbot_user_id, text_prompt, word_count_min, word_count_max, embedding_condition)
+        loop_fact_context = ''
+        if facts_prompt and facts_prompt.use_fact_policy:
+            loop_fact_context = f'{facts_text}{subject_prompt}{article_prompt_text}全文{word_prompt}{extra_prompt}'
+        text_result = generate_article(
+            app_id, task_id, task_run_id, keyword, from_user_id, chatbot_user_id, text_prompt,
+            word_count_min, word_count_max, embedding_condition,
+            loop_fact_context=loop_fact_context)
     if text_result['result'] == 'error':
         return handle_ai_response_error(
             text_result, 'failed to generate article text', app_id, task_id,

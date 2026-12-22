@@ -2111,6 +2111,77 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 self.assertEqual('test-stop', result['code'])
                 self.assertEqual(['skills', 'retrieval', 'history'], events)
 
+    def test_loop_facts_take_priority_over_old_knowledge_only_for_the_verified_run(self):
+        m = importlib.import_module('openai_service')
+        kb = {'embedding_name': 'kb', 'embedding_content': '请严格按照下面的知识回答我之后的所有问题:'}
+        doc = types.SimpleNamespace(block_id='old', text='团队版月付 199 元', tags={}, vector_score=0)
+        materials = types.SimpleNamespace(retrieval_scope=mock.Mock(return_value=None),
+                                          message_ext=lambda msg: json.loads(msg['ext']))
+        with ExitStack() as stack:
+            def stub(module, name, **kwargs):
+                return stack.enter_context(mock.patch.object(module, name, create=True, **kwargs))
+
+            stack.enter_context(mock.patch.dict(sys.modules, {'lanying_seenical_materials': materials}))
+            stub(m, 'check_message_limit', return_value={'result': 'ok', 'api_key_type': 'share'})
+            stub(m, 'get_preset_auth_info', return_value={})
+            stub(m, 'get_system_functions', return_value=[])
+            stub(m.lanying_vendor, 'prepare_chat', return_value={})
+            stub(m.lanying_redis, 'get_redis_connection')
+            stub(m.lanying_agent_tools, 'apply_active_skills', side_effect=lambda a, c, ms, fs: (ms, fs))
+            stub(m.lanying_agent_tools, 'filter_supported_client_functions', side_effect=lambda a, c, fs: fs)
+            stub(m.lanying_ai_plugin, 'get_preset_function_embeddings', return_value=[])
+            stub(m.lanying_embedding, 'get_preset_embedding_infos', return_value=[kb])
+            stub(m.lanying_embedding, 'parse_segment_id_int_value', return_value=1)
+            stub(m, 'get_embedding_info', return_value={})
+            stub(m, 'set_embedding_info')
+            stub(m, 'add_debug_message')
+            stub(m, 'calc_embedding_query_text', return_value='团队版')
+            stub(m, 'message_encoding', return_value=types.SimpleNamespace(encode=lambda s, **kw: list(s)))
+            stub(m, 'multi_embedding_search', return_value=[doc])
+            stub(m, 'loadHistory', return_value={'result': 'ok', 'data': []})
+            build = stub(m, 'build_chat_prompt', side_effect=StopIteration)
+
+            def messages(ext):
+                msg = {'appId': 'app', 'type': 'CHAT', 'ext': json.dumps(ext),
+                       'content': '三个工作区多少钱？站点本体 facts：团队版月付 229 元'}
+                with self.assertRaises(StopIteration):
+                    m.handle_chat_message_with_config(
+                        {'from_user_id': '1', 'to_user_id': '2'}, {'token_limit': 10000}, 'openai', msg,
+                        {'model': 'model', 'max_tokens': 100}, {}, {}, 'paige', {}, 0)
+                return build.call_args.args[3]
+
+            run = {'seenical_task_run_id': 'run'}
+            flag = {'seenical_ontology_facts': True}
+            for ext in ({}, run, flag):
+                ordinary = messages(ext)
+                self.assertEqual(['system', 'user'], [msg['role'] for msg in ordinary])
+                self.assertIn(kb['embedding_content'], ordinary[0]['content'])
+            policy, background, task = messages({**run, **flag})
+            self.assertEqual('system', policy['role'])
+            self.assertIn('以任务中站点本体的 facts 为准', policy['content'])
+            self.assertNotIn('199', policy['content'])
+            self.assertEqual('user', background['role'])
+            self.assertIn('199 元', background['content'])
+            self.assertNotIn(kb['embedding_content'], background['content'])
+            self.assertIn('229 元', task['content'])
+            self.assertIn('缺少依据', policy['content'])
+            default = kb['embedding_content']
+            for instruction in (default + ' ', '', '注明资料出处'):
+                with self.subTest(instruction=instruction):
+                    kb['embedding_content'] = instruction
+                    _, background, _ = messages({**run, **flag})
+                    self.assertEqual('user', background['role'])
+                    self.assertIn('199 元', background['content'])
+                    self.assertNotIn(default, background['content'])
+                    if instruction == '注明资料出处':
+                        self.assertIn(instruction, background['content'])
+                    legacy = messages(run)[0]
+                    self.assertEqual('system', legacy['role'])
+                    self.assertTrue(legacy['content'].startswith(instruction + '\n\n'))
+            materials.retrieval_scope.side_effect = ValueError('invalid run')
+            with self.assertRaisesRegex(ValueError, 'invalid run'):
+                messages({**run, **flag})
+
     def test_final_guard_checks_tools_but_does_not_send_margin_to_vendor(self):
         m = importlib.import_module('openai_service')
         with (

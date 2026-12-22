@@ -71,8 +71,12 @@ class LoopOntologyTest(unittest.TestCase):
             text = text.replace('299', '399')
         return text.encode()
 
-    def load(self):
+    def load_prompt(self):
         return self.grow.load_loop_facts('app', self.plan, self.run, self.snapshot)
+
+    def load(self):
+        prompt = self.load_prompt()
+        return prompt.text if prompt else None
 
     def set_offer(self, facts, entity=1):
         page = self.index['entities'][entity]['pages']['zh-hans']
@@ -198,7 +202,8 @@ class LoopOntologyTest(unittest.TestCase):
         grow.generate_article = Mock(side_effect=StopIteration)
         with self.assertRaises(StopIteration):
             grow.do_run_task_article('app', self.run, self.plan, 'article', 'bot', result['data']['title'], 'en',
-                                     facts_prompt=self.load())
+                                     facts_prompt=self.load_prompt())
+        self.assertIn('299 元/月', grow.generate_article.call_args.kwargs['loop_fact_context'])
         prompt = grow.generate_article.call_args.args[6]
         for value in ('299 元/月', '团队知识库', '目标栏目：qa', '文本一定要使用英文', 'Old article prompt', '<metadata>'):
             self.assertIn(value, prompt)
@@ -206,6 +211,80 @@ class LoopOntologyTest(unittest.TestCase):
         self.assertNotIn('secret-token', prompt)
         self.redis.hsetnx.assert_called_once_with(grow.article_title_used_key('app', 'task'), 'Pro guide', 'run')
         self.assertNotIn(self.price, [call.args[0] for call in self.repo.read.call_args_list])
+
+    def test_fact_policy_covers_verified_and_omitted_facts_but_not_legacy_runs(self):
+        grow = self.grow
+        grow.clean_user_message_count = Mock()
+        grow.get_task_run = Mock(return_value={'material_input_snapshot': json.dumps(self.snapshot)})
+        grow.request_to_ai = Mock(side_effect=StopIteration)
+
+        def request(prompt):
+            with self.assertRaises(StopIteration):
+                grow.do_run_task_article('app', self.run, self.plan, 'article', 'bot', '团队版月付',
+                                         'zh-hans', facts_prompt=prompt)
+            return grow.request_to_ai.call_args.args[3:]
+
+        for prompt in (None, self.load_prompt()):
+            self.assertNotIn('seenical_ontology_facts', request(prompt)[1])
+        self.data['zh-hans/SUMMARY.md'] = '* [团队版](pricing/team.md)'
+        names_only = self.load_prompt()
+        self.assertNotIn('Atlas', names_only.text)
+        self.assertNotIn('seenical_ontology_facts', request(names_only)[1])
+        self.data[self.price] = '团队版 229 元'
+        self.set_offer('团队版 229 元')
+        text, ext = request(self.load_prompt())
+        self.assertIn('团队版 229 元', text)
+        self.assertEqual('run', ext['seenical_task_run_id'])
+        self.assertIs(ext['seenical_ontology_facts'], True)
+        self.data[self.price] = '原文已改动'
+        text, ext = request(self.load_prompt())
+        self.assertIs(ext['seenical_ontology_facts'], True)
+        self.assertIn('"facts_incomplete": true', text)
+        self.assertNotIn('229 元', text)
+        self.set_offer('条款' * 1400)
+        text, ext = request(self.load_prompt())
+        self.assertIs(ext['seenical_ontology_facts'], True)
+        self.assertIn('"facts_incomplete": true', text)
+        self.assertNotIn('条款', text)
+
+    def mock_generation(self, *reasons):
+        grow = self.grow
+        grow.clean_user_message_count = Mock()
+        self.run['material_input_snapshot'] = json.dumps(self.snapshot)
+        grow.get_task_run = Mock(return_value=self.run)
+        grow.increase_task_run_field_by_float = grow.increase_task_field_by_float = Mock()
+        grow.lanying_utils.safe_json_loads = json.loads
+        grow.parse_content_metadata = Mock(side_effect=StopIteration)
+        chunks = []
+        for i, reason in enumerate(reasons):
+            message = {'content': '开头' + '正文' * 1600 + f'第{i}段末尾',
+                       'ext': json.dumps({'ai': {'finish_reason': reason}})}
+            chunks.append({'result': 'ok', 'data': {'messages': [message], 'message_quota_usage': 1}})
+        grow.request_to_ai = Mock(side_effect=chunks)
+
+    def test_continuations_reuse_pinned_context_without_relying_on_history(self):
+        grow = self.grow
+        self.set_offer('团队版 229 元')
+        for facts in (self.load_prompt(), None):
+            self.mock_generation('length', 'max_tokens', 'stop')
+            with self.assertRaises(StopIteration):
+                grow.do_run_task_article('app', self.run, self.plan, 'article', 'bot', '三个工作区月付',
+                                         'en', facts_prompt=facts)
+            grow.parse_content_metadata.assert_called_once()
+            calls = grow.request_to_ai.call_args_list
+            self.assertEqual(3, len(calls))
+            for i, call in enumerate(calls[1:]):
+                text, ext = call.args[3:]
+                if facts:
+                    for value in (facts.text, '三个工作区月付', '英文', self.plan['prompt'],
+                                  'Old article prompt', f'第{i}段末尾'):
+                        self.assertIn(value, text)
+                    self.assertNotIn('开头', text)
+                    self.assertNotIn('<metadata>', text)
+                else:
+                    self.assertEqual('请接着上次的回答继续生成，直接输出内容，保持文章连贯，不要有多余内容。', text)
+                self.assertEqual(bool(facts), 'seenical_ontology_facts' in ext)
+                self.assertNotIn('reset_prompt', ext['ai'])
 
     def test_does_not_use_rebound_repository_or_changed_branch(self):
         self.load()
