@@ -2,6 +2,8 @@
 
 默认只读预检全部站点。可用 --site-id 65 限定范围，多个站点重复指定该参数。
 写入需同时指定 --apply 和 --site-id 或 --all。直发会触发构建，PR 由管理员审核。
+--update-previous 仅更新指定站点未改动的上一版官方指引，不能与 --all 同用。
+already_current 表示已更新。guide_missing、guide_modified、ignore_missing 需核对，不自动修复。
 org_not_configured 需检查托管组织配置，unverified_repository 需人工核实仓库绑定。
 branch_exists 表示已有同名分支，需人工核对，即使附有 PR 链接也不代表内容已验证。
 保留输出的站点、原提交和新提交记录。撤销时关闭未合并 PR，或单独 revert 补齐提交，
@@ -20,6 +22,7 @@ from lanying_workspace_github import blob_sha
 
 # Pin the reviewed seenical-gitbook/AGENTS.md blob. Never copy unpublished local files.
 GUIDE_SHA = 'c23f850923c8f3af9456b4c4610d9beb0972adb6'
+PREVIOUS_GUIDE_SHA = 'f03914578e5428d9c68237145cda2a817c33a2c4'
 HEAD = 'seenical-backfill-kb-agents'
 TITLE = 'Add Seenical authoring guidance to the knowledge base'
 
@@ -47,7 +50,7 @@ def changes(repo, files, guide):
             for path, value in updates.items()}
 
 
-def backfill_site(grow, app_id, site_id, guide, apply, report):
+def backfill_site(grow, app_id, site_id, guide, apply, report, *, update_previous=False):
     redis = grow.lanying_redis.get_redis_connection()
     key = grow.get_site_key(app_id, site_id)
 
@@ -99,9 +102,19 @@ def backfill_site(grow, app_id, site_id, guide, apply, report):
     if tree.get('truncated'):
         return 'incomplete_tree'
     files = {entry['path']: entry for entry in tree['tree']}
-    if 'AGENTS.md' in files:
+    if update_previous:
+        current_guide = files.get('AGENTS.md')
+        if not current_guide:
+            return 'guide_missing'
+        if current_guide['type'] != 'blob' or current_guide['mode'] != '100644':
+            return 'path_conflict'
+        if current_guide['sha'] == GUIDE_SHA:
+            return 'already_current'
+        if current_guide['sha'] != PREVIOUS_GUIDE_SHA:
+            return 'guide_modified'
+    elif 'AGENTS.md' in files:
         return 'already_present'
-    if (any(p.lower() in ('agents.md', '.bookignore') and p != '.bookignore' for p in files)
+    if (any(p.lower() in ('agents.md', '.bookignore') and p not in ('AGENTS.md', '.bookignore') for p in files)
             or '.bookignore' in files and files['.bookignore']['mode'] != '100644'):
         return 'path_conflict'
     try:
@@ -116,6 +129,9 @@ def backfill_site(grow, app_id, site_id, guide, apply, report):
         report['pr'] = repo.open_upgrade(HEAD, branch)
         return 'branch_exists'
     entries = changes(repo, files, guide)
+    if update_previous and '.bookignore' in entries:
+        return 'ignore_missing'
+    title = 'Update Seenical authoring guidance in the knowledge base' if update_previous else TITLE
     report['files'] = list(entries)
     if not apply:
         return 'ready'
@@ -124,7 +140,7 @@ def backfill_site(grow, app_id, site_id, guide, apply, report):
                     lock_class=grow.SiteRepositoryLock):
         if current() != site or tip() != parent:
             return 'changed'
-        sha, _ = repo.create_commit(parent, tree['sha'], entries, TITLE)
+        sha, _ = repo.create_commit(parent, tree['sha'], entries, title)
         report['commit'] = sha
         if current() != site or tip() != parent:
             return 'changed'
@@ -133,7 +149,7 @@ def backfill_site(grow, app_id, site_id, guide, apply, report):
             return 'submitted'
         repo.request('POST', 'git/refs', json={'ref': 'refs/heads/' + HEAD, 'sha': sha})
         report['pr'] = repo.request('POST', 'pulls', json={
-            'head': HEAD, 'base': branch, 'title': TITLE,
+            'head': HEAD, 'base': branch, 'title': title,
             'body': 'Check the guide and preview before merging. Close this PR if the base has changed.',
         })['html_url']
         return 'pr_created'
@@ -145,8 +161,11 @@ def main(argv=None):
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument('--site-id', action='append', help='仅处理指定站点，可重复')
     scope.add_argument('--all', action='store_true', help='明确选择全部站点')
+    parser.add_argument('--update-previous', action='store_true', help='只更新指定站点上一版未修改的官方 AGENTS.md')
     parser.add_argument('--apply', action='store_true', help='实际提交或创建 PR')
     args = parser.parse_args(argv)
+    if args.update_previous and not args.site_id:
+        parser.error('--update-previous 需明确指定 --site-id，不支持全量更新')
     if args.apply and not (args.all or args.site_id):
         parser.error('--apply 需明确指定 --site-id 或 --all')
 
@@ -160,7 +179,8 @@ def main(argv=None):
     for site_id in dict.fromkeys(args.site_id or sites):
         report = {'site_id': site_id}
         try:
-            status = (backfill_site(grow, sites[site_id], site_id, guide, args.apply, report)
+            status = (backfill_site(grow, sites[site_id], site_id, guide, args.apply, report,
+                                    update_previous=args.update_previous)
                       if site_id in sites else 'not_found')
         except Exception as error:
             # API errors can contain credentials. Only report the affected site and exception type.
@@ -169,7 +189,7 @@ def main(argv=None):
         counts[status] += 1
         print(json.dumps(dict(report, status=status)), flush=True)
     print(json.dumps({'apply': args.apply, 'counts': counts}))
-    return int(bool(counts.keys() - {'ready', 'submitted', 'pr_created', 'already_present',
+    return int(bool(counts.keys() - {'ready', 'submitted', 'pr_created', 'already_present', 'already_current',
                                      'not_hosted_kb', 'inactive', 'nonstandard_binding', 'nonstandard_template'}))
 
 

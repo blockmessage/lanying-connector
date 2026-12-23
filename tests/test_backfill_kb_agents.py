@@ -89,6 +89,48 @@ class BackfillTest(unittest.TestCase):
         self.ignore = data
         self.files['.bookignore'] = dict(path='.bookignore', mode='100644', size=len(data), sha=job.blob_sha(data))
 
+    def test_update_previous_requires_explicit_sites_and_only_replaces_the_guide(self):
+        for args in ([], ['--all', '--apply']):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                job.main(['--update-previous', *args])
+        self.set_ignore(b'/AGENTS.md\n/custom\n')
+        self.files['AGENTS.md'] = dict(path='AGENTS.md', type='blob', mode='100644', sha=job.PREVIOUS_GUIDE_SHA)
+        self.assertEqual('already_present', self.process())
+        args = ['--update-previous', '--site-id', '65']
+        with patch.dict(sys.modules, lanying_grow_ai=self.grow), patch.object(job, 'published_guide', return_value='new'):
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(0, job.main(args))
+            self.assertEqual('ready', json.loads(out.getvalue().splitlines()[0])['status'])
+            self.assertEqual([], self.writes)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(0, job.main([*args, '--apply']))
+            self.assertEqual('submitted', json.loads(out.getvalue().splitlines()[0])['status'])
+        self.assertEqual({'AGENTS.md': 'new'}, self.entries)
+        self.assertEqual('updated', self.parent)
+
+    def test_update_previous_preserves_local_changes_and_respects_review(self):
+        def update():
+            return job.backfill_site(self.grow, 'app', '65', 'new', True, {}, update_previous=True)
+
+        self.assertEqual('guide_missing', update())
+        guide = self.files['AGENTS.md'] = dict(path='AGENTS.md', type='blob', mode='100644', sha='custom')
+        self.assertEqual('guide_modified', update())
+        guide['sha'] = job.GUIDE_SHA
+        self.assertEqual('already_current', update())
+        guide['sha'] = job.PREVIOUS_GUIDE_SHA
+        with patch.dict(guide, mode='120000'):
+            self.assertEqual('path_conflict', update())
+        with patch.dict(self.files, {'agents.md': dict(path='agents.md')}):
+            self.assertEqual('path_conflict', update())
+        self.assertEqual('ignore_missing', update())
+        self.assertEqual([], self.writes)
+        self.site['commit_type'] = 'pull_request'
+        self.set_ignore(b'/AGENTS.md\n')
+        self.assertEqual('pr_created', update())
+        self.assertEqual({'AGENTS.md': 'new'}, self.entries)
+        self.assertEqual('branch_exists', update())
+        self.assertEqual('before', self.parent)
+
     def test_preview_and_direct_commit_preserve_rules_and_are_idempotent(self):
         self.set_ignore(b'/README.md\r\n/custom')
         self.assertEqual('ready', self.process(False))
