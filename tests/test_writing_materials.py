@@ -49,6 +49,12 @@ class WritingMaterialsTest(unittest.TestCase):
             'filename': 'note.txt', 'object_name': 'private-object', 'status': 'ready', 'file_size': 4}))
         self.data = {'seenical_session_id': 'session'}
 
+    def test_manifest_lists_empty_exportable_knowledge_bases_for_consent(self):
+        self.embedding.get_embedding_doc_id_list.return_value = []
+        result = w.manifest('app', {}, self.data)
+        self.assertEqual(result['knowledge_bases'], [{'source_id': 'kb', 'source_name': 'Shared'}])
+        self.assertEqual([doc['source_type'] for doc in result['documents']], ['conversation'])
+
     def test_manifest_contains_only_safe_metadata_and_bound_knowledge(self):
         result = w.manifest('app', {'im_user_id': 'user'}, self.data)
         self.assertEqual(len(result['documents']), 2)

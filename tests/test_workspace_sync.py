@@ -352,6 +352,37 @@ class WorkspaceTest(unittest.TestCase):
         with self.assertRaisesRegex(SyncError, 'metadata_changed'):
             self.run_cycle()
 
+    def test_first_bind_rejects_new_knowledge_after_repository_creation(self):
+        with self.engine.begin() as conn:
+            conn.execute(text("DELETE FROM seenical_workspace_partition WHERE workspace_id=:w"), {'w': WORKSPACE_ID})
+        identity = dict(skill_id='writing-1', seenical_session_id='s')
+        with mock.patch.object(sync.exports, 'identity', return_value=identity), \
+                mock.patch.object(sync.exports, 'scope', return_value=('s', [], [{'embedding_uuid': 'kb'}])):
+            for preview in ({}, {'expected_knowledge_base_ids': []}):
+                with self.assertRaisesRegex(SyncError, 'workspace_preview_changed'):
+                    sync.bind('a', {}, dict(identity, workspace_id=WORKSPACE_ID, confirmed=True, **preview))
+        self.assertFalse(sync.partitions('a', sync.load('a', WORKSPACE_ID)))
+        sync.enqueue.assert_not_called()
+
+    def test_stale_preview_cannot_expand_a_grant_or_resume_sync(self):
+        identity = dict(skill_id='writing-1', seenical_session_id='s')
+        data = dict(identity, workspace_id=WORKSPACE_ID, confirmed=True)
+        with self.engine.begin() as conn:
+            conn.execute(text('UPDATE seenical_workspace_partition SET paused=1'))
+        with mock.patch.object(sync.exports, 'identity', return_value=identity), \
+                mock.patch.object(sync.exports, 'scope', return_value=('s', [], [
+                    {'embedding_uuid': 'new'}, {'embedding_uuid': 'kb'}])):
+            for preview in (None, [], ['kb'], ['kb', 'other'], ['kb', 'new', 'other']):
+                request = data if preview is None else dict(data, expected_knowledge_base_ids=preview)
+                with self.assertRaisesRegex(SyncError, 'workspace_preview_changed'):
+                    sync.bind('a', {}, request)
+            self.assertTrue(self.partition()['paused'])
+            self.assertEqual(json.loads(self.partition()['knowledge_base_ids']), ['kb'])
+            sync.enqueue.assert_not_called()
+            sync.bind('a', {}, dict(data, expected_knowledge_base_ids=['new', 'kb']))
+            self.assertEqual(json.loads(self.partition()['knowledge_base_ids']), ['kb', 'new'])
+            sync.enqueue.assert_called_once_with('a', {}, WORKSPACE_ID)
+
     def test_unbind_retains_files_and_allows_same_location_reconnect(self):
         self.run_cycle()
         snapshot = copy.deepcopy(self.repo.files)
@@ -361,7 +392,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(snapshot, self.repo.files)
         with mock.patch.object(sync.exports, 'identity', return_value={'skill_id': 'writing-1', 'seenical_session_id': 's'}), \
                 mock.patch.object(sync, 'checked_scopes', return_value=[{'knowledge_base_ids': ['kb']}]):
-            sync.bind('a', {}, dict(workspace_id=WORKSPACE_ID, skill_id='writing-1', seenical_session_id='s', confirmed=True))
+            sync.bind('a', {}, dict(workspace_id=WORKSPACE_ID, skill_id='writing-1', seenical_session_id='s',
+                                    expected_knowledge_base_ids=['kb'], confirmed=True))
         self.repo.files[self.remote_path(('conversation', 'd'))] = b'edit while disconnected'
         self.run_cycle()
         self.assertEqual(self.data['d'], b'edit while disconnected')

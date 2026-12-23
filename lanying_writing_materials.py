@@ -159,6 +159,9 @@ def manifest(app_id, actor, data):
     result = {
         'schema_version': 2, 'source': 'seenical', 'app_id': str(app_id),
         'seenical_session_id': session_id, 'task_id': str(data.get('task_id') or ''),
+        # Empty knowledge bases also grant access to future files.
+        'knowledge_bases': [{'source_id': str(k['embedding_uuid']), 'source_name': k['embedding_name']}
+                            for k in knowledge],
         'documents': entries,
     }
     if 'skill_id' in data:

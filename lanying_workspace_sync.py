@@ -150,6 +150,11 @@ def bind(app_id, actor, data):
     identity = exports.identity(app_id, actor, {'seenical_session_id': data.get('seenical_session_id'),
                                               'skill_id': data.get('skill_id')})
     scope = checked_scopes(app_id, actor, [{'seenical_session_id': identity['seenical_session_id']}])[0]
+    # An old Console without a preview list can only confirm a conversation alone.
+    expected = data.get('expected_knowledge_base_ids', [])
+    if (not isinstance(expected, list) or not all(isinstance(k, str) for k in expected)
+            or sorted(set(expected)) != scope['knowledge_base_ids']):
+        raise SyncError('workspace_preview_changed')
     with locked(workspace['workspace_id']):
         repo = repository(workspace)  # Verify privacy/access before granting export.
         if not any(p['skill_id'] == identity['skill_id'] for p in partitions(app_id, workspace)):
