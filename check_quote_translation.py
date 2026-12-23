@@ -99,8 +99,8 @@ def main():
     token = os.environ.get('LANYING_CONNECTOR_ACCESS_TOKEN')
     if not token:
         parser.error('LANYING_CONNECTOR_ACCESS_TOKEN is not set in this container')
-    if PROMPT_VERSION != 'message-assist-v7':
-        parser.error(f'Expected message-assist-v7, found {PROMPT_VERSION}')
+    if PROMPT_VERSION != 'message-assist-v8':
+        parser.error(f'Expected message-assist-v8, found {PROMPT_VERSION}')
     context = json.loads(args.context_file.read_text(encoding='utf-8')) if args.context_file else SAMPLE_CONTEXT
     if not isinstance(context, list):
         parser.error('--context-file must contain a JSON array')
