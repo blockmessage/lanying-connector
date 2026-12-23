@@ -56,13 +56,41 @@ def file_rows(app_id, workspace):
             'WHERE app_id=:a AND workspace_id=:w AND skill_id=:s ORDER BY path'), params(app_id, workspace)).mappings()]
 
 
+def _workspace_summary(row):
+    result = {k: row[k] for k in ['workspace_id', 'repository', 'branch', 'directory', 'layout_version',
+        'repository_type', 'paused', 'status', 'error_code', 'last_synced_at']}
+    # A completed snapshot may already have a newer change waiting for the next cycle.
+    if row['status'] == 'synced' and row['requested_generation'] > row['completed_generation']:
+        result['status'] = 'pending'
+    return result
+
+
 def connections(app_id):
     with materials._engine().connect() as conn:
-        rows = [dict(r) for r in conn.execute(text('SELECT workspace_id,repository,branch,directory,'
-            'repository_type,layout_version,paused,status,error_code FROM seenical_workspace WHERE app_id=:a ORDER BY created_at'),
+        rows = [_workspace_summary(r) for r in conn.execute(text('SELECT workspace_id,repository,branch,directory,'
+            'repository_type,layout_version,paused,status,error_code,last_synced_at,requested_generation,completed_generation '
+            'FROM seenical_workspace WHERE app_id=:a ORDER BY created_at'),
             {'a': str(app_id)}).mappings()]
-        bindings = [dict(r) for r in conn.execute(text('SELECT workspace_id,skill_id,seenical_session_id,active,paused,status,error_code FROM '
+        bindings = [dict(r) for r in conn.execute(text('SELECT workspace_id,skill_id,seenical_session_id,active,paused,status,error_code,knowledge_base_ids FROM '
             'seenical_workspace_partition WHERE app_id=:a'), {'a': str(app_id)}).mappings()]
+        # A grant survives removal of the last file. Only confirmed copies have a folder.
+        synced = set(conn.execute(text(
+            'SELECT DISTINCT f.workspace_id,f.skill_id,f.source_id FROM seenical_workspace_partition p '
+            'JOIN seenical_workspace_file f ON f.workspace_id=p.workspace_id AND f.skill_id=p.skill_id '
+            'WHERE p.app_id=:a AND p.active=1 AND f.app_id=:a AND f.removed=0 '
+            "AND f.source_type='knowledge_base' AND f.status='synced'"), {'a': str(app_id)}))
+    # Show only grants confirmed for this partition, never later Agent attachments.
+    for binding in bindings:
+        raw = binding.pop('knowledge_base_ids')
+        if binding['active']:
+            try:
+                ids = json.loads(raw)
+            except (TypeError, ValueError):
+                continue  # An unreadable grant must not break listing other workspaces.
+            if isinstance(ids, list) and all(isinstance(i, str) for i in ids):
+                binding['knowledge_base_ids'] = ids
+                binding['synced_knowledge_base_ids'] = [
+                    i for i in ids if (binding['workspace_id'], binding['skill_id'], i) in synced]
     for row in rows:
         row['partitions'] = [b for b in bindings if b['workspace_id'] == row['workspace_id']]
     return rows
@@ -70,8 +98,7 @@ def connections(app_id):
 
 def public_view(app_id, workspace_id, skill_id=None):
     row = load(app_id, workspace_id)
-    result = {k: row[k] for k in ['workspace_id', 'repository', 'branch', 'directory', 'layout_version',
-        'repository_type', 'paused', 'status', 'error_code', 'last_synced_at']}
+    result = _workspace_summary(row)
     result.update(configured=bool(row['repository_id']), files=[], warnings=json.loads(row.get('warnings_json') or '[]'))
     bindings = partitions(app_id, row)
     result['partitions'] = [{k: p[k] for k in ('skill_id', 'seenical_session_id', 'active', 'paused', 'status', 'error_code')}

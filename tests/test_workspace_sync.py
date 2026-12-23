@@ -152,6 +152,39 @@ class WorkspaceTest(unittest.TestCase):
     def remote_path(self, key):
         return 'workspace/materials/writing-1/' + self.entries[key]['path']
 
+    def test_repository_list_exposes_only_active_grants_for_this_app(self):
+        self.run_cycle()
+        with self.engine.begin() as conn:
+            for app, skill, active, ids in [('a', 'writing-2', 0, '["removed"]'),
+                                             ('a', 'writing-3', 1, 'bad'),
+                                             ('b', 'writing-4', 1, '["other"]')]:
+                conn.execute(text('INSERT INTO seenical_workspace_partition '
+                    '(app_id,workspace_id,skill_id,seenical_session_id,knowledge_base_ids,active) '
+                    'VALUES (:a,:w,:s,:s,:ids,:active)'),
+                    dict(a=app, w=WORKSPACE_ID, s=skill, ids=ids, active=active))
+        workspace, = sync.operation('a', {}, 'list', {})['list']
+        self.assertTrue(workspace['last_synced_at'])
+        self.assertNotIn('github_token', workspace)
+        grants = {p['skill_id']: p.get('knowledge_base_ids') for p in workspace['partitions']}
+        self.assertEqual(grants, {'writing-1': ['kb'], 'writing-2': None, 'writing-3': None})
+        self.assertFalse(sync.connections('b'))
+
+    def test_repository_list_distinguishes_grant_from_synced_files(self):
+        def binding():
+            return sync.connections('a')[0]['partitions'][0]
+
+        self.assertEqual(binding()['synced_knowledge_base_ids'], [])
+        self.run_cycle()
+        self.assertEqual(binding()['synced_knowledge_base_ids'], ['kb'])
+        key = ('knowledge_base', 'k')
+        path = self.remote_path(key)
+        del self.entries[key]
+        self.run_cycle()
+        self.assertNotIn(path, self.repo.files)
+        self.assertEqual(binding()['status'], 'synced')
+        self.assertEqual(binding()['knowledge_base_ids'], ['kb'])
+        self.assertEqual(binding()['synced_knowledge_base_ids'], [])
+
     def test_first_export_and_no_changes_do_not_rewrite_files(self):
         self.run_cycle()
         self.assertEqual(self.repo.files[self.remote_path(('conversation', 'd'))], b'original')
@@ -833,6 +866,32 @@ class WorkspaceTest(unittest.TestCase):
         row = sync.load('a', WORKSPACE_ID)
         self.assertEqual(row['completed_generation'], 1)
         self.assertEqual(row['requested_generation'], 2)
+
+    def test_removal_after_snapshot_stays_pending_in_list_and_detail(self):
+        key = ('knowledge_base', 'k')
+        path = self.remote_path(key)
+
+        def remove_after_snapshot(*_):
+            snapshot = copy.deepcopy(self.entries)
+            del self.entries[key]
+            sync.request_check('a')
+            return snapshot
+
+        with mock.patch.object(sync, 'collect', side_effect=remove_after_snapshot):
+            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        self.assertIn(path, self.repo.files)
+        self.assertEqual(sync.load('a', WORKSPACE_ID)['status'], 'synced')
+        for view in (sync.connections('a')[0], sync.public_view('a', WORKSPACE_ID, 'writing-1')):
+            self.assertEqual(view['status'], 'pending')
+            self.assertNotIn('requested_generation', view)
+            self.assertNotIn('completed_generation', view)
+
+        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        self.assertNotIn(path, self.repo.files)
+        workspace, = sync.connections('a')
+        self.assertEqual(workspace['status'], 'synced')
+        self.assertEqual(workspace['partitions'][0]['synced_knowledge_base_ids'], [])
+        self.assertEqual(sync.public_view('a', WORKSPACE_ID, 'writing-1')['status'], 'synced')
 
     def test_finished_sync_becomes_idle_but_pending_work_keeps_retrying(self):
         with mock.patch.object(sync, '_run', return_value=True):
