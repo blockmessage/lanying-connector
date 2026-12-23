@@ -762,6 +762,23 @@ class WorkspaceTest(unittest.TestCase):
             sync.run('a', {}, 0, WORKSPACE_ID)
         run.assert_not_called()
 
+    def test_scheduling_waits_for_first_binding_but_keeps_unbind_cleanup(self):
+        with self.engine.begin() as conn:
+            conn.execute(text("DELETE FROM seenical_workspace_partition WHERE workspace_id=:w"), {'w': WORKSPACE_ID})
+        with mock.patch.object(sync.materials.storage, 'is_enabled', return_value=True):
+            sync.notify(WORKSPACE_ID)
+            self.assertEqual(sync.scheduled_candidates()['list'], [])
+            identity = dict(skill_id='writing-1', seenical_session_id='s')
+            with mock.patch.object(sync.exports, 'identity', return_value=identity), \
+                    mock.patch.object(sync, 'checked_scopes', return_value=[{'knowledge_base_ids': []}]):
+                sync.bind('a', {}, dict(identity, workspace_id=WORKSPACE_ID, confirmed=True))
+            sync.enqueue.assert_called_once_with('a', {}, WORKSPACE_ID)
+            self.assertEqual(len(sync.scheduled_candidates()['list']), 1)
+            with self.engine.begin() as conn:
+                conn.execute(text("UPDATE seenical_workspace_partition SET active=0,paused=1"))
+                conn.execute(text("UPDATE seenical_workspace SET next_check_at=CURRENT_TIMESTAMP"))
+            self.assertEqual(len(sync.scheduled_candidates()['list']), 1)
+
     def test_idle_workspace_is_not_a_scheduled_candidate(self):
         with self.engine.begin() as conn:
             conn.execute(text('UPDATE seenical_workspace SET completed_generation=requested_generation'))

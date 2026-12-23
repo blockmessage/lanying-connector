@@ -210,8 +210,12 @@ def scheduled_candidates(after=''):
     if not materials.storage.is_enabled():
         return {'list': []}
     with materials._engine().begin() as conn:
-        rows = conn.execute(text('SELECT app_id,workspace_id,actor_json FROM seenical_workspace '
+        # First bind enqueues sync. Don't race it for the workspace lock during setup.
+        # Retain previously bound workspaces so unbind cleanup can still run.
+        rows = conn.execute(text('SELECT app_id,workspace_id,actor_json FROM seenical_workspace w '
             "WHERE layout_version=2 AND repository_id<>'' AND paused=0 AND requested_generation>completed_generation "
+            'AND EXISTS (SELECT 1 FROM seenical_workspace_partition p '
+            'WHERE p.workspace_id=w.workspace_id AND p.app_id=w.app_id) '
             'AND next_check_at<=CURRENT_TIMESTAMP AND workspace_id>:after ORDER BY workspace_id LIMIT 100'),
             {'after': str(after)}).mappings().all()
         claimed = []
