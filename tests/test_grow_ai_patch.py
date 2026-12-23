@@ -122,6 +122,14 @@ def task(revision=4, schedule="off"):
     }
 
 
+def flat_site_request(method, path, **kwargs):
+    if method == 'GET' and path == 'pulls':
+        return []
+    if method == 'GET' and path.startswith('git/ref/heads/'):
+        return {'object': {'sha': 'base'}}
+    raise AssertionError(path)
+
+
 def book_sync_redis(stored):
     redis = mock.MagicMock()
     redis.transaction.side_effect = lambda fn, *_a, **_kw: fn(redis)
@@ -1706,6 +1714,19 @@ class GrowAIPatchTest(unittest.TestCase):
             # Publishing an adoption preview must remember the real production head for promotion.
             repo.has_open_upgrade.return_value = False
             patches.return_value = {}
+            # A migration PR with a lost response has no saved URL or branch yet.
+            github.reset_mock()
+            run.update(auto_publish_site_ids=['58'], auto_upgrade_site_ids=['58'])
+            pending_pr = dict(head=dict(ref='seenical-language-upgrade-123456abcdef', repo={'full_name': 'org/site'}))
+            with mock.patch.object(grow.site_languages, 'read_site_layout', return_value=(None, '', {})), \
+                    mock.patch.object(repo, 'json', return_value={'plugins': ['lanying-grow-ai']}), \
+                    mock.patch.object(repo, 'request', return_value=[pending_pr]):
+                for options in ({'adopt_seenical': True}, {'auto_upgrade_site_id': '58'}):
+                    result = grow.do_deploy_task_run_internal('app', 'run', False, **options)
+                    self.assertIn('pending language upgrade', result['message'])
+                    self.assertFalse(result['retry'])
+                github.post.assert_not_called()
+                github.patch.assert_not_called()
             with mock.patch.object(grow.site_languages, 'needs_growai_adoption', return_value=True), \
                     mock.patch.object(grow.site_languages, 'adopt_growai_repository', return_value='adopted') as adopt:
                 grow.do_deploy_task_run_internal('app', 'run', False)
@@ -1820,7 +1841,7 @@ class GrowAIPatchTest(unittest.TestCase):
                'name': 'Docs', 'commit_type': 'branch'}
         site = {**old, 'site_languages': {'default_language': 'zh-hans', 'overrides': {'en': {}}}}
         repo = mock.Mock()
-        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.request.side_effect = flat_site_request
         repo.read.return_value = None
         book = {'pluginsConfig': {'lanying-grow-ai': {}, 'edit-link': {'base': 'github'}}}
         repo.json.side_effect = lambda path, *_a, **_kw: book if path == 'book.json' else None
@@ -1847,7 +1868,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 'site_languages': {'default_language': 'zh-hans', 'overrides': {'en': {}}},
                 'language_upgrade_url': url}
         repo = mock.Mock()
-        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.request.side_effect = flat_site_request
         repo.json.return_value = None
         repo.read.return_value = None
         repo.upgrade_is_open.return_value = True
@@ -1880,7 +1901,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 # Digest from the previous Connector for this proposal under "Original name".
                 'language_upgrade_digest': '9a9b82e645ecc2214e9e57d136470100332395f85c0045417d3bf2102c25559a'}
         repo = mock.Mock()
-        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.request.side_effect = flat_site_request
         repo.json.return_value = repo.read.return_value = None
         repo.upgrade_is_open.return_value = True
         redis = book_sync_redis(site)
@@ -1912,7 +1933,7 @@ class GrowAIPatchTest(unittest.TestCase):
         redis.hget.side_effect = lambda _key, field: state.get(field)
         redis.hmset.side_effect = lambda _key, values: state.update(values)
         repo = mock.Mock()
-        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.request.side_effect = flat_site_request
         repo.read.return_value = None
         book = {'pluginsConfig': {'lanying-grow-ai': {'sitemap_hostname': old['canonical_link']},
                 'canonical-link': {'baseURL': old['canonical_link']}, 'edit-link': {'base': 'github'}}}
@@ -2438,7 +2459,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 'site_languages_sync_pending': 'on', 'site_languages_adopt_revision': 4,
                 'site_languages': {'default_language': 'en', 'overrides': {'en': {}}}}
         repo = mock.Mock()
-        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.request.side_effect = flat_site_request
         repo.open_upgrade.return_value = url
         repo.upgrade_is_open.return_value = True
         redis, pipe = mock.MagicMock(), mock.Mock()
@@ -2492,7 +2513,7 @@ class GrowAIPatchTest(unittest.TestCase):
         pipe = redis.pipeline.return_value.__enter__.return_value
         pipe.hget.return_value = b'0'
         repo = mock.Mock()
-        repo.request.return_value = {'object': {'sha': 'base'}}
+        repo.request.side_effect = flat_site_request
         repo.json.return_value = repo.read.return_value = None
         repo.open_upgrade.return_value = url + '/pull/7'
         grow.get_site = lambda *_: dict(site)

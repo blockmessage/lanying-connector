@@ -1139,6 +1139,22 @@ class SiteLanguagesTest(unittest.TestCase):
                 languages.sync(repo, 'master', '', 'base', current, {'language': 'zh-hans', 'site_languages': settings}, None, None)
         repo.commit.assert_not_called()
 
+    def test_flat_migrations_stop_before_writing_custom_exclusions_or_downloads(self):
+        repo = Mock()
+        workflow = b'make refine release_finish'
+        repo.json.return_value = {'language': 'zh-hans', 'plugins': ['lanying-grow-ai']}
+        for path in ('.gitignore', '.ignore', '.bookignore', 'scripts/docs/download.txt', 'tests/example-data.json'):
+            with self.subTest(path=path), patch.object(languages, 'FLAT_WORKFLOWS', {hashlib.sha256(workflow).hexdigest()}):
+                set_repository_files(repo, {'README.md': b'home', 'SUMMARY.md': b'contents',
+                                            '.github/workflows/build.yml': workflow, path: b'custom'})
+                with self.assertRaisesRegex(ValueError, 'cannot be migrated safely'):
+                    languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master')
+                with self.assertRaisesRegex(ValueError, 'cannot be migrated safely'):
+                    languages.adopt_growai_repository(repo, 'base', 'master', {'language': 'zh-hans'},
+                                                      None, 'site-layout.json', {})
+        repo.blob.assert_not_called()
+        repo.create_commit.assert_not_called()
+
     @patch.object(languages, 'Repository')
     def test_legacy_upgrade_moves_content_and_keeps_gitbook_tooling(self, template):
         repo = Mock()
@@ -1146,8 +1162,9 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.json.return_value = {'language': 'zh-hans'}
         repo.request.return_value = {'tree': [
             {'path': name, 'sha': f'sha-{name}', 'mode': '100644', 'type': 'blob'}
-            for name in ['README.md', 'SUMMARY.md', 'articles/guide.md', 'assets/logo.png', 'scripts/helper.py']
-        ]}
+            for name in ['README.md', 'SUMMARY.md', 'articles/guide.md', 'assets/logo.png']
+        ] + [languages.entry('scripts/subdirectory_summary.py', '73c1bc6dff5661be5c1325de733ef3deea3f6a65'),
+             languages.entry('tests/test_subdirectory_summary.py', '83a598ae28837a1ac63f3ce43362e4ed910dda87')]}
         def read_template(path, ref):
             self.assertEqual('d75451318b6f59abd44a62fda0d10d4d7fcc2489', ref)
             return b'python3 scripts/build_languages.py' if path == 'Makefile' else b'template'
@@ -1158,7 +1175,8 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertIsNone(changes['articles/guide.md']['sha'])
         self.assertEqual('sha-articles/guide.md', changes['zh-hans/articles/guide.md']['sha'])
         self.assertEqual('sha-assets/logo.png', changes['zh-hans/assets/logo.png']['sha'])
-        self.assertNotIn('scripts/helper.py', changes)
+        self.assertNotIn('tests/test_subdirectory_summary.py', changes)
+        self.assertNotIn('zh-hans/scripts/subdirectory_summary.py', changes)
 
     def test_second_language_copies_complete_assets(self):
         for primary, added in (('zh-hans', 'en'), ('en', 'zh-hans')):

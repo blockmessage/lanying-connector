@@ -26,6 +26,25 @@ FLAT_WORKFLOWS = {
     'c290c8a913dc22a9504eefee1882663057ea15d68895fbd0e40a46ecdb9aae65',
     'd28c649e7b475f456466d09a48ee70f39748d1a15fb93a9e4e769c9ef2512393',
 }
+OFFICIAL_GITIGNORE = {'c9935936fb112b4df21854f265e3edd51ced99e3', '6349fc6ab52f9fdc80033203cb67630e33130a07'}
+# The KB Makefile bypasses these files even though they remain in the repository.
+LEGACY_SUMMARY = {
+    'scripts/subdirectory_summary.py': {'73c1bc6dff5661be5c1325de733ef3deea3f6a65',
+                                        '1f6bd24de9bb22264f7edfa9a8b0cb5955a7e2bd'},
+    'scripts/subdirectory_summary.html': {'f724d8d08faa6348effccc0a0035e016555ccbe4'},
+    'scripts/subdirectory_summary_link.html': {'3daae3b16681e40ee886538bab3eac5bd73dd3ce'},
+}
+# The language builder excludes scripts/ and tests/. Only skip known GrowAI tooling.
+FLAT_TOOLS = {
+    **LEGACY_SUMMARY,
+    'scripts/subdirectory_summary.escript': {
+        '3be9b203bd6a9924871a20c59d9125f0688cd675', '89aef3460e1cb5a7a4dd2e9f6ec8bc6172fa614d',
+        'a4c5f4bfe0f25d65b33208bd2fbfb9d380aa441c', 'b80767fe0aedf12699692bf1814adfda3aea1371',
+        'd7b81d467b615ded72b2cb7bfb1515e7c01e2461', 'e8e7cdbb974fb7ee056810175885d3ce890dec3a'},
+    'scripts/gitbook_text_replace.escript': {
+        'c0ad0e9c939ef2d1d40487dc2475af487b31ad74', '82f3c2cbd18c5b8a4f806ad62ac7928e14cce508'},
+    'tests/test_subdirectory_summary.py': {'83a598ae28837a1ac63f3ce43362e4ed910dda87'},
+}
 # Existing flat build files that may be replaced by their multilingual equivalents.
 FLAT_BUILD_FILES = {
     '8d720d16e834eb2530544769170ca42ac37bb622bf04c43bd9ef3626df47551c',
@@ -886,6 +905,21 @@ def entry(path, sha, mode='100644'):
     return {'path': path, 'mode': mode, 'type': 'blob', 'sha': sha}
 
 
+def flat_migration_conflicts(files):
+    # Prefixing content can invalidate root exclusions. The language builder
+    # also drops scripts/ and tests/ from the published site.
+    blocked = []
+    for item in files:
+        path = item['path']
+        if path in ('.ignore', '.bookignore'):
+            blocked.append(path)
+        elif path == '.gitignore' or (path.split('/', 1)[0] in ('scripts', 'tests') and item['type'] != 'tree'):
+            official = OFFICIAL_GITIGNORE if path == '.gitignore' else FLAT_TOOLS.get(path, ())
+            if item['mode'] != '100644' or item['sha'] not in official:
+                blocked.append(path)
+    return sorted(blocked)
+
+
 def legacy_upgrade_entries(repository, parent, primary, branch, *, adopt=False):
     template = Repository(TEMPLATE_API, repository.headers)
     if repository.read('LANGS.md', parent, optional=True) is not None:
@@ -905,8 +939,11 @@ def legacy_upgrade_entries(repository, parent, primary, branch, *, adopt=False):
     if tree.get('truncated'):
         raise ValueError('The site is too large for an automatic language upgrade.')
     files = tree['tree']
+    conflicts = flat_migration_conflicts(files)
+    if conflicts:
+        raise ValueError(f'The site uses a custom file that cannot be migrated safely: {conflicts[0]}')
     # Flat adoption enables only the primary language. Other folder names are still article paths.
-    reserved = ({primary} if adopt else set(LANGUAGES)) | {'site-layout.json', '.bookignore', '.gitbook', '.gitbook.yaml'}
+    reserved = ({primary} if adopt else set(LANGUAGES)) | {'site-layout.json', '.gitbook', '.gitbook.yaml'}
     for item in files:
         folder = item['path'].split('/')[0]
         if folder in reserved:

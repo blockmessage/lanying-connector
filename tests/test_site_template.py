@@ -74,7 +74,9 @@ class TemplateUpgradeTest(unittest.TestCase):
             if path == 'pulls':
                 return self.pulls
             if path == 'git/trees/' + self.parent:
-                return {'sha': 'base', 'tree': [dict(path=p, mode='100644', sha=v) for p, v in self.tree.items()]}
+                return {'sha': 'base', 'tree': [kb.languages.entry(p, v) for p, v in self.tree.items()]}
+            if path in ('compare/v0...migration', 'compare/new...migration'):
+                return {'status': 'ahead' if path == 'compare/v0...migration' else 'diverged'}
             if path.startswith('git/ref/heads/' + kb.PR_PREFIX):
                 return None
             self.fail(path)
@@ -103,6 +105,229 @@ class TemplateUpgradeTest(unittest.TestCase):
 
     def run_action(self, revision=None):
         return self.app.configure_site_template('app', 'site', revision)
+
+    def flat_growai(self):
+        self.manifest = None
+        self.tree = {'README.md': 'home', 'SUMMARY.md': 'contents', 'book.json': 'book',
+                     '.gitignore': '6349fc6ab52f9fdc80033203cb67630e33130a07',
+                     'scripts/subdirectory_summary.escript': 'e8e7cdbb974fb7ee056810175885d3ce890dec3a',
+                     'tests/test_subdirectory_summary.py': '83a598ae28837a1ac63f3ce43362e4ed910dda87'}
+        self.site.update(app_id='app', site_id='site', agent_tools_revision=4)
+        self.extra_files['book.json'] = b'{"plugins":["lanying-grow-ai@^1.0.13"]}'
+
+    def migrate(self, revision):
+        return self.app.configure_site_template('app', 'site', migration_revision=revision)
+
+    def test_only_official_flat_gitignore_is_recognized(self):
+        self.tree['.gitignore'] = '6349fc6ab52f9fdc80033203cb67630e33130a07'
+        self.assertEqual('ready', self.run_action()['status'])
+        self.tree['.gitignore'] = 'custom'
+        self.assertEqual(['.gitignore'], self.run_action()['conflicts'])
+        self.assertFalse(self.writes)
+
+    def test_flat_migration_preserves_exclusions_and_custom_downloads(self):
+        self.flat_growai()
+        self.app.sync_hosted_languages = MagicMock()
+        revision = self.run_action()['revision']
+        for path in ('.ignore', '.bookignore', '.gitignore', 'scripts/docs/download.txt',
+                     'tests/example-data.json', 'tests/test_subdirectory_summary.py'):
+            with self.subTest(path=path), patch.dict(self.tree, {path: 'custom'}):
+                check = self.run_action()
+                self.assertEqual('conflict', check['status'])
+                self.assertEqual([path], check['conflicts'])
+                self.assertNotIn('revision', check)
+                self.assertEqual('changed', self.migrate(revision)['status'])
+        self.app.sync_hosted_languages.assert_not_called()
+        self.assertFalse(self.writes)
+
+    def test_flat_migration_finds_pr_after_lost_response(self):
+        self.flat_growai()
+        self.site['commit_type'] = 'pull_request'
+        url = 'https://github.com/team/docs/pull/9'
+        head = dict(ref='seenical-language-upgrade-123456abcdef', repo=self.info, sha='migration')
+        self.pulls.append(dict(head=dict(head, repo={'full_name': 'other/docs'}), html_url='fork'))
+        revision = self.run_action()['revision']
+
+        def lost_response(*args, **kwargs):
+            kwargs['before_publish'](head['ref'], 'digest')
+            self.pulls.append(dict(head=head, html_url=url))
+            raise TimeoutError()
+
+        self.app.sync_hosted_languages = MagicMock(side_effect=lost_response)
+        with self.assertRaises(TimeoutError):
+            self.migrate(revision)
+        for result in (self.run_action(), self.migrate(revision)):
+            self.assertEqual('review', result['status'])
+            self.assertEqual(url, result['pr_url'])
+        self.parent = 'new'
+        for result in (self.run_action(), self.migrate(revision)):
+            self.assertEqual('stale_pr', result['status'])
+            self.assertEqual(url, result['pr_url'])
+        self.app.sync_hosted_languages.assert_called_once()
+
+    def test_flat_migration_rechecks_pr_before_publishing_under_lock(self):
+        self.flat_growai()
+        self.site['commit_type'] = 'pull_request'
+
+        def retry(site, **kwargs):
+            self.pulls.append(dict(head=dict(ref='seenical-language-upgrade-123456abcdef', repo=self.info,
+                                             sha='migration'), html_url='https://github.com/team/docs/pull/9'))
+            return site
+
+        with patch.object(self.app, 'site_with_logo_domain', side_effect=retry):
+            self.assertEqual('changed', self.migrate(self.run_action()['revision'])['status'])
+        with patch.object(self.app, 'site_with_logo_domain', return_value=self.site):
+            with self.assertRaisesRegex(ValueError, 'existing language upgrade'):
+                self.app.sync_hosted_languages(self.site, self.site, adopt_seenical=True)
+            self.site['language_upgrade_url'] = self.pulls[0]['html_url']
+            self.site['language_upgrade_digest'] = kb.languages.upgrade_digest(self.site)
+            self.parent = 'new'
+            with patch.object(self.repo, 'upgrade_is_open', return_value=True), self.assertRaisesRegex(
+                    ValueError, 'existing language upgrade'):
+                self.app.sync_hosted_languages(self.site, self.site, adopt_seenical=True)
+        self.assertFalse(self.writes)
+
+    def test_retry_checks_saved_branch_against_base_before_adoption(self):
+        manifest = self.manifest
+        self.flat_growai()
+        self.repo.api = 'https://api.github.test/repos/team/docs'
+        head = kb.LANGUAGE_PR_PREFIX + '123456abcdef'
+        self.site.update(commit_type='pull_request', site_languages_sync_pending='on', language_upgrade_head=head)
+        self.site['language_upgrade_digest'] = kb.languages.upgrade_digest(self.site)
+        self.app.site_with_logo_domain = lambda site, **kwargs: site
+        self.app.save_book_sync_result = MagicMock()
+        self.app.site_book_baseline = MagicMock(return_value={})
+
+        def request(method, path, **kwargs):
+            if path == 'git/ref/heads/' + head:
+                return {'object': {'sha': 'migration'}}
+            return self.request(method, path, **kwargs)
+
+        self.repo.request.side_effect = request
+        with patch.object(kb.languages, 'adopt_growai_repository', return_value='prepared'), \
+                patch.object(kb.languages, 'sync', return_value='url') as sync:
+            for flat in (True, False):
+                self.manifest = None if flat else manifest
+                for parent in ('v0', 'new'):
+                    with self.subTest(flat=flat, parent=parent):
+                        self.parent = parent
+                        self.repo.request.reset_mock()
+                        self.app.sync_hosted_languages(self.site, self.site, adopt_seenical=True)
+                        chosen = sync.call_args.kwargs['upgrade_head']
+                        self.assertTrue(chosen.startswith(kb.LANGUAGE_PR_PREFIX))
+                        self.assertEqual(parent == 'v0', chosen == head)
+                        self.repo.request.assert_any_call('GET', f'compare/{parent}...migration', params={'per_page': 1})
+
+    def test_growai_language_layout_rechecks_open_upgrade_pr(self):
+        self.extra_files['book.json'] = b'{"plugins":["lanying-grow-ai"]}'
+        url = 'https://github.com/team/docs/pull/9'
+        self.site.update(app_id='app', site_id='site', commit_type='pull_request', language_upgrade_url=url)
+        self.site['language_upgrade_digest'] = kb.languages.upgrade_digest(self.site)
+        self.pulls.append(dict(head=dict(ref=kb.LANGUAGE_PR_PREFIX + '123456abcdef', repo=self.info,
+                                         sha='migration'), html_url=url))
+        self.app.site_with_logo_domain = lambda site, **kwargs: site
+        self.app.save_book_sync_result = MagicMock()
+        with patch.object(self.repo, 'upgrade_is_open', return_value=True):
+            result = self.app.sync_hosted_languages(self.site, self.site, adopt_seenical=True)
+            self.assertEqual({'upgrade_url': url}, result)
+            self.parent = 'new'
+            with self.assertRaisesRegex(ValueError, 'existing language upgrade'):
+                self.app.sync_hosted_languages(self.site, self.site, adopt_seenical=True)
+        self.app.save_book_sync_result.assert_called_once()
+        self.assertFalse(self.writes)
+
+    def test_failed_settings_conflict_only_allows_finding_the_pr(self):
+        self.flat_growai()
+        revision = self.run_action()['revision']
+        self.site.update(site_languages_sync_status='failed', site_languages_sync_pending='on',
+                         site_languages_sync_error='open_pr_conflict')
+        self.app.sync_hosted_languages = MagicMock()
+        self.assertEqual({'status': 'busy'}, self.run_action())
+        url = 'https://github.com/team/docs/pull/9'
+        self.pulls.append(dict(head=dict(ref=kb.LANGUAGE_PR_PREFIX + '123456abcdef', repo=self.info,
+                                         sha='migration'), html_url=url))
+        self.assertEqual({'status': 'stale_pr', 'pr_url': url}, self.run_action())
+        self.assertEqual({'status': 'busy'}, self.migrate(revision))
+        self.assertEqual({'status': 'busy'}, self.run_action(revision))
+        self.site['site_languages_sync_error'] = 'network'
+        self.assertEqual({'status': 'busy'}, self.run_action())
+        self.app.sync_hosted_languages.assert_not_called()
+        self.assertFalse(self.writes)
+
+    def test_migrated_root_waits_for_known_deployment_before_upgrade(self):
+        self.manifest['legacy_root_language'] = 'en'
+        self.manifest['languages']['en']['public_path'] = '/'
+        for stage in ('', 'deployed'):
+            self.app.publication_stage.return_value = stage
+            check = self.run_action()
+            self.assertEqual('ready', check['status'])
+        for stage in ('building', 'site_queued', 'site_running', 'site_failed', 'build_failed', 'build_cancelled'):
+            self.app.publication_stage.return_value = stage
+            for result in (self.run_action(), self.run_action(check['revision'])):
+                self.assertEqual(stage, result['status'])
+                self.assertNotIn('revision', result)
+        self.app.publication_stage.assert_called_with(self.redis, 'receipt', follow_retries=True)
+        self.assertFalse(self.writes)
+
+    def test_migration_needs_its_own_confirmation_and_unchanged_site(self):
+        self.flat_growai()
+        self.app.sync_hosted_languages = MagicMock()
+        check = self.run_action()
+        self.assertEqual('migration', check['status'])
+        rev = check['revision']
+        self.assertEqual('changed', self.run_action(rev)['status'])
+        for field, value in [('active_preview_id', 'p'), ('language', 'ja'),
+                             ('agent_tools_revision', 5), ('commit_type', 'pull_request')]:
+            with patch.dict(self.site, {field: value}):
+                self.assertEqual('changed', self.migrate(rev)['status'])
+        self.parent = 'moved'
+        self.assertEqual('changed', self.migrate(rev)['status'])
+        self.app.sync_hosted_languages.assert_not_called()
+        self.assertFalse(self.writes)
+
+    def test_migration_rechecks_head_under_language_sync_lock(self):
+        self.flat_growai()
+        check = self.run_action()
+        with patch.object(self.app, 'site_with_logo_domain', side_effect=self.move_head):
+            self.assertEqual('changed', self.migrate(check['revision'])['status'])
+        self.assertFalse(self.writes)
+
+    def move_head(self, site, **kwargs):
+        self.parent = 'moved'
+        return site
+
+    def test_migration_reuses_language_sync_and_rechecks_previews(self):
+        self.flat_growai()
+        url = 'https://github.com/team/docs/pull/2'
+
+        def sync(old, site, *, adopt_seenical, migration_parent, before_publish):
+            self.assertEqual(self.site, site)
+            self.assertEqual(old, site)
+            self.assertNotIn('site_languages', site)
+            self.assertTrue(adopt_seenical)
+            self.assertEqual(self.parent, migration_parent)
+            before_publish('', '')
+            return {'upgrade_url': url if site['commit_type'] == 'pull_request' else ''}
+
+        self.app.sync_hosted_languages = sync
+        self.assertEqual('migrated', self.migrate(self.run_action()['revision'])['status'])
+        self.site['commit_type'] = 'pull_request'
+        check = self.run_action()
+        self.assertTrue(check['via_pr'])
+        self.assertEqual({'status': 'review', 'pr_url': url}, self.migrate(check['revision']))
+        self.site['language_upgrade_url'] = url
+        with patch.object(self.repo, 'upgrade_is_open', return_value=True):
+            self.assertEqual({'status': 'stale_pr', 'pr_url': url}, self.run_action())
+        with patch.object(self.repo, 'upgrade_is_open', return_value=False):
+            self.assertEqual('migration', self.run_action()['status'])
+        del self.site['language_upgrade_url']
+
+        def start_preview(*args, **kwargs):
+            self.site['pending_preview_id'] = 'preview'
+            kwargs['before_publish']('', '')
+        self.app.sync_hosted_languages = start_preview
+        self.assertEqual('changed', self.migrate(check['revision'])['status'])
+        self.assertFalse(self.writes)
 
     def test_direct_publishes_one_commit_without_a_pr(self):
         check = self.run_action()
@@ -228,9 +453,9 @@ class TemplateUpgradeTest(unittest.TestCase):
         self.assertEqual('v0', self.parent)
 
     def test_old_custom_summary_is_not_silently_disabled(self):
-        self.tree.update(dict.fromkeys(kb.LEGACY_SUMMARY, 'custom'))
-        self.assertEqual(sorted(kb.LEGACY_SUMMARY), self.run_action()['conflicts'])
-        self.tree.update({p: next(iter(ids)) for p, ids in kb.LEGACY_SUMMARY.items()})
+        self.tree.update(dict.fromkeys(kb.languages.LEGACY_SUMMARY, 'custom'))
+        self.assertEqual(sorted(kb.languages.LEGACY_SUMMARY), self.run_action()['conflicts'])
+        self.tree.update({p: next(iter(ids)) for p, ids in kb.languages.LEGACY_SUMMARY.items()})
         self.assertEqual('ready', self.run_action()['status'])
 
     def test_first_official_manifest_requires_legacy_language_layout(self):

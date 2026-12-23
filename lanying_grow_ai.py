@@ -2709,7 +2709,9 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                 layout, layout_path, manifest = site_languages.read_site_layout(repository, commit_sha, site)
                 book = repository.json('book.json', commit_sha) if adopt_seenical else None
                 if adopt_seenical and site_languages.needs_growai_adoption(book, manifest):
-                    if repository.has_open_upgrade(site, base_branch):
+                    if repository.has_open_upgrade(site, base_branch) or (
+                            layout is None and site_template.pending_upgrade(
+                                repository, f'{github_owner}/{github_repo}', base_branch, flat=True)):
                         raise ValueError('Merge or close the pending language upgrade before publishing.')
                     primary = site['language']
                     target_layout = layout or site_languages.layout_for(primary, {'default_language': primary, 'overrides': {}}, primary)
@@ -6316,7 +6318,7 @@ def managed_site_repository(site):
     return site_languages.Repository(f'https://api.github.com/repos/{owner}/{name}', headers), owner, name
 
 
-def configure_site_template(app_id, site_id, revision=None):
+def configure_site_template(app_id, site_id, revision=None, *, migration_revision=None):
     site = get_site(app_id, site_id)
     if not site or not is_standard_hosted_site(site) or site.get('type') != 'gitbook':
         return {'status': 'unsupported'}
@@ -6328,12 +6330,12 @@ def configure_site_template(app_id, site_id, revision=None):
     lock = redis.lock(site_repository_lock_key(name), timeout=1200, blocking_timeout=5,
                       lock_class=SiteRepositoryLock) if revision is not None else nullcontext()
 
-    def current_site(latest):
+    def current_site(latest, *, allow_pending=False):
         return (latest and is_standard_hosted_site(latest) and
                 all(latest.get(k) == site.get(k) for k in (
                     'github_url', 'github_base_branch', 'commit_type', 'type', 'language', 'create_time')) and
                 not latest.get('template_initialization') and latest.get('site_language_seed_pending') != 'on'
-                and latest.get('site_languages_sync_pending') != 'on'
+                and (allow_pending or latest.get('site_languages_sync_pending') != 'on')
                 and latest.get('site_languages_sync_status') != 'queued')
 
     def can_publish():
@@ -6346,7 +6348,10 @@ def configure_site_template(app_id, site_id, revision=None):
 
     with lock:
         latest = get_site(app_id, site_id)
-        if not current_site(latest):
+        find_conflict = (revision is None and migration_revision is None and latest
+                         and latest.get('site_languages_sync_status') == 'failed'
+                         and latest.get('site_languages_sync_error') == 'open_pr_conflict')
+        if not current_site(latest, allow_pending=find_conflict):
             return {'status': 'busy'}
         info = github_repository_info(name, site_github_token(site))
         key = get_site_key(app_id, site_id)
@@ -6356,8 +6361,34 @@ def configure_site_template(app_id, site_id, revision=None):
                     and str(info['id']) != stored)):
             return {'status': 'permission'}
         try:
-            return site_template.upgrade(repo, site, info, revision, can_publish, deployment,
-                                         has_preview=lambda: bool(site_preview_ids(get_site(app_id, site_id))))
+            if find_conflict:
+                # Show the conflicting PR for closure only. Settings still need to be synced.
+                pull = site_template.pending_upgrade(repo, name, site.get('github_base_branch') or 'master', flat=True)
+                return {'status': 'stale_pr', 'pr_url': pull['html_url']} if pull else {'status': 'busy'}
+            result = site_template.upgrade(repo, site, info, revision, can_publish, deployment,
+                                           has_preview=lambda: bool(site_preview_ids(get_site(app_id, site_id))))
+            if migration_revision is None or result['status'] in ('review', 'stale_pr'):
+                return result
+            if result.get('revision') != migration_revision or result['status'] != 'migration':
+                return {'status': 'changed'}
+
+            def check_migration(*_):
+                latest = get_site(app_id, site_id)
+                if (not current_site(latest) or site_preview_ids(latest)
+                        or latest.get('agent_tools_revision') != site.get('agent_tools_revision')
+                        or latest.get('language_upgrade_url') != site.get('language_upgrade_url')):
+                    raise SiteLanguageSyncSuperseded()
+
+            # The language sync owns the repository lock and preserves the site's PR policy.
+            synced = sync_hosted_languages(site, site, adopt_seenical=True, migration_parent=result['sha'],
+                                           before_publish=check_migration)
+            if not synced:
+                return {'status': 'changed'}
+            if synced.get('upgrade_url'):
+                return {'status': 'review', 'pr_url': synced['upgrade_url']}
+            return {'status': 'migrated'}
+        except SiteLanguageSyncSuperseded:
+            return {'status': 'changed'}
         except site_languages.SiteLayoutError as error:
             return {'status': 'conflict', 'conflicts': [error.filename]}
 
@@ -6411,7 +6442,7 @@ def save_book_sync_result(site, updates):
 
 
 def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False, before_publish=None, queued=False,
-                          adopt_seenical=False):
+                          adopt_seenical=False, migration_parent=None):
     repository, owner, name = managed_site_repository(site)
     branch = site.get('github_base_branch', 'master')
     redis = lanying_redis.get_redis_connection()
@@ -6465,6 +6496,8 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         # GitHub can acknowledge template creation before its initial branch is readable.
         wait_for_ref = background and site.get('template_initialization') == 'pending'
         parent = repository.request('GET', f'git/ref/heads/{branch}', wait_for_ref=wait_for_ref)['object']['sha']
+        if migration_parent is not None and parent != migration_parent:
+            raise SiteLanguageSyncSuperseded()
         layout_site = (old_site or site) if is_standard_hosted_site(site) else {}
         adopt = adopt_seenical and is_standard_hosted_site(site)
         if adopt:
@@ -6477,7 +6510,8 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
         upgrade_url = ''
         digest = ''
         # A saved empty language selection on a flat site also applies to later copy-only saves.
-        if layout is None and site.get('site_languages') and not site['site_languages']['overrides']:
+        if (migration_parent is None and layout is None and site.get('site_languages')
+                and not site['site_languages']['overrides']):
             adopt = False
         adopt_book = repository.json('book.json', parent) if adopt else None
         needs_adoption = adopt and site_languages.needs_growai_adoption(adopt_book, manifest)
@@ -6514,12 +6548,24 @@ def sync_hosted_languages(old_site, site, allow_upgrade=False, background=False,
                     upgrade_head = saved_head
             if not upgrade_url and saved_url and repository.upgrade_is_open(saved_url):
                 upgrade_url = saved_url
+            # Flat sites also need discovery without a receipt. Recheck saved upgrades on either layout.
+            if layout is None or upgrade_head or upgrade_url:
+                pull = site_template.pending_upgrade(repository, f'{owner}/{name}', branch, flat=True)
+                if pull and (pull['html_url'] != upgrade_url or site_template.stale_upgrade(repository, pull, parent)):
+                    if migration_parent is not None:
+                        raise SiteLanguageSyncSuperseded()
+                    raise ValueError('Close the existing language upgrade before changing its settings.')
+                if upgrade_head and not upgrade_url:
+                    # A timeout can leave a branch without a PR. Compare before adoption changes parent.
+                    ref = repository.request('GET', f'git/ref/heads/{upgrade_head}', missing_ok=True)
+                    if ref and site_template.stale_language_upgrade(repository, parent, ref['object']['sha']):
+                        upgrade_head = ''
             if upgrade_url and not matches:
                 if upgrade_url != saved_url:
                     save_book_sync_result(site, {'language_upgrade_url': upgrade_url})
                 raise ValueError('Close the existing language upgrade before changing its settings.')
             if not upgrade_url and use_pr and not upgrade_head:
-                upgrade_head = 'seenical-language-upgrade-' + uuid.uuid4().hex[:12]
+                upgrade_head = site_template.LANGUAGE_PR_PREFIX + uuid.uuid4().hex[:12]
         elif layout.get('version') != 2:
             if allow_upgrade:
                 raise ValueError('This site already has a custom language layout.')

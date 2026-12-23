@@ -21,7 +21,7 @@ LAYOUT = 'scripts/language_layout.py'
 OLD_BLOBS = {
     '.bookignore': {'ad4f42084d175bc3d5d9b8a7a73c97165359cb92', '2063667632598524cc6dc79e4e9e9837cf0454e1',
                     '55f90d219bcff8f1fc5e29f3fdaa1a7916502232'},  # layout_patch_v1 appends /seenical.json
-    '.gitignore': {'c9935936fb112b4df21854f265e3edd51ced99e3'},
+    '.gitignore': languages.OFFICIAL_GITIGNORE,
     'Makefile': {'49df0888cb3f34077b33a68c10b84109938d4c30', 'dcfa4fed0924c158104270d1bafc0ba56c671dd5'},
     'scripts/build_languages.py': {languages.NATIVE_BUILD_BLOB},
     LAYOUT: {'02f5b9f1ad77d81aefd1bfbae2054e20ecc48f59', '04631a00f85796a0be1a3f18b96f568499e8bce0'},
@@ -30,13 +30,7 @@ OLD_BLOBS = {
 NEW_FILES = ('assets/kb.css', 'assets/kb-controls.js', 'scripts/catalog.py',
              'scripts/read_summary.js', 'scripts/machine_index.py')
 PR_PREFIX = 'seenical-kb-v1-'
-# The KB Makefile bypasses these files even though they remain in the repository.
-LEGACY_SUMMARY = {
-    'scripts/subdirectory_summary.py': {'73c1bc6dff5661be5c1325de733ef3deea3f6a65',
-                                        '1f6bd24de9bb22264f7edfa9a8b0cb5955a7e2bd'},
-    'scripts/subdirectory_summary.html': {'f724d8d08faa6348effccc0a0035e016555ccbe4'},
-    'scripts/subdirectory_summary_link.html': {'3daae3b16681e40ee886538bab3eac5bd73dd3ce'},
-}
+LANGUAGE_PR_PREFIX = 'seenical-language-upgrade-'
 
 
 def template_files(headers):
@@ -70,6 +64,9 @@ def standard_file(repo, parent, branch, path, item):
 def preflight(repo, parent, branch, layout, tree):
     if tree.get('truncated'):
         return {'status': 'unsupported'}
+    if layout is None:
+        blocked = languages.flat_migration_conflicts(tree['tree'])
+        return {'status': 'conflict', 'conflicts': blocked} if blocked else {}
     paths = {item['path']: item for item in tree['tree']}
     required = ['LANGS.md', 'book.json', *(f'{code}/{file}' for code in layout['languages']
                                           for file in ('README.md', 'SUMMARY.md'))]
@@ -95,7 +92,7 @@ def preflight(repo, parent, branch, layout, tree):
         elif not standard_file(repo, parent, branch, path, paths[path]):
             blocked.add(path)
     blocked.update(path for path in NEW_FILES if path in paths)
-    for path, official in LEGACY_SUMMARY.items():
+    for path, official in languages.LEGACY_SUMMARY.items():
         if path in paths and (paths[path]['mode'] != '100644' or paths[path]['sha'] not in official):
             blocked.add(path)
     blocked.update(f'{code}/{path}' for code in layout['languages'] for path in NEW_FILES
@@ -123,17 +120,31 @@ def upgrade_layout(repo, parent, site):
         return layout, path, {}
 
 
-def pending_upgrade(repo, name, branch):
+def pending_upgrade(repo, name, branch, *, flat=False):
+    prefixes = (PR_PREFIX, LANGUAGE_PR_PREFIX) if flat else (PR_PREFIX,)
     page = 1
     while True:
         pulls = repo.request('GET', 'pulls', params={'state': 'open', 'base': branch, 'per_page': 100, 'page': page})
         for pull in pulls:
             head = pull['head']
-            if head['ref'].startswith(PR_PREFIX) and (head.get('repo') or {}).get('full_name') == name:
+            if head['ref'].startswith(prefixes) and (head.get('repo') or {}).get('full_name') == name:
                 return pull
         if len(pulls) < 100:
             return None
         page += 1
+
+
+def stale_upgrade(repo, pull, parent):
+    head = pull['head']
+    if head['ref'].startswith(PR_PREFIX):
+        return head['ref'] != PR_PREFIX + parent
+    return stale_language_upgrade(repo, parent, head['sha'])
+
+
+def stale_language_upgrade(repo, parent, sha):
+    # Language branch names use a random suffix. Check the actual commit ancestry.
+    comparison = repo.request('GET', f'compare/{parent}...{sha}', params={'per_page': 1})
+    return comparison['status'] != 'ahead'
 
 
 def upgrade(repo, site, info, revision, current_site, deployment, *, has_preview):
@@ -147,18 +158,20 @@ def upgrade(repo, site, info, revision, current_site, deployment, *, has_preview
 
     parent = tip()
     layout, path, manifest = upgrade_layout(repo, parent, site)
-    if not layout or layout.get('version') != 2:
+    flat = layout is None
+    if not flat and layout.get('version') != 2:
         return {'status': 'migration'}
+    manifest = manifest or {}
     version = manifest.get('kb_template_version', 0)
     if type(version) is not int or version not in (0, 1) or manifest.get('patch_level', 0) > languages.PATCH_LEVEL:
         return {'status': 'unsupported'}
     if version == 1:
         return {'status': deployment(name, branch, parent) or 'submitted', 'version': 1, 'sha': parent}
-    if site.get('language') not in layout['languages']:
+    if not flat and site.get('language') not in layout['languages']:
         return {'status': 'conflict', 'conflicts': [path]}
-    pull = pending_upgrade(repo, name, branch)
+    pull = pending_upgrade(repo, name, branch, flat=flat)
     if pull:
-        stale = pull['head']['ref'] != PR_PREFIX + tip()
+        stale = stale_upgrade(repo, pull, tip())
         return {'status': 'stale_pr' if stale else 'review', 'version': 0, 'pr_url': pull['html_url'],
                 'has_preview': has_preview()}
     if has_preview():
@@ -167,6 +180,21 @@ def upgrade(repo, site, info, revision, current_site, deployment, *, has_preview
         return {'status': 'permission'}
     use_pr = site['commit_type'] == 'pull_request'
     snapshot = [info['id'], name, branch, parent, use_pr, KB_REF]
+    if flat:
+        if revision is not None:
+            return {'status': 'changed'}
+        if site.get('language_upgrade_url') and repo.upgrade_is_open(site['language_upgrade_url']):
+            # An open PR outside the current base/branch selection is not safe to recommend.
+            return {'status': 'stale_pr', 'pr_url': site['language_upgrade_url']}
+        if (site.get('language') not in languages.LANGUAGES or site.get('language_upgrade_head')
+                or (site.get('site_languages') or {}).get('overrides')
+                or languages.site_plugin_key(repo.json('book.json', parent)) != 'lanying-grow-ai'):
+            return {'status': 'migration'}
+        snapshot.extend(['migrate', site['language'], site.get('agent_tools_revision')])
+    elif layout.get('legacy_root_language'):
+        stage = deployment(name, branch, parent)
+        if stage and stage != 'deployed':
+            return {'status': stage, 'version': 0, 'sha': parent}
     expected = hashlib.sha256(json.dumps(snapshot).encode()).hexdigest()
     if revision is not None and revision != expected:
         return {'status': 'changed'}
@@ -174,6 +202,8 @@ def upgrade(repo, site, info, revision, current_site, deployment, *, has_preview
     issue = preflight(repo, parent, branch, layout, tree)
     if issue:
         return {'version': 0, **issue}
+    if flat:
+        return {'status': 'migration', 'via_pr': use_pr, 'sha': parent, 'revision': expected}
     if revision is None:
         return {'status': 'ready', 'version': 0, 'via_pr': use_pr, 'revision': expected}
     # Legacy sites retain their authoritative site-layout.json.

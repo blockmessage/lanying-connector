@@ -244,12 +244,17 @@ class GrowAIPreviewTest(unittest.TestCase):
                 patch.object(lanying_grow_ai, 'configure_site') as save:
             self.assertEqual('ready', client.post(path, json=payload).get_json()['data']['status'])
             for change in (dict(name='new'), dict(kb_template_revision='a' * 64), dict(site_template='other'),
-                           dict(kb_template_action='upgrade'), dict(retry_language_sync=True)):
+                           dict(kb_template_action='upgrade'), dict(kb_template_action='migrate'),
+                           dict(retry_language_sync=True)):
                 self.assertEqual(400, client.post(path, json={**payload, **change}).get_json()['code'])
             upgrade.assert_called_once_with('app', '7', None)
             payload.update(kb_template_action='upgrade', kb_template_revision='a' * 64)
             self.assertEqual(200, client.post(path, json=payload).get_json()['code'])
             upgrade.assert_called_with('app', '7', 'a' * 64)
+            payload['kb_template_action'] = 'migrate'
+            self.assertEqual(400, client.post(path, json={**payload, 'language': 'en'}).get_json()['code'])
+            self.assertEqual(200, client.post(path, json=payload).get_json()['code'])
+            upgrade.assert_called_with('app', '7', migration_revision='a' * 64)
             save.assert_not_called()
 
     def test_retry_language_upgrade_only_queues_the_saved_settings(self):
