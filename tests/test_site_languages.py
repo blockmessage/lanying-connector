@@ -1124,12 +1124,14 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.json.return_value = {'language': 'zh-hans'}
         repo.read.side_effect = lambda path, *args, **opts: workflow if path.endswith('build.yml') else None
         repo.request.return_value = {'tree': [
-            languages.entry(path, path) for path in ['README.md', 'SUMMARY.md', 'en/wiki/page.md']]}
+            languages.entry(path, path) for path in ['README.md', 'SUMMARY.md', 'AGENTS.md', 'en/wiki/page.md']]}
         template.return_value.read.return_value = b'template'
         with patch.object(languages, 'FLAT_WORKFLOWS', {hashlib.sha256(workflow).hexdigest()}):
             entries = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', adopt=True)
         self.assertEqual({languages.LEGACY_TEMPLATE_REF}, {call.args[1] for call in template.return_value.read.call_args_list})
         self.assertEqual('en/wiki/page.md', entries['zh-hans/en/wiki/page.md']['sha'])
+        self.assertNotIn('AGENTS.md', entries)
+        self.assertNotIn('zh-hans/AGENTS.md', entries)
         current = languages.layout_for('zh-hans', {'default_language': 'zh-hans', 'overrides': {}}, 'zh-hans')
         self.assertEqual('/', current['languages']['zh-hans']['public_path'])
         repo.read.side_effect = lambda path, *args, **opts: b'directory' if path == 'zh-hans/en' else None
@@ -1162,7 +1164,7 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.json.return_value = {'language': 'zh-hans'}
         repo.request.return_value = {'tree': [
             {'path': name, 'sha': f'sha-{name}', 'mode': '100644', 'type': 'blob'}
-            for name in ['README.md', 'SUMMARY.md', 'articles/guide.md', 'assets/logo.png']
+            for name in ['README.md', 'SUMMARY.md', 'AGENTS.md', 'articles/AGENTS.md', 'articles/guide.md', 'assets/logo.png']
         ] + [languages.entry('scripts/subdirectory_summary.py', '73c1bc6dff5661be5c1325de733ef3deea3f6a65'),
              languages.entry('tests/test_subdirectory_summary.py', '83a598ae28837a1ac63f3ce43362e4ed910dda87')]}
         def read_template(path, ref):
@@ -1172,6 +1174,9 @@ class SiteLanguagesTest(unittest.TestCase):
         template.return_value.read.side_effect = read_template
         changes = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master')
         self.assertIn('scripts/build_languages.py', changes)
+        self.assertNotIn('AGENTS.md', changes)
+        self.assertNotIn('zh-hans/AGENTS.md', changes)
+        self.assertEqual('sha-articles/AGENTS.md', changes['zh-hans/articles/AGENTS.md']['sha'])
         self.assertIsNone(changes['articles/guide.md']['sha'])
         self.assertEqual('sha-articles/guide.md', changes['zh-hans/articles/guide.md']['sha'])
         self.assertEqual('sha-assets/logo.png', changes['zh-hans/assets/logo.png']['sha'])

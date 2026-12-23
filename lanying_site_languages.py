@@ -159,7 +159,7 @@ def copy_language_selector_asset(src, dst):
       window.location.href = target;"""
     dst.write_text(script.replace(assignment, redirect))
 '''
-TOOLING = {'.github', '.gitignore', '.bookignore', 'Makefile', 'book.json', 'scripts', 'tests', 'README-GrowAI.md'}
+TOOLING = {'.github', '.gitignore', '.bookignore', 'AGENTS.md', 'Makefile', 'book.json', 'scripts', 'tests', 'README-GrowAI.md'}
 CSS_RELATIVE_MEDIA = re.compile(
     r'''/\*.*?\*/|url\(\s*(['"]?)(\.\./\.\./[^'")]+?)\1\s*\)''', re.IGNORECASE | re.DOTALL)
 CSS_MEDIA_SUFFIXES = {'.svg', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.avif', '.bmp',
