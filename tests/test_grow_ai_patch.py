@@ -3059,6 +3059,69 @@ class GrowAIPatchTest(unittest.TestCase):
             for _, fields in redis.hmset_calls:
                 self.assertNotIn('revision', fields)
 
+    def test_empty_topics_block_run_but_allow_saving_draft(self):
+        grow = self.module
+        current = dict(task(), cycle_type='none', keywords=' \n\t')
+        setting = grow._task_setting_from_info('app', current)
+        with mock.patch.object(grow, 'validate_task_chatbot', return_value={'result': 'ok'}), \
+                mock.patch.object(grow, 'set_admin_token'), \
+                mock.patch.object(grow, 'generate_task_id', return_value='task') as create, \
+                mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow, 'generate_task_run_id') as allocate, \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.Mock()):
+            self.assertEqual(grow.create_task(setting)['message'], 'article title not exist')
+            create.assert_not_called()
+            self.assertEqual(grow.create_task(setting, run_immediately=False)['result'], 'ok')
+            self.assertEqual(grow.run_task('app', 'task')['message'], 'article title not exist')
+            allocate.assert_not_called()
+
+    def test_empty_cycle_cannot_resume_until_topics_are_saved(self):
+        grow = self.module
+        current = dict(task(), keywords=' \n\t')
+        with mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow, '_save_task_revision') as snapshot, \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection'), \
+                mock.patch.object(grow, '_write_task_fields') as write:
+            self.assertIn('Loop changed', grow.set_task_schedule('app', 'task', 'on', expected_revision=3)['message'])
+            for revision in (None, 4):
+                result = grow.set_task_schedule('app', 'task', 'on', expected_revision=revision)
+                self.assertEqual({'result': 'error', 'message': 'article title not exist'}, result)
+            snapshot.assert_not_called()
+            write.assert_not_called()
+            for topics in [dict(keywords='New'), dict(keywords='', file_list=[{'url': 'titles'}])]:
+                current.update(topics)
+                self.assertEqual('ok', grow.set_task_schedule('app', 'task', 'on', expected_revision=4)['result'])
+            current.update(schedule='on', file_list=[])
+            self.assertEqual('ok', grow.set_task_schedule('app', 'task', 'off')['result'])
+            self.assertEqual(['on', 'on', 'off'], [call.args[2]['schedule'] for call in write.call_args_list])
+
+    def test_empty_scheduled_pool_pauses_without_creating_run(self):
+        grow = self.module
+        current = dict(task(schedule='on'), keywords='', schedule_template='seenical')
+        with mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow, 'set_task_schedule') as pause, \
+                mock.patch.object(grow, 'generate_task_run_id') as allocate:
+            grow.run_task('app', 'task', expected_run_revision=3)
+            pause.assert_not_called()
+            grow.run_task('app', 'task', expected_run_revision=4)
+            pause.assert_called_once_with('app', 'task', 'off', 'article titles are exhausted',
+                                          adopt_seenical=True, expected_revision=4)
+            allocate.assert_not_called()
+
+    def test_retry_cannot_replay_empty_snapshot_after_adding_titles(self):
+        grow = self.module
+        run = {'status': 'error', 'material_input_snapshot': json.dumps({'keywords': '', 'file_list': []})}
+        with mock.patch.object(grow, 'get_task_run', return_value=run), \
+                mock.patch.object(grow, 'get_task', return_value=task()), \
+                mock.patch.object(grow, 'prepare_run_materials') as prepare, \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection') as redis:
+            result = grow.task_run_retry('app', 'run')
+            self.assertEqual(result['result'], 'error')
+            self.assertIn('start a new run', result['message'])
+            prepare.assert_not_called()
+            redis.assert_not_called()
+        self.assertTrue(grow.has_title_source('', [{'url': 'titles'}]))
+
     def test_save_and_run_rejects_edits_after_console_refresh(self):
         with mock.patch.object(self.module, 'get_task', return_value=task(revision=5)), \
                 mock.patch.object(self.module, 'generate_task_run_id') as create:
@@ -3295,20 +3358,31 @@ class GrowAIPatchTest(unittest.TestCase):
             filename.write_bytes('文章标题\r\n'.encode('gb18030'))
             self.assertEqual([(1, '文章标题')], list(self.module.iter_file_title_lines(filename)))
 
-    def test_new_file_with_overlong_title_reports_the_line_before_it_is_saved(self):
+    def test_empty_or_overlong_title_file_is_rejected_before_it_is_saved(self):
         files = [{'url': 'https://file.example.test/titles'}]
         with mock.patch.object(self.module, 'get_task_file_info', return_value=None), \
                 mock.patch.object(self.module.lanying_utils, 'get_temp_filename', return_value='titles.txt', create=True), \
                 mock.patch.object(self.module, 'get_dummy_lanying_connector', return_value={}), \
                 mock.patch.object(self.module.lanying_chatbot, 'get_default_user_id', return_value='1', create=True), \
                 mock.patch.object(self.module.lanying_im_api, 'download_url', return_value={'result': 'ok'}, create=True), \
-                mock.patch.object(self.module, 'readlines_auto', return_value=['Valid\n', '\n', 'x' * 1000 + '\n']), \
+                mock.patch.object(self.module, 'readlines_auto') as lines, \
+                mock.patch.object(self.module, 'generate_task_file_object_name', return_value='titles.txt'), \
                 mock.patch.object(self.module.lanying_file_storage, 'upload', create=True) as upload, \
                 mock.patch.object(self.module, 'set_task_file_info') as save:
-            result = self.module.handle_task_file_list('app', 'task', files)
-        self.assertEqual({'result': 'error', 'message': 'Title file line 3 exceeds 999 characters'}, result)
-        upload.assert_not_called()
-        save.assert_not_called()
+            for content, message in [
+                    (['Valid\n', '\n', 'x' * 1000 + '\n'], 'Title file line 3 exceeds 999 characters'),
+                    ([' \r\n', '\t', '\u3000'], 'Title file contains no topics'),
+                    ([], 'Title file contains no topics')]:
+                lines.return_value = content
+                result = self.module.handle_task_file_list('app', 'task', files)
+                self.assertEqual({'result': 'error', 'message': message}, result)
+            upload.assert_not_called()
+            save.assert_not_called()
+            lines.return_value = ['  ', 'Valid\n']
+            upload.return_value = {'result': 'ok'}
+            self.assertEqual('ok', self.module.handle_task_file_list('app', 'task', files)['result'])
+            upload.assert_called_once()
+            save.assert_called_once()
 
     def test_stale_revision_does_not_block_last_write_wins_update(self):
         current = task(revision=7)

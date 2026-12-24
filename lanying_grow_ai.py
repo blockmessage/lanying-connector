@@ -238,6 +238,9 @@ def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seen
     if schedule == 'on' and expected_revision is not None and expected_revision != current_revision:
         return conflict
     if task_info.get('schedule') != schedule:
+        if (schedule == 'on' and task_info.get('cycle_type') == 'cycle'
+                and not has_title_source(task_info.get('keywords'), task_info.get('file_list'))):
+            return {'result': 'error', 'message': 'article title not exist'}
         _save_task_revision(
             app_id, task_id, current_revision,
             _task_revision_snapshot(task_info), '')
@@ -441,12 +444,20 @@ def prepare_seenical_loop_language(setting, previous=None):
                 return {'result': 'error', 'message': 'Turn off auto-publishing until the target site language is ready.'}
 
 
+def has_title_source(keywords, file_list):
+    # Uploaded titles are read by the worker, not downloaded again at dispatch.
+    return bool((keywords or '').strip() or file_list)
+
+
 def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
     result = validate_task_chatbot(app_id, task_setting)
     if result['result'] == 'error':
         return result
+    if (run_immediately and task_setting.cycle_type == 'none'
+            and not has_title_source(task_setting.keywords, task_setting.file_list)):
+        return {'result': 'error', 'message': 'article title not exist'}
     if adopt_seenical:
         error = prepare_seenical_loop_language(task_setting)
         if error:
@@ -1054,9 +1065,13 @@ def handle_task_file_list(app_id, task_id, file_list):
                 if result['result'] == 'error':
                     return {'result':'error', 'message': 'fail to download url'}
                 else:
+                    has_titles = False
                     for number, title in iter_file_title_lines(filename):
+                        has_titles = True
                         if len(title) > MAX_FILE_TITLE_LENGTH:
                             return {'result': 'error', 'message': f'Title file line {number} exceeds {MAX_FILE_TITLE_LENGTH} characters'}
+                    if not has_titles:
+                        return {'result': 'error', 'message': 'Title file contains no topics'}
                     object_name = generate_task_file_object_name(app_id, task_id)
                     result = lanying_file_storage.upload(object_name, filename)
                     if result['result'] == 'error':
@@ -1540,6 +1555,15 @@ def record_run_material_availability(app_id, task_run_id, run, requested_count, 
     })
 
 
+def pause_empty_title_pool(app_id, task_id, task):
+    try:
+        set_task_schedule(app_id, task_id, 'off', 'article titles are exhausted',
+                          adopt_seenical=task.get('schedule_template') == 'seenical',
+                          expected_revision=task.get('revision', 0))
+    except WatchError:
+        logging.info('Skipped automatic pause after concurrent LOOP edit | app_id:%s task:%s', app_id, task_id)
+
+
 @conversation_deletion.guarded('task')
 def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run_revision=None,
              expected_reference_document_ids=None):
@@ -1553,6 +1577,11 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
             or (expected_reference_document_ids is not None
                 and task_info['reference_document_ids'] != expected_reference_document_ids)):
         return {'result': 'error', 'message': 'Loop changed before run. Reload and try again.'}
+    if not has_title_source(task_info.get('keywords'), task_info.get('file_list')):
+        # Preserve the worker's pause on an empty scheduled pool, without creating a run.
+        if task_info['cycle_type'] == 'cycle' and task_info.get('schedule') == 'on':
+            pause_empty_title_pool(app_id, task_id, task_info)
+        return {'result': 'error', 'message': 'article title not exist'}
     import lanying_seenical_materials as materials
     task_run_id = None
     dispatch_id = uuid.uuid4().hex
@@ -2054,12 +2083,7 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
             # A claim may have been released before the status read.
             if next(unused_titles(redis, app_id, task_id, keywords, language, article_title_legacy_language), None):
                 return
-        try:
-            set_task_schedule(app_id, task_id, 'off', 'article titles are exhausted',
-                              adopt_seenical=latest.get('schedule_template') == 'seenical',
-                              expected_revision=latest.get('revision', 0))
-        except WatchError:
-            logging.info('Skipped automatic pause after concurrent LOOP edit | app_id:%s task:%s', app_id, task_id)
+        pause_empty_title_pool(app_id, task_id, latest)
 
     def with_partial_archive(error):
         archive = make_task_run_result_zip_file(app_id, task_run_id)
@@ -3924,6 +3948,10 @@ def task_run_retry(app_id, task_run_id):
         return {'result': 'error', 'message': 'task_run status cannot retry'}
     import lanying_seenical_materials as materials
     snapshot = json.loads(task_run.get('material_input_snapshot', '{}'))
+    # Older runs without a title snapshot still use the plan's live fields.
+    if ('keywords' in snapshot and 'file_list' in snapshot
+            and not has_title_source(snapshot['keywords'], snapshot['file_list'])):
+        return {'result': 'error', 'message': 'This batch has no titles. Check the current titles and start a new run.'}
     # Prevent a cleanup worker from mistaking newly reacquired references for
     # those of the previous terminal attempt.
     dispatch_id = uuid.uuid4().hex
