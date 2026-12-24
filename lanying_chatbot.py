@@ -786,7 +786,11 @@ def get_chatbot_ids(app_id):
 # def embedding_bind_relation_key(app_id):
 #     return f"lanying_connector:embedding_bind_relation:{app_id}"
 
-def get_chatbot(app_id, chatbot_id):
+class OpenClawBindingError(RuntimeError):
+    pass
+
+
+def get_chatbot(app_id, chatbot_id, *, strict_openclaw=False):
     redis = lanying_redis.get_redis_connection()
     key = get_chatbot_key(app_id, chatbot_id)
     info = lanying_redis.redis_hgetall(redis, key)
@@ -836,7 +840,9 @@ def get_chatbot(app_id, chatbot_id):
         try:
             import lanying_openclaw
             dto['openclaw_id'] = lanying_openclaw.get_chatbot_node_id(app_id, chatbot_id) or ''
-        except Exception:
+        except Exception as exc:
+            if strict_openclaw:
+                raise OpenClawBindingError from exc
             dto['openclaw_id'] = ''
         return dto
     return None

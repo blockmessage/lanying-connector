@@ -456,7 +456,8 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
     app_id = task_setting.app_id
     if task_setting.loop_model is not None and not valid_loop_model(app_id, task_setting.loop_model):
         return {'result': 'error', 'message': 'Invalid LOOP model'}
-    result = validate_task_chatbot(app_id, task_setting, loop_model=task_setting.loop_model)
+    result = validate_task_chatbot(app_id, task_setting, loop_model=task_setting.loop_model,
+                                   pin_default=adopt_seenical)
     if result['result'] == 'error':
         return result
     if (run_immediately and task_setting.cycle_type == 'none'
@@ -525,6 +526,23 @@ def configure_task(task_id, task_setting: TaskSetting, *, adopt_seenical=False):
 TASK_WRITE_BUSY = 'Loop settings are busy. Reload and try again.'
 
 
+def _validate_loop_agent_update(app_id, task_id, task_info, setting, adopt_seenical, *, model_supplied=False):
+    changing_agent = str(setting.chatbot_id) != str(task_info.get('chatbot_id'))
+    if not changing_agent and not model_supplied:
+        return validate_task_chatbot(app_id, setting)
+
+    # A bound LOOP takes its materials from the existing Agent's conversation.
+    # Check the active binding in storage, not the notification cache.
+    model = setting.loop_model if model_supplied else task_info.get('loop_model')
+    seenical = adopt_seenical or task_info.get('schedule_template') == 'seenical'
+    if changing_agent or (not seenical and not model):
+        binding = lanying_agent_tools_storage.get_seenical_loop_conversation_binding(app_id, task_id)
+        if changing_agent and binding:
+            return {'result': 'error', 'message': 'This LOOP is linked to a conversation. Create a new LOOP for another Agent.'}
+        seenical = seenical or bool(binding)
+    return validate_task_chatbot(app_id, setting, loop_model=model, pin_default=seenical and not model)
+
+
 @conversation_deletion.guarded('task', busy_message=TASK_WRITE_BUSY)
 def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=False):
     now = int(time.time())
@@ -533,8 +551,7 @@ def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=Fal
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
-    result = validate_task_chatbot(app_id, task_setting, loop_model=task_info.get('loop_model')
-                                   if str(task_setting.chatbot_id) != str(task_info.get('chatbot_id')) else None)
+    result = _validate_loop_agent_update(app_id, task_id, task_info, task_setting, adopt_seenical)
     if result['result'] == 'error':
         return result
     if adopt_seenical:
@@ -864,11 +881,14 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
         error = prepare_seenical_loop_language(task_setting, task_info)
         if error:
             return error
-    check_binding = 'loop_model' in normalized or 'chatbot_id' in normalized
-    security_result = validate_task_chatbot(app_id, task_setting,
-                                            loop_model=task_setting.loop_model if check_binding else None)
+    security_result = _validate_loop_agent_update(
+        app_id, task_id, task_info, task_setting, adopt_seenical, model_supplied='loop_model' in normalized)
     if security_result['result'] == 'error':
         return security_result
+    if task_setting.loop_model and not merged.get('loop_model') and 'loop_model' not in normalized:
+        # Rebinding an unpinned LOOP must not overwrite a concurrent model selection.
+        normalized['loop_model'] = task_setting.loop_model
+        expected_plan_revision = current_revision
     if 'file_list' in normalized:
         file_result = handle_task_file_list(app_id, task_id, normalized['file_list'])
         if file_result['result'] == 'error':
@@ -8817,7 +8837,7 @@ def is_valid_domain(url):
     return bool(pattern.match(url))
 
 def valid_loop_model(app_id, choice):
-    # An explicit empty object restores Agent inheritance. Older clients omit the field.
+    # OpenClaw requires an empty model. Legacy clients may also send it for a normal Agent.
     if choice == {}:
         return True
     if not isinstance(choice, dict) or set(choice) != {'vendor', 'model'}:
@@ -8832,14 +8852,26 @@ def valid_loop_model(app_id, choice):
             and matches[0].get('enabled') is not False and matches[0].get('available') is not False)
 
 
-def validate_task_chatbot(app_id, task_setting: TaskSetting, *, loop_model=None):
+def validate_task_chatbot(app_id, task_setting: TaskSetting, *, loop_model=None, pin_default=False):
     # Hosted sites require a CDN token; domain configuration does not determine
     # whether a task may use an agent with content security disabled.
-    chatbot = lanying_chatbot.get_chatbot(app_id, task_setting.chatbot_id)
+    try:
+        chatbot = lanying_chatbot.get_chatbot(app_id, task_setting.chatbot_id,
+                                              strict_openclaw=pin_default or bool(loop_model))
+    except lanying_chatbot.OpenClawBindingError as exc:
+        logging.warning('LOOP binding lookup failed | app_id:%s chatbot_id:%s error:%s',
+                        app_id, task_setting.chatbot_id, type(exc.__cause__).__name__)
+        return {'result': 'error', 'message': 'Could not verify OpenClaw binding. Please try again.'}
     if chatbot is None:
         return {'result': 'error', 'message': 'chatbot id not exist'}
     if loop_model and chatbot.get('openclaw_id'):
         return {'result': 'error', 'message': 'OpenClaw LOOP must follow Agent'}
+    if pin_default and not loop_model and not chatbot.get('openclaw_id'):
+        preset = chatbot.get('preset') or {}
+        choice = {field: preset.get(field) for field in ('vendor', 'model')}
+        if not valid_loop_model(app_id, choice):
+            return {'result': 'error', 'message': 'Invalid LOOP model'}
+        task_setting.loop_model = choice
     return {'result': 'ok'}
 
 def get_site_index_info_list():

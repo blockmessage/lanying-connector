@@ -315,6 +315,22 @@ class GrowAIPreviewTest(unittest.TestCase):
                     else:
                         self.assertNotIn('baidu_token', fields)
 
+    def test_failed_openclaw_lookup_blocks_only_model_sensitive_writes(self):
+        grow = lanying_grow_ai
+        info = dict(create_time='1', capsule_id='c', link_profile='{}', show_in_support='off',
+                    preset=json.dumps({'vendor': 'v', 'model': 'writer'}))
+        setting = grow._task_setting_from_info('app', {'chatbot_id': 'bot'})
+        with patch.object(grow.lanying_redis, 'get_redis_connection'), \
+                patch.object(grow.lanying_redis, 'redis_hgetall', return_value=info), \
+                patch('lanying_openclaw.get_chatbot_node_id', side_effect=TimeoutError()), \
+                patch.object(grow, 'generate_task_id') as allocate:
+            self.assertEqual('', grow.lanying_chatbot.get_chatbot('app', 'bot')['openclaw_id'])
+            self.assertEqual('ok', grow.validate_task_chatbot('app', setting)['result'])
+            result = grow.create_task(setting, run_immediately=False, adopt_seenical=True)
+            self.assertIn('Could not verify OpenClaw binding', result['message'])
+            self.assertIsNone(setting.loop_model)
+            allocate.assert_not_called()
+
     def test_create_loop_forwards_only_the_requested_model(self):
         payload = {'app_id': 'app', 'name': 'Plan', 'chatbot_id': 'bot', 'prompt': 'Test',
                    'site_template': 'seenical', 'run_immediately': False}

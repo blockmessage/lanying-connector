@@ -84,6 +84,7 @@ def load_grow_ai():
         "lanying_oss": empty,
         "lanying_agent_tools_storage": types.SimpleNamespace(
             is_enabled=lambda: True,
+            get_seenical_loop_conversation_binding=lambda app, task_id: None,
             should_save_config_revision=lambda app_id, chatbot_id="": True,
             save_seenical_config_revision=lambda *args, **kwargs: {"result": "ok"},
             get_seenical_config_revision=lambda *args, **kwargs: None,
@@ -144,6 +145,128 @@ class GrowAIPatchTest(unittest.TestCase):
                               SEENICAL_GITHUB_HOSTING_ORG='', SEENICAL_GITHUB_HOSTING_TOKEN='')
         env.start()
         self.addCleanup(env.stop)
+
+    def test_seenical_creation_pins_the_agent_only_when_no_model_is_selected(self):
+        grow = self.module
+        default = dict(vendor='v', model='default')
+        selected = dict(vendor='v', model='selected')
+        bot = {'preset': dict(default, messages=['private'])}
+        vendor = types.SimpleNamespace(list_models=lambda app: [dict(m, type='chat') for m in (default, selected)])
+        current = dict(task(), cycle_type='none')
+        redis = mock.Mock()
+        with mock.patch.dict(sys.modules, {'lanying_vendor': vendor}), \
+                mock.patch.object(grow.lanying_chatbot, 'get_chatbot', create=True, return_value=bot), \
+                mock.patch.object(grow, 'set_admin_token'), mock.patch.object(grow, 'generate_task_id', return_value='t'), \
+                mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis):
+            for seenical, choice, expected in [(True, None, default), (True, {}, default),
+                                               (True, selected, selected), (False, None, None)]:
+                setting = grow._task_setting_from_info('app', dict(current, loop_model=choice))
+                result = grow.create_task(setting, run_immediately=False, adopt_seenical=seenical)
+                self.assertEqual('ok', result['result'])
+                fields = redis.hmset.call_args.args[1]
+                self.assertEqual(expected, json.loads(fields.get('loop_model', 'null')))
+            bot['preset'] = {}
+            setting = grow._task_setting_from_info('app', current)
+            self.assertEqual('Invalid LOOP model', grow.create_task(setting, False, adopt_seenical=True)['message'])
+            self.assertEqual(4, redis.hmset.call_count)
+            bot['openclaw_id'] = 'node'
+            self.assertEqual('ok', grow.create_task(setting, False, adopt_seenical=True)['result'])
+            self.assertNotIn('loop_model', redis.hmset.call_args.args[1])
+
+    def test_seenical_empty_selection_pins_current_model_but_unrelated_edits_do_not(self):
+        grow = self.module
+        choice = dict(vendor='v', model='new')
+        current = dict(task(), schedule_template='seenical', loop_model=dict(choice, model='original'))
+        redis = FakeRedis(4)
+        with mock.patch.object(grow.lanying_chatbot, 'get_chatbot', create=True, return_value={'preset': choice}), \
+                mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow, 'valid_loop_model', return_value=True), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis):
+            self.assertEqual('ok', grow.patch_task('app', 'task', {'keywords': 'Title'}, adopt_seenical=True)['result'])
+            self.assertNotIn('loop_model', redis.hmset_calls[-1][1])
+            self.assertEqual('ok', grow.patch_task('app', 'task', {'loop_model': {}})['result'])
+            self.assertEqual(choice, json.loads(redis.hmset_calls[-1][1]['loop_model']))
+            self.assertNotIn('schedule', redis.hmset_calls[-1][1])
+
+    def test_bound_loop_rejects_agent_changes_before_partial_or_full_write(self):
+        grow = self.module
+        current = dict(task(), schedule_template='seenical')
+        redis = FakeRedis(4)
+        with mock.patch.object(grow, 'get_task', return_value=current), mock.patch.object(grow, 'set_admin_token'), \
+                mock.patch.object(grow.lanying_agent_tools_storage, 'get_seenical_loop_conversation_binding',
+                                  return_value={'chatbot_id': 'bot', 'seenical_session_id': 'session'}) as binding, \
+                mock.patch.object(grow.lanying_chatbot, 'get_chatbot', create=True, return_value={}), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow, 'handle_task_file_list') as files:
+            for model in ({}, {'vendor': 'v', 'model': 'writer'}):
+                current['loop_model'] = model
+                setting = grow._task_setting_from_info('app', dict(task(), chatbot_id='other'))
+                for result in (grow.patch_task('app', 'task', {'chatbot_id': 'other'}, adopt_seenical=True),
+                               grow.configure_task('task', setting)):
+                    self.assertEqual('error', result['result'])
+                    self.assertIn('linked to a conversation', result['message'])
+            self.assertEqual([mock.call('app', 'task')] * 4, binding.call_args_list)
+            files.assert_not_called()
+            self.assertFalse(redis.hmset_calls)
+            binding.reset_mock()
+            result = grow.patch_task('app', 'task', {'chatbot_id': 'bot', 'keywords': 'New title'})
+            self.assertEqual('ok', result['result'])
+            binding.assert_not_called()
+            self.assertNotIn('loop_model', redis.hmset_calls[0][1])
+            self.assertNotIn('schedule', redis.hmset_calls[0][1])
+
+    def test_rebinding_unpinned_seenical_loop_pins_only_for_normal_agent(self):
+        grow = self.module
+        choice = dict(vendor='v', model='writer')
+        agent = {'preset': choice}
+        current = dict(task(), schedule_template='seenical')
+        with mock.patch.object(grow.lanying_chatbot, 'get_chatbot', create=True, return_value=agent), \
+                mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow, 'valid_loop_model', return_value=True), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection') as connection:
+            def rebind(revision=4):
+                connection.return_value = FakeRedis(revision)
+                return grow.patch_task('app', 'task', {'chatbot_id': 'next'})
+
+            for saved in (None, {}, dict(choice, model='fixed')):
+                if saved is not None:
+                    current['loop_model'] = saved
+                self.assertEqual('ok', rebind()['result'])
+                fields = connection.return_value.hmset_calls[0][1]
+                self.assertEqual('next', fields['chatbot_id'])
+                self.assertNotIn('schedule', fields)
+                if saved:
+                    self.assertNotIn('loop_model', fields)
+                else:
+                    self.assertEqual(choice, json.loads(fields['loop_model']))
+            current['loop_model'] = {}
+            self.assertEqual(grow.PUBLICATION_CONFLICT, rebind(5)['message'])
+            self.assertFalse(connection.return_value.hmset_calls)
+            agent['openclaw_id'] = 'node'
+            self.assertEqual('ok', rebind()['result'])
+            self.assertNotIn('loop_model', connection.return_value.hmset_calls[0][1])
+            agent.clear()
+            current['schedule_template'] = 'growai'
+            self.assertEqual('ok', rebind()['result'])
+            self.assertNotIn('loop_model', connection.return_value.hmset_calls[0][1])
+
+    def test_legacy_full_save_pins_only_when_changing_unpinned_loop_agent(self):
+        grow = self.module
+        choice = dict(vendor='v', model='writer')
+        current = dict(task(), schedule_template='seenical', loop_model={})
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value
+        pipe.hget.return_value = b'4'
+        with mock.patch.object(grow.lanying_chatbot, 'get_chatbot', create=True, return_value={'preset': choice}), \
+                mock.patch.object(grow, 'get_task', return_value=current), mock.patch.object(grow, 'set_admin_token'), \
+                mock.patch.object(grow, 'valid_loop_model', return_value=True), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis):
+            for chatbot_id in ('bot', 'next'):
+                setting = grow._task_setting_from_info('app', dict(task(), chatbot_id=chatbot_id))
+                self.assertEqual('ok', grow.configure_task('task', setting)['result'])
+                fields = pipe.hmset.call_args.args[1]
+                self.assertEqual(choice if chatbot_id == 'next' else None, json.loads(fields.get('loop_model', 'null')))
 
     def test_loop_model_is_optional_and_saved_as_an_app_scoped_pair(self):
         grow = self.module
@@ -2832,7 +2955,7 @@ class GrowAIPatchTest(unittest.TestCase):
             setting = grow._task_setting_from_info('app', current)
             self.assertIn('OpenClaw', grow.create_task(setting)['message'])
             self.assertIn('OpenClaw', grow.patch_task('app', 'task', {'loop_model': model})['message'])
-            self.assertEqual('ok', grow.patch_task('app', 'task', {'loop_model': {}})['result'])
+            self.assertEqual('ok', grow.patch_task('app', 'task', {'loop_model': {}}, adopt_seenical=True)['result'])
             self.assertEqual('{}', redis.hmset_calls[0][1]['loop_model'])
 
     def test_task_binding_still_rejects_missing_chatbot(self):
