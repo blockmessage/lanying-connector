@@ -182,15 +182,34 @@ class MessageCreditTest(unittest.TestCase):
         with self.db.connect() as conn:
             self.assertEqual(1,len(conn.execute(select(credits.usage)).all()))
 
-    def test_internal_grant_auth_and_expiry_envelope(self):
+    def credit_client(self, **dependencies):
         tree=ast.parse(Path('lanying_connector.py').read_text())
         node=next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name=='message_credits')
         node.decorator_list=[]
-        namespace={'request':request, 'accessToken':'service-secret'}
+        namespace={'request':request, 'accessToken':'service-secret', **dependencies}
         exec(compile(ast.Module(body=[node],type_ignores=[]),'message_credits_route','exec'),namespace)
         app=Flask(__name__)
         app.add_url_rule('/credits/<operation>',view_func=namespace['message_credits'],methods=['POST'])
-        client=app.test_client()
+        return app.test_client()
+
+    def test_balance_purchase_state_tracks_suspension_and_renewal(self):
+        import time
+        now = int(time.time())
+        config = mock.Mock()
+        plan = {'environment': 'balance', 'status': 'active', 'period_end': now-5}
+        config.get_lanying_connector.return_value = {'product_id': 7052, 'stripe_billing': plan}
+        service = mock.Mock()
+        service.get_message_limit_state.side_effect = lambda app: {}
+        client = self.credit_client(lanying_config=config, get_service_module=lambda _: service)
+        with mock.patch.object(settings, 'auto_recharge', return_value=True):
+            for end, expected in [(now-5, False), (now+86400, True)]:
+                plan['period_end'] = end
+                response = client.post('/credits/state', json={'app_id':'a'}, headers={'access-token':'service-secret'})
+                self.assertEqual(expected, response.json['data']['purchase_enabled'])
+                self.assertTrue(response.json['data']['auto_recharge'])
+
+    def test_internal_grant_auth_and_expiry_envelope(self):
+        client=self.credit_client()
         body={'app_id':'a', 'business_id':'seenical-message-credit:'+'c'*32,
               'points':1000, 'expires_epoch':1, 'source':'manual'}
         self.assertEqual(401,client.post('/credits/grant',json=body).status_code)

@@ -150,6 +150,32 @@ class StripeEntitlementTest(unittest.TestCase):
         with mock.patch.object(stripe.time, 'time', return_value=end+1):
             self.assertAlmostEqual(0.1234, fn('app')['message_count_available'])
 
+    def test_suspension_hides_spendable_credits_without_losing_balances(self):
+        fn = extract('get_message_limit_state')
+        end = self.value['period_end']
+        config = {'stripe_billing': dict(self.value), 'message_per_month': 1800}
+        self.redis.hgetall = lambda key: {b'message_count_quota': b'300'}
+        fn.__globals__.update(
+            lanying_config=types.SimpleNamespace(get_lanying_connector=lambda app: config),
+            lanying_redis=types.SimpleNamespace(get_redis_connection=lambda: self.redis),
+            get_message_statistic_keys=lambda *args: ['usage'], get_message_quota_period=lambda config: {},
+            _gross_quota=lambda *args: 300,
+            lanying_gift_quota=types.SimpleNamespace(enabled=lambda: True, billable_used=lambda *args: 300,
+                status=lambda app, purchased=False: {'remaining': 1000 if purchased else 50, 'expires_epoch': None}))
+        with mock.patch.object(stripe.time, 'time', return_value=end+1):
+            for environment, status in [('test', 'paused'), ('balance', 'active')]:
+                config['stripe_billing'].update(environment=environment, status=status)
+                usage = fn('app')
+                self.assertEqual(0, usage.get('message_count_available'))
+                self.assertEqual(1800, usage['message_count_allowance'])
+                self.assertEqual(300, usage['message_count_quota'])
+                self.assertEqual(1000, usage['purchased_credit_remaining'])
+                self.assertEqual(50, usage['gift_quota_remaining'])
+            config['stripe_billing'].update(period_start=end, period_end=end+2592000)
+            self.assertNotIn('message_count_available', fn('app'))
+            config['stripe_billing'].update(status='free', period_end=end, period_start=end-2592000)
+            self.assertNotIn('message_count_available', fn('app'))
+
     def test_renewal_grace_preserves_usage_key_and_expires_exactly(self):
         end = self.value['period_end']
         active = dict(self.value, renewal_grace_until=end+7200)

@@ -496,13 +496,14 @@ def message_credits(operation):
         if operation == 'settings' and set(data) == {'app_id', 'auto_recharge'}:
             result = lanying_message_credits.set_preference(app_id, data['auto_recharge'])
         elif operation == 'state' and set(data) == {'app_id'}:
+            import lanying_stripe_entitlements
             config = lanying_config.get_lanying_connector(app_id) or {}
             if not config.get('product_id'):
                 return {'code': 400, 'message': 'AI service is inactive'}, 400
             module = get_service_module('openai')
             result = module.get_message_limit_state(app_id)
             result['auto_recharge'] = lanying_message_credits.auto_recharge(app_id, config)
-            result['purchase_enabled'] = lanying_gift_quota.purchases_enabled()
+            result['purchase_enabled'] = lanying_gift_quota.purchases_enabled() and not lanying_stripe_entitlements.paused(config)
         elif operation == 'grant' and set(data) == {'app_id', 'business_id', 'points', 'expires_epoch', 'source'}:
             result = lanying_gift_quota.grant_purchase(data['business_id'], app_id, data['points'],
                                                    data['expires_epoch'], data['source'])

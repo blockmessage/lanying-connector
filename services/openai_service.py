@@ -4497,9 +4497,10 @@ def get_message_limit_state(app_id):
             if config.get('stripe_billing'):
                 import lanying_stripe_entitlements
                 ret['message_count_allowance'] = config.get('message_per_month', 0)
-                if lanying_stripe_entitlements.renewal_pending(config):
-                    ret['message_count_available'] = 0 if lanying_stripe_entitlements.paused(config) else max(
-                        0, ret['message_count_allowance'] - ret.get('message_count_quota', 0))
+                if lanying_stripe_entitlements.paused(config):
+                    ret['message_count_available'] = 0
+                elif lanying_stripe_entitlements.renewal_pending(config):
+                    ret['message_count_available'] = max(0, ret['message_count_allowance'] - ret.get('message_count_quota', 0))
             ret['quota_period'] = get_message_quota_period(config)
             return ret
     return {}
