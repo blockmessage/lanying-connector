@@ -1717,19 +1717,14 @@ def do_run_task(app_id, task_run_id, has_retry_times, dispatch_id=None):
         result = do_run_task_internal(app_id, task_run_id, has_retry_times)
         if result['result'] == 'error':
             logging.info(f"do_run_task result | {result}")
+            if result.get('retry', True):
+                # The exception handler records the attempt before the queue retries.
+                raise Exception(result['message'])
             increase_task_run_field(app_id, task_run_id, "fail_times", 1)
             update_task_run_field(app_id, task_run_id, "error_message", result['message'])
-            retry = result.get('retry', True)
-            if retry:
-                if has_retry_times:
-                    update_task_run_field(app_id, task_run_id, "status", "retry")
-                else:
-                    update_task_run_field(app_id, task_run_id, "status", "error")
-                raise Exception(result['message'])
-            else:
-                update_task_run_field(app_id, task_run_id, "status", "error")
-                send_task_run_notification(app_id, task_run_id, 'failed')
-                return result
+            update_task_run_field(app_id, task_run_id, "status", "error")
+            send_task_run_notification(app_id, task_run_id, 'failed')
+            return result
         elif result['result'] == 'continue':
             from lanying_tasks import grow_ai_run_task
             grow_ai_run_task.apply_async(args=[app_id, task_run_id, dispatch_id], countdown=1)

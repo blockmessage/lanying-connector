@@ -430,6 +430,27 @@ class LoopOntologyTest(unittest.TestCase):
                 self.pipe.hmset.assert_not_called()
                 grow.enqueue_task_run_publication.assert_not_called()
 
+    def test_run_counts_each_failed_attempt_once(self):
+        grow = self.grow
+        grow.send_task_run_notification = Mock()
+        grow.increase_task_run_field = Mock()
+        for retry, remaining in ((True, True), (True, False), (False, True)):
+            with self.subTest(retry=retry, remaining=remaining):
+                failure = {'result': 'error', 'message': 'generation failed', 'retry': retry}
+                grow.do_run_task_internal = Mock(return_value=failure)
+                grow.increase_task_run_field.reset_mock()
+                grow.send_task_run_notification.reset_mock()
+                if retry:
+                    with self.assertRaisesRegex(Exception, 'generation failed'):
+                        grow.do_run_task('app', 'run', remaining)
+                else:
+                    self.assertEqual(failure, grow.do_run_task('app', 'run', remaining))
+                grow.increase_task_run_field.assert_called_once_with('app', 'run', 'fail_times', 1)
+                status = 'retry' if retry and remaining else 'error'
+                grow.update_task_run_field.assert_called_with('app', 'run', 'status', status)
+                notices = [c.args[2] for c in grow.send_task_run_notification.call_args_list]
+                self.assertEqual(['started'] if status == 'retry' else ['started', 'failed'], notices)
+
     def test_empty_cycle_releases_title_without_pausing(self):
         grow = self.grow
         self.prepare_incomplete_run()
