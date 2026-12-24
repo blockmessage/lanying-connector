@@ -16,12 +16,14 @@ def info(format):
 
 
 def backfill_loop_models(app_id, created_before, *, dry_run=True, preview=None):
-    """手动固化单个 App 的旧 LOOP。created_before 为首次开放模型选择的 Unix 秒，边界不含。
+    """固化单个 App 的普通 LOOP，包括显式跟随和没有模型字段的计划。
+
+    created_before 为新版写入端全部上线后的 Unix 秒，边界不含。先核对预览和备份。
 
     保存并核对首次返回的完整预览，写入或中断后续做均传 dry_run=False, preview=原预览。
-    check_result 需人工核对，不能仅凭模型相同认定由迁移写入。确认后如需恢复跟随，
-    仅对原版本加一且模型仍相符的计划调用 patch_task，传 {'loop_model': {}}
-    和 expected_plan_revision=原版本+1。不要回滚整份计划。
+    check_result 需人工核对，不能仅凭模型相同认定由迁移写入。新版不再用 {} 恢复跟随。
+    如需回退，先恢复旧写入逻辑，仅对确认由本次更新且版本、模型仍相符的计划恢复原字段。
+    预览中 previous_loop_model 为 {} 表示原来显式跟随，缺失表示原来没有此字段。
     """
     import lanying_grow_ai as grow
     import lanying_openclaw
@@ -51,18 +53,19 @@ def backfill_loop_models(app_id, created_before, *, dry_run=True, preview=None):
                 if not created or task_id in deleting or status == b'archived':
                     skipped[task_id] = 'inactive'
                     continue
-                # An explicit {} means follow Agent. New plans can also omit the field.
-                if model is not None and not dry_run:
+                stored_model = json.loads(model) if model is not None else None
+                pinned_model = model is not None and stored_model != {}
+                if pinned_model and not dry_run:
                     # A previous EXEC may have succeeded without returning a reply.
                     expected = tasks[task_id]
                     pinned = {'vendor': expected['vendor'], 'model': expected['model']}
                     if (int(revision or 0) == expected['revision'] + 1 and bot.decode() == expected['chatbot_id']
-                            and json.loads(model) == pinned):
+                            and stored_model == pinned):
                         check_result[task_id] = 'already_matches'
                     else:
                         skipped[task_id] = 'configured_since_preview'
                     continue
-                if model is not None or int(created) >= created_before:
+                if pinned_model or int(created) >= created_before:
                     skipped[task_id] = 'configured_or_new'
                     continue
                 if (template != b'seenical' and
@@ -81,6 +84,8 @@ def backfill_loop_models(app_id, created_before, *, dry_run=True, preview=None):
                     failed[task_id] = 'missing_or_unavailable_model'
                     continue
                 entry = dict(choice, chatbot_id=bot, revision=int(revision or 0))
+                if model is not None:
+                    entry['previous_loop_model'] = {}
                 if not dry_run:
                     if entry != tasks[task_id]:
                         skipped[task_id] = 'changed_since_preview'

@@ -49,11 +49,26 @@ class LoopModelBackfillTest(unittest.TestCase):
                          new=dict(old, create_time=b'20'), archived=dict(old, status=b'archived'),
                          other=dict(old, schedule_template=b'growai'), bound=dict(old, schedule_template=None))
         result = self.backfill('app', 20)
-        self.assertEqual({'old', 'bound'}, set(result['eligible']))
-        self.assertEqual({'follow', 'pinned', 'new', 'archived', 'other'}, set(result['skipped']))
+        self.assertEqual({'old', 'bound', 'follow'}, set(result['eligible']))
+        self.assertEqual({}, result['eligible']['follow']['previous_loop_model'])
+        self.assertNotIn('previous_loop_model', result['eligible']['old'])
+        self.assertEqual({'pinned', 'new', 'archived', 'other'}, set(result['skipped']))
         self.assertNotIn('private', str(result))
         self.pipe.hmset.assert_not_called()
         self.pipe.execute.assert_not_called()
+
+    def test_explicit_follow_is_pinned_only_after_a_matching_preview(self):
+        old_preview = self.backfill('app', 20)
+        self.rows['old']['loop_model'] = b'{}'
+        self.assertEqual('changed_since_preview', self.backfill(
+            'app', 20, dry_run=False, preview=old_preview)['skipped']['old'])
+        self.pipe.hmset.assert_not_called()
+        preview = self.backfill('app', 20)
+        result = self.backfill('app', 20, dry_run=False, preview=preview)
+        self.assertEqual(5, result['updated']['old']['revision'])
+        fields = self.pipe.hmset.call_args.args[1]
+        self.assertEqual(self.choice, json.loads(fields['loop_model']))
+        self.assertEqual({'loop_model', 'revision', 'update_time'}, set(fields))
 
     def test_only_pin_model_and_skip_second_pass(self):
         preview = json.loads(json.dumps(self.backfill('app', 20)))
