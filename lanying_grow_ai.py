@@ -1272,9 +1272,24 @@ def get_loop_conversation_binding(app_id, task_id):
 
 def set_loop_conversation_binding(app_id, task_id, binding):
     value = dict(binding, app_id=str(app_id), task_id=str(task_id))
-    result = lanying_agent_tools_storage.save_seenical_conversation_binding(value)
+    redis = lanying_redis.get_redis_connection()
+    # Console revalidates existing bindings on reconnect. A no-op must not
+    # take the nonblocking lock used by scheduled runs.
+    current = lanying_agent_tools_storage.get_seenical_loop_conversation_binding(app_id, task_id)
+    fields = ('seenical_session_id', 'chatbot_id', 'agent_user_id', 'conversation_type',
+              'conversation_id', 'conversation_name', 'bound_im_user_id')
+    if current and all(current[field] == value[field] for field in fields):
+        result = {'result': 'ok', 'data': {'unbound_task_ids': []}}
+    else:
+        with conversation_deletion.operation_lock(app_id, 'task', task_id) as acquired:
+            if not acquired:
+                return {'result': 'error', 'message': TASK_WRITE_BUSY}
+            # The Agent may have changed during IM validation.
+            chatbot_id = lanying_redis.redis_hget(redis, get_task_key(app_id, task_id), 'chatbot_id')
+            if not chatbot_id or chatbot_id != value['chatbot_id']:
+                return {'result': 'error', 'message': 'Loop changed before binding. Reload and try again.'}
+            result = lanying_agent_tools_storage.save_seenical_conversation_binding(value)
     if result.get('result') == 'ok':
-        redis = lanying_redis.get_redis_connection()
         for unbound_task_id in result.get('data', {}).get('unbound_task_ids', []):
             redis.delete(get_loop_conversation_binding_key(
                 app_id, unbound_task_id))

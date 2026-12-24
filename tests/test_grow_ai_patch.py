@@ -62,6 +62,7 @@ def load_grow_ai():
     stubs = {
         # These tests isolate patching/material logic; deletion lifecycle has its own suite.
         "lanying_seenical_deletion": types.SimpleNamespace(
+            operation_lock=lambda *args: nullcontext(True),
             guarded=lambda kind, **kwargs: lambda fn: fn, Cancelled=type('Cancelled', (Exception,), {}),
             check_run=lambda *args: None, deleting_task_ids=lambda app: set()),
         "lanying_redis": types.SimpleNamespace(get_redis_connection=lambda: None),
@@ -3716,12 +3717,61 @@ class GrowAIPatchTest(unittest.TestCase):
 
 
 class LoopBindingMaterialFailureTest(unittest.TestCase):
+    def test_unchanged_binding_does_not_compete_with_scheduled_run(self):
+        grow = load_grow_ai()
+        redis = mock.Mock()
+        materials = mock.Mock()
+        binding = dict(chatbot_id='bot', agent_user_id='33', seenical_session_id='session',
+                       conversation_type='GROUPCHAT', conversation_id='1001',
+                       conversation_name='Child', bound_im_user_id='22')
+        stored = dict(binding, app_id='app', task_id='plan-1', status='ACTIVE', revision=3)
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_agent_tools_storage, 'get_seenical_loop_conversation_binding',
+                                  return_value=stored), \
+                mock.patch.object(grow.lanying_agent_tools_storage, 'save_seenical_conversation_binding',
+                                  create=True) as save, \
+                mock.patch.object(grow.conversation_deletion, 'operation_lock', return_value=nullcontext(False)) as lock, \
+                mock.patch.dict(sys.modules, {'lanying_seenical_materials': materials}):
+            result = grow.set_loop_conversation_binding('app', 'plan-1', dict(binding, updated_at=123))
+            self.assertEqual(result['result'], 'ok')
+            lock.assert_not_called()
+            redis.set.assert_called_once()
+            materials.reference_ids.assert_called_once_with('app', 'plan', 'plan-1')
+            for field in binding:
+                with self.subTest(field=field):
+                    changed = dict(binding, **{field: 'changed'})
+                    result = grow.set_loop_conversation_binding('app', 'plan-1', changed)
+                    self.assertEqual(result['message'], grow.TASK_WRITE_BUSY)
+            save.assert_not_called()
+            redis.set.assert_called_once()
+
+    def test_binding_rechecks_agent_under_task_lock_after_im_validation(self):
+        grow = load_grow_ai()
+        redis = mock.Mock()
+        binding = {'chatbot_id': 'original', 'conversation_id': 'group'}
+        with mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_redis, 'redis_hget', create=True, return_value='new') as read, \
+                mock.patch.object(grow.conversation_deletion, 'operation_lock',
+                                  side_effect=[nullcontext(False), nullcontext(True)]) as lock, \
+                mock.patch.object(grow.lanying_agent_tools_storage, 'save_seenical_conversation_binding',
+                                  create=True) as save:
+            result = grow.set_loop_conversation_binding('app', 'plan-1', binding)
+            self.assertEqual(result['message'], grow.TASK_WRITE_BUSY)
+            read.assert_not_called()
+            result = grow.set_loop_conversation_binding('app', 'plan-1', binding)
+            self.assertEqual(result['result'], 'error')
+            lock.assert_called_with('app', 'task', 'plan-1')
+            read.assert_called_once_with(redis, grow.get_task_key('app', 'plan-1'), 'chatbot_id')
+            save.assert_not_called()
+            redis.set.assert_not_called()
+
     def test_material_failure_keeps_committed_binding_cache_consistent_on_retry(self):
         grow = load_grow_ai()
         old_key = grow.get_loop_conversation_binding_key('app', 'old')
         new_key = grow.get_loop_conversation_binding_key('app', 'new')
         cache = {old_key: 'old-binding'}
         redis = mock.Mock()
+        binding = {'chatbot_id': 'bot', 'conversation_id': 'group'}
         redis.delete.side_effect = lambda key: cache.pop(key, None)
         redis.set.side_effect = lambda key, value: cache.__setitem__(key, value)
         materials = types.SimpleNamespace(reference_ids=mock.Mock(
@@ -3731,13 +3781,13 @@ class LoopBindingMaterialFailureTest(unittest.TestCase):
                     {'result': 'ok', 'data': {'unbound_task_ids': ['old']}},
                     {'result': 'ok', 'data': {'unbound_task_ids': []}}]), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(grow.lanying_redis, 'redis_hget', create=True, return_value='bot'), \
                 mock.patch.dict(sys.modules, {'lanying_seenical_materials': materials}):
             with self.assertRaisesRegex(RuntimeError, 'material read failed'):
-                grow.set_loop_conversation_binding('app', 'new', {'conversation_id': 'group'})
+                grow.set_loop_conversation_binding('app', 'new', binding)
             self.assertNotIn(old_key, cache)
             self.assertEqual(json.loads(cache[new_key])['conversation_id'], 'group')
-            self.assertEqual(grow.set_loop_conversation_binding(
-                'app', 'new', {'conversation_id': 'group'})['result'], 'ok')
+            self.assertEqual(grow.set_loop_conversation_binding('app', 'new', binding)['result'], 'ok')
             self.assertNotIn(old_key, cache)
 
 
