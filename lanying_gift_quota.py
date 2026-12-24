@@ -76,6 +76,26 @@ def _ignore(conn, table, values):
             else sqlite_insert(table).on_conflict_do_nothing())
     return conn.execute(stmt.values(**values)).rowcount
 
+GIFT_SOURCES = ('invitation', 'welcome')
+WELCOME_POINTS = 50
+# Existing credit rows require an expiry. Welcome credits are valid until used.
+NO_EXPIRY_EPOCH = 253402300799
+
+
+def grant_welcome(app_id, now=None):
+    if not gift_enabled() or not app_id or len(app_id) > 64:
+        raise ValueError('invalid welcome grant')
+    business_id = 'seenical-welcome:' + app_id
+    now = int(time.time()) if now is None else int(now)
+    with engine().begin() as conn:
+        _ignore(conn, grants, dict(business_id=business_id, app_id=app_id, points=WELCOME_POINTS,
+            remaining=WELCOME_POINTS, granted_epoch=now, expires_epoch=NO_EXPIRY_EPOCH, credit_source='welcome'))
+        row = conn.execute(select(grants).where(grants.c.business_id == business_id)).mappings().one()
+        if row['app_id'] != app_id or row['points'] != WELCOME_POINTS or row['credit_source'] != 'welcome':
+            raise ValueError('grant identity mismatch')
+        return dict(granted=True)
+
+
 def grant(business_id, app_id, points, now=None):
     if not gift_enabled():
         raise ValueError('gift quota feature disabled')
@@ -121,16 +141,18 @@ def grant_purchase(business_id, app_id, points, expires_epoch, source, now=None)
             raise ValueError('purchase identity mismatch')
         return dict(business_id=business_id, expires_epoch=row['expires_epoch'], granted=True)
 
-def status(app_id, now=None, purchased=False):
+def status(app_id, now=None, purchased=False, *, include_welcome=True):
     if not enabled() or not (purchases_enabled() if purchased else gift_enabled()):
         return dict(remaining=None, expires_epoch=None, enabled=False)
     now = int(time.time()) if now is None else int(now)
+    sources = ['manual', 'auto'] if purchased else GIFT_SOURCES if include_welcome else ('invitation',)
     with engine().connect() as conn:
         rows = conn.execute(select(grants).where(grants.c.app_id == app_id,
-            grants.c.credit_source.in_(['manual', 'auto']) if purchased else grants.c.credit_source == 'invitation',
+            grants.c.credit_source.in_(sources),
             grants.c.expires_epoch > now, grants.c.remaining > 0)).mappings().all()
     return dict(remaining=float(sum((r['remaining'] for r in rows), Decimal(0))),
-                expires_epoch=min((r['expires_epoch'] for r in rows), default=None))
+                expires_epoch=min((r['expires_epoch'] for r in rows
+                                   if r['expires_epoch'] != NO_EXPIRY_EPOCH), default=None))
 
 def billable_used(statistic_key, gross, redis=None):
     if not enabled():
@@ -203,29 +225,30 @@ def settle(payload, redis=None):
             return dict(gift_used=float(row['gift_used']), purchase_used=float(row['purchase_used']), applied=row['applied'])
         now = int(payload['occurred_epoch'])
         rows = conn.execute(select(grants).where(grants.c.app_id == payload['app_id'],
-            grants.c.credit_source.in_((['invitation'] if gift_enabled() else [])
+            grants.c.credit_source.in_((list(GIFT_SOURCES) if gift_enabled() else [])
                                      + (['manual', 'auto'] if purchases_enabled() else [])),
             grants.c.granted_epoch <= now, grants.c.expires_epoch > now,
-            grants.c.remaining > 0).order_by((grants.c.credit_source != 'invitation'), grants.c.expires_epoch, grants.c.business_id)
+            grants.c.remaining > 0).order_by(~grants.c.credit_source.in_(GIFT_SOURCES), grants.c.expires_epoch, grants.c.business_id)
             .with_for_update()).mappings().all()
         gift = Decimal(0)
         purchased = Decimal(0)
         package_cover = None
         for r in rows:
-            if r['credit_source'] != 'invitation' and package_cover is None:
+            is_gift = r['credit_source'] in GIFT_SOURCES
+            if not is_gift and package_cover is None:
                 # Old queued gift-only settlements have no allowance snapshot;
                 # do not let them consume newly purchased credits.
                 allowance = amount(payload.get('package_allowance', 0))
                 package_cover = min(used-gift, max(Decimal(0), allowance-package_used)) if package_used is not None else 0
             remaining = used-gift-purchased
-            if r['credit_source'] != 'invitation':
+            if not is_gift:
                 remaining = max(Decimal(0), remaining-(package_cover or 0)) if 'package_allowance' in payload else Decimal(0)
             take = min(remaining, r['remaining'])
             if take <= 0:
                 break
             conn.execute(update(grants).where(grants.c.business_id == r['business_id'])
                 .values(remaining=r['remaining']-take))
-            if r['credit_source'] == 'invitation': gift += take
+            if is_gift: gift += take
             else: purchased += take
         conn.execute(update(usage).where(usage.c.usage_id == payload['usage_id']).values(gift_used=gift, purchase_used=purchased))
         if package_used is not None:

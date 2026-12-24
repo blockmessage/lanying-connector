@@ -49,6 +49,10 @@ class FreeHostingTest(unittest.TestCase):
     def test_other_sites_count_toward_shared_quota(self):
         self.assertEqual('error', self.deploy(30, old_mb=10, total_mb=40))
 
+    def test_v4_free_deploy_at_exact_quota(self):
+        self.assertEqual('ok', self.deploy(100, product_id=9852))
+        self.assertEqual('error', self.deploy(101, product_id=9852))
+
     def test_legacy_deploy_boundary_is_unchanged(self):
         self.assertEqual('error', self.deploy(100, product_id=9801))
 

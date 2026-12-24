@@ -4347,8 +4347,8 @@ def check_message_limit(app_id, config, model_config, is_chat, *, before_auto_re
 
 def calc_daily_quota_fuse_limit(app_id, config):
     product_id = int(config.get('product_id', 0) or 0)
-    # Free AI Message package (7001) is excluded from daily fuse limits.
-    if product_id == 7001:
+    # Free AI Message packages are excluded from the paid daily fuse.
+    if product_id in (7001, 7051):
         return None, None
     message_per_month = config.get('message_per_month', 0)
     try:

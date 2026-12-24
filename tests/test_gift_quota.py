@@ -4,6 +4,7 @@ from decimal import Decimal
 from unittest import mock
 from sqlalchemy import create_engine, select
 from redis.exceptions import WatchError
+import lanying_ai_capsule as capsules
 import lanying_gift_quota as gifts
 
 
@@ -101,6 +102,31 @@ class GiftQuotaTest(unittest.TestCase):
         entry = payload['capsule_statistics'][0]
         self.assertEqual(Decimal(quota), Decimal(redis.hget(entry['key'], entry['field'])))
         self.assertEqual(count, int(redis.hget(entry['app_ids_key'], entry['capsule_app_id'])))
+    def test_welcome_credits_are_granted_once_per_app_and_do_not_expire(self):
+        gifts.grant_welcome('app-1', now=100)
+        future = 100 + 60 * 86400
+        payload = self.payload(occurred_epoch=future)
+        self.assertEqual(3, gifts.settle(payload)['gift_used'])
+        gifts.grant_welcome('app-1', now=future)
+        self.assertEqual(dict(remaining=47, expires_epoch=None), gifts.status('app-1', now=future))
+        self.assertEqual(0, gifts.status('app-1', now=future, include_welcome=False)['remaining'])
+        self.assertEqual(0, gifts.status('app-2', now=future)['remaining'])
+
+    def test_capsule_income_excludes_both_free_products_and_keeps_paid_usage(self):
+        redis = FakeRedis()
+        gifts.grant_welcome('app-1', now=100)
+        for product_id, quota in [(7051, 50), (7001, 30), (7002, 3), (7003, 4)]:
+            payload = self.capsule_payload()
+            payload.update(usage_id=str(product_id), quota=quota)
+            entry = payload['capsule_statistics'][0]
+            entry['field'] = json.dumps(dict(json.loads(entry['field']), product_id=product_id))
+            gifts.apply_statistics(redis, payload)
+        self.assertEqual(0, gifts.status('app-1', now=102)['remaining'])
+        self.assertEqual(87, redis.hget('app-month', 'message_count_quota'))
+        with mock.patch.object(capsules.lanying_redis, 'get_redis_connection', return_value=redis), \
+                mock.patch.object(capsules.lanying_redis, 'redis_hgetall', return_value=redis.hgetall('capsule-month')):
+            self.assertEqual({'capsule-1': 7}, capsules.get_app_capsule_quota_incomes('owner-app', 2026, 9))
+
     def test_grant_retry_does_not_extend_or_change_recipient(self):
         a=gifts.grant('seenical-invitation:1','app-1',10,now=100)
         b=gifts.grant('seenical-invitation:1','app-1',10,now=500)

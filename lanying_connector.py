@@ -401,8 +401,10 @@ def gift_quota(operation):
             if not config or not int(config.get('product_id', 0)):
                 return {'code': 400, 'message': 'AI service is inactive'}, 400
             result = lanying_gift_quota.grant(data['business_id'], app_id, data['points'])
+        elif operation == 'welcome' and set(data) == {'app_id'}:
+            result = lanying_gift_quota.grant_welcome(app_id)
         elif operation == 'status' and set(data) == {'app_id'}:
-            result = lanying_gift_quota.status(app_id)
+            result = lanying_gift_quota.status(app_id, include_welcome=False)
         else:
             return {'code': 400, 'message': 'bad request'}, 400
         return {'code': 200, 'data': result}

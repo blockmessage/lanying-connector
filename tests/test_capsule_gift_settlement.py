@@ -41,8 +41,8 @@ class CapsuleGiftSettlementTest(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(m.logging,'exception'))
         self.clock = self.stack.enter_context(mock.patch.object(m.time,'time',
             return_value=int(datetime(2026,9,30,23,59,0).timestamp())))
-        self.config = {'product_id':7002,'linked_capsule_id':'capsule-1'}
-        self.response = {'usage':{'total_tokens':1}}
+        self.config = {'product_id':7002,'message_per_month':800,'linked_capsule_id':'capsule-1'}
+        self.response = {'usage':{'prompt_tokens':1,'completion_tokens':1,'total_tokens':2}}
 
     def record(self):
         self.service.add_message_statistic('app',self.config,{'model':'model'},self.response,
@@ -77,7 +77,7 @@ class CapsuleGiftSettlementTest(unittest.TestCase):
         self.legacy.assert_not_called()
 
     def test_published_capsule_snapshot_survives_recovery(self):
-        self.config = {'product_id':7002,'linked_publish_capsule_id':'published-version'}
+        self.config = {'product_id':7002,'message_per_month':800,'linked_publish_capsule_id':'published-version'}
         with mock.patch.object(self.service.lanying_ai_capsule,'get_publish_capsule',
                 return_value={'app_id':'owner-app','capsule_id':'published-capsule'},create=True) as lookup:
             with mock.patch.object(self.gifts,'mark_applied',side_effect=RuntimeError('lost ack')):

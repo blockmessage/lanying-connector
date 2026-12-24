@@ -110,6 +110,18 @@ class CustomDomainsTest(unittest.TestCase):
         self.records = {}
         self.patch(mock.patch.object(self.g.domain_proof, 'txt_values', side_effect=lambda host: self.records.get(host, set())))
 
+    def test_new_free_plan_allows_one_domain_and_keeps_paid_overrides(self):
+        self.assertEqual(0, self.g.custom_domain_limit('app', 0))
+        with mock.patch.object(self.g, 'get_service_status',
+                               return_value={'product_id': 9852, 'status': 'normal'}):
+            self.assertEqual(1, self.g.custom_domain_limit('app', 0))
+            self.assertEqual('ok', self.add('first.test', 0)['result'])
+            self.assertIn('domain_num_exceed', self.add('second.test', 0)['message'])
+            self.g.domain_num_limit_changed('app', 3, 'tenant')
+            self.assertEqual(3, self.g.custom_domain_limit('app', 0))
+            self.g.domain_num_limit_changed('app', 0, 'tenant')
+            self.assertEqual(1, self.g.custom_domain_limit('app', 0))
+
     def test_sole_request_resumes_and_acquires_one_binding(self):
         self.enable_proof()
         pending = self.add('kb.brand.test')['data']

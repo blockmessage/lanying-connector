@@ -101,6 +101,7 @@ def load_grow_ai():
         spec = importlib.util.spec_from_file_location(module_name, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        module.get_service_status = lambda app_id: None
         return module
     finally:
         for name, old_module in old_modules.items():
@@ -140,6 +141,17 @@ def book_sync_redis(stored):
 
 
 class GrowAIPatchTest(unittest.TestCase):
+    def test_new_free_plan_caps_site_and_loop_creation(self):
+        grow = load_grow_ai()
+        setting = types.SimpleNamespace(app_id='app', cycle_type='cycle', cycle_interval=86400)
+        with mock.patch.object(grow, 'get_service_status', return_value={'product_id': 9852, 'status': 'normal'}),                 mock.patch.object(grow, 'get_site_count', return_value=1),                 mock.patch.object(grow, 'get_task_id_list', return_value=['loop']):
+            self.assertEqual('error', grow.check_site_num_limit('app')['result'])
+            self.assertEqual(grow.FREE_LOOP_INTERVAL, grow.create_task(setting)['message'])
+            setting.cycle_interval = 7 * 86400
+            self.assertEqual(grow.FREE_LOOP_LIMIT, grow.create_task(setting)['message'])
+        with mock.patch.object(grow, 'get_service_status', return_value={'product_id': 9851, 'status': 'normal'}),                 mock.patch.object(grow, 'get_site_count', return_value=1):
+            self.assertEqual('ok', grow.check_site_num_limit('app')['result'])
+
     def setUp(self):
         self.module = load_grow_ai()
         env = mock.patch.dict('os.environ', GITHUB_HOSTING_ORG='org', GITHUB_HOSTING_TOKEN='token',

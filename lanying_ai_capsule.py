@@ -263,7 +263,8 @@ def get_app_capsule_quota_incomes(app_id, year, month):
         try:
             info = json.loads(k)
             quota = float(v)
-            if info['product_id'] > 7001:
+            # Both monthly Free (7001) and welcome-only Free (7051) are excluded.
+            if info['product_id'] > 7001 and info['product_id'] != 7051:
                 capsule_id = info['capsule_id']
                 if capsule_id in capsule_incomes:
                     capsule_incomes[capsule_id] += quota

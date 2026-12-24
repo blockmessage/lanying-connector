@@ -236,6 +236,9 @@ def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seen
         return {'result': 'error', 'message': 'task_id not exist'}
     if schedule not in ['on', 'off']:
         return {'result': 'error', 'message': 'schedule has an invalid value'}
+    if (schedule == 'on' and check_free_loop_interval(task_info.get('cycle_type'), task_info.get('cycle_interval', 0))
+            and uses_seenical_free_hosting_v4(app_id)):
+        return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
     current_revision = int(task_info.get('revision', 0) or 0)
     conflict = {'result': 'error', 'message': 'Loop changed before resume. Reload and try again.'}
     if schedule == 'on' and expected_revision is not None and expected_revision != current_revision:
@@ -452,9 +455,28 @@ def has_title_source(keywords, file_list):
     return bool((keywords or '').strip() or file_list)
 
 
+FREE_LOOP_LIMIT = 'The free plan supports one Loop. Remove an existing Loop or change your plan.'
+FREE_LOOP_INTERVAL = 'The free plan supports manual or weekly Loops.'
+FREE_LOOP_INTERVAL_SECONDS = 7 * 24 * 60 * 60
+
+
+class FreeLoopLimitExceeded(ValueError):
+    pass
+
+
+def check_free_loop_interval(cycle_type, cycle_interval):
+    return cycle_type == 'cycle' and int(cycle_interval) < FREE_LOOP_INTERVAL_SECONDS
+
+
 def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
+    free_plan = uses_seenical_free_hosting_v4(app_id)
+    if free_plan:
+        if check_free_loop_interval(task_setting.cycle_type, task_setting.cycle_interval):
+            return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
+        if get_task_id_list(app_id):
+            return {'result': 'error', 'message': FREE_LOOP_LIMIT}
     if task_setting.loop_model is not None and not valid_loop_model(app_id, task_setting.loop_model):
         return {'result': 'error', 'message': 'Invalid LOOP model'}
     result = validate_task_chatbot(app_id, task_setting, loop_model=task_setting.loop_model,
@@ -486,23 +508,39 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
     # readers ignore this field and old tasks lazily default to revision 0.
     fields['revision'] = 0
     logging.info('create task start | app_id:%s task_id:%s', app_id, task_id)
-    if task_setting.reference_document_ids is not None:
-        import lanying_seenical_materials as materials
-        def persist_plan():
-            # Publish the record and list entry together, before committing its
-            # MySQL references. A failed write must not pin invisible inputs.
-            with redis.pipeline(transaction=True) as pipe:
-                pipe.hmset(get_task_key(app_id, task_id), fields)
-                pipe.rpush(get_task_list_key(app_id), task_id)
-                pipe.execute()
-        try:
-            materials.set_references(app_id, 'plan', task_id, task_setting.reference_document_ids,
-                                     persist_owner=persist_plan)
-        except materials.MaterialError as exc:
-            return {'result': 'error', 'message': str(exc)}
-    else:
-        redis.hmset(get_task_key(app_id, task_id), fields)
-        redis.rpush(get_task_list_key(app_id), task_id)
+    def persist_plan():
+        # Publish the record and list entry together, before committing its
+        # MySQL references. A failed write must not pin invisible inputs.
+        task_list_key = get_task_list_key(app_id)
+        with redis.pipeline(transaction=True) as pipe:
+            if free_plan:
+                pipe.watch(task_list_key)
+                if pipe.llen(task_list_key):
+                    raise FreeLoopLimitExceeded(FREE_LOOP_LIMIT)
+                pipe.multi()
+            pipe.hmset(get_task_key(app_id, task_id), fields)
+            pipe.rpush(task_list_key, task_id)
+            pipe.execute()
+
+    try:
+        if task_setting.reference_document_ids is not None:
+            import lanying_seenical_materials as materials
+            try:
+                materials.set_references(app_id, 'plan', task_id, task_setting.reference_document_ids,
+                                         persist_owner=persist_plan)
+            except materials.MaterialError as exc:
+                return {'result': 'error', 'message': str(exc)}
+        elif free_plan:
+            persist_plan()
+        else:
+            redis.hmset(get_task_key(app_id, task_id), fields)
+            redis.rpush(get_task_list_key(app_id), task_id)
+    except FreeLoopLimitExceeded:
+        return {'result': 'error', 'message': FREE_LOOP_LIMIT}
+    except WatchError:
+        if not free_plan:
+            raise
+        return {'result': 'error', 'message': TASK_WRITE_BUSY}
     task_info = get_task(app_id, task_id)
     logging.info('create task finish | app_id:%s task_id:%s', app_id, task_id)
     cycle_type = task_info['cycle_type']
@@ -552,6 +590,9 @@ def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=Fal
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if (check_free_loop_interval(task_setting.cycle_type, task_setting.cycle_interval)
+            and uses_seenical_free_hosting_v4(app_id)):
+        return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
     result = _validate_loop_agent_update(app_id, task_id, task_info, task_setting, adopt_seenical)
     if result['result'] == 'error':
         return result
@@ -878,6 +919,10 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     if int(merged.get('word_count_max', 0)) < int(merged.get('word_count_min', 0)):
         return {'result': 'error', 'message': 'word_count_max must be greater than or equal to word_count_min'}
     task_setting = _task_setting_from_info(app_id, merged)
+    if ({'cycle_type', 'cycle_interval'} & normalized.keys()
+            and check_free_loop_interval(task_setting.cycle_type, task_setting.cycle_interval)
+            and uses_seenical_free_hosting_v4(app_id)):
+        return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
     if adopt_seenical:
         error = prepare_seenical_loop_language(task_setting, task_info)
         if error:
@@ -5482,7 +5527,7 @@ def check_deploy(deploy_code, release_size):
     logging.info(f"check_deploy calc website_storage | old_website_storage:{old_website_storage}, total_website_storage:{total_website_storage}, new_website_storage_mb:{new_website_storage_mb}")
     # Free hosting permits reaching the quota exactly and reducing existing usage.
     # Never force a customer to delete their site just to publish a smaller release.
-    free_release_fits = product_id == 9851 and (
+    free_release_fits = product_id in (9851, 9852) and (
         new_website_storage_mb <= website_storage_limit or new_website_storage <= total_website_storage)
     if new_website_storage_mb >= website_storage_limit and not free_release_fits:
         record_deployment_result(code_info, 'failed', failure_reason='website storage limit reached')
@@ -5711,7 +5756,7 @@ def check_new_site_binding(pipe, fields, site_key, token):
     return key
 
 
-def reserve_site(site_setting, fields, writer, retry_key=''):
+def reserve_site(site_setting, fields, writer, retry_key='', *, transaction=False):
     app_id = site_setting.app_id
     if retry_key:
         reserved = writer.get(retry_key)
@@ -5758,6 +5803,8 @@ def reserve_site(site_setting, fields, writer, retry_key=''):
     if fields.get('github_repository_id'):
         writer.multi()
         writer.set(owner_key, get_site_key(app_id, site_id))
+    elif transaction and not retry_key:
+        writer.multi()
     writer.hmset(get_site_key(app_id, site_id), record)
     writer.rpush(get_site_list_key(app_id), site_id)
     writer.hset(get_all_site_list_key(), site_id, app_id)
@@ -5772,12 +5819,13 @@ def create_site(site_setting: SiteSetting, site_template='growai'):
     seenical_hosted = site_template == 'seenical' and site_setting.github_hosting == 'on'
     if seenical_hosted and site_setting.language not in site_languages.LANGUAGES:
         return {'result': 'error', 'message': 'Unsupported site language.'}
+    quota_keys = (get_site_list_key(app_id),) if uses_seenical_free_hosting_v4(app_id) else ()
     if seenical_hosted:
         fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         retry_key = f'lanying_connector:grow_ai:site_create:{app_id}:{fingerprint}'
         reservation = redis.transaction(
             lambda pipe: reserve_site(site_setting, fields, pipe, retry_key),
-            retry_key, value_from_callable=True)
+            retry_key, *quota_keys, value_from_callable=True)
         if 'retry_site_id' in reservation:
             return retry_site_initialization(app_id, reservation['retry_site_id'])
     elif site_setting.github_hosting != 'on':
@@ -5786,7 +5834,10 @@ def create_site(site_setting: SiteSetting, site_template='growai'):
         except ValueError as error:
             return {'result': 'error', 'message': str(error)}
         reservation = redis.transaction(lambda pipe: reserve_site(site_setting, fields, pipe),
-                                        value_from_callable=True)
+                                        *quota_keys, value_from_callable=True)
+    elif quota_keys:
+        reservation = redis.transaction(lambda pipe: reserve_site(site_setting, fields, pipe, transaction=True),
+                                        *quota_keys, value_from_callable=True)
     else:
         reservation = reserve_site(site_setting, fields, redis)
     if reservation['result'] == 'error':
@@ -5886,12 +5937,19 @@ def initialize_english_site(app_id, site_id):
         lanying_redis.get_redis_connection().hdel(get_site_key(app_id, site_id), 'site_initialization_until')
 
 
+def uses_seenical_free_hosting_v4(app_id):
+    service = get_service_status(app_id)
+    return bool(service and service.get('product_id') == 9852 and service.get('status') == 'normal')
+
+
 def check_site_num_limit(app_id):
     count = get_site_count(app_id)
-    if app_id == 'ddabwkppllo':
+    limit = 1 if uses_seenical_free_hosting_v4(app_id) else 5
+    if limit == 5 and app_id == 'ddabwkppllo':
         return {'result': "ok"}
-    if count >= 5:
-        return {'result': 'error', 'message': 'site count limit exceeded'}
+    if count >= limit:
+        message = 'The free plan supports one site.' if limit == 1 else 'site count limit exceeded'
+        return {'result': 'error', 'message': message}
     return {'result': "ok"}
 
 
@@ -7962,6 +8020,8 @@ def custom_domain_limit(app_id, supplied=None):
         # only notifications may replace the saved execution allowance.
         redis.set(key, int(supplied), nx=True)
     value = redis.get(key)
+    if uses_seenical_free_hosting_v4(app_id):
+        return max(1, int(value or 0))
     return int(value) if value is not None else None
 
 
