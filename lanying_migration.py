@@ -8,10 +8,107 @@ import os
 import re
 import shutil
 import requests
+import time
 
 def info(format):
     print(format)
     logging.info(format)
+
+
+def backfill_loop_models(app_id, created_before, *, dry_run=True, preview=None):
+    """手动固化单个 App 的旧 LOOP。created_before 为首次开放模型选择的 Unix 秒，边界不含。
+
+    保存并核对首次返回的完整预览，写入或中断后续做均传 dry_run=False, preview=原预览。
+    check_result 需人工核对，不能仅凭模型相同认定由迁移写入。确认后如需恢复跟随，
+    仅对原版本加一且模型仍相符的计划调用 patch_task，传 {'loop_model': {}}
+    和 expected_plan_revision=原版本+1。不要回滚整份计划。
+    """
+    import lanying_grow_ai as grow
+    import lanying_openclaw
+
+    if not app_id or type(created_before) is not int or not 0 < created_before <= time.time():
+        raise ValueError('An app ID and a past rollout timestamp in seconds are required')
+    if type(dry_run) is not bool:
+        raise ValueError('dry_run must be a boolean')
+    scope = {'app_id': app_id, 'created_before': created_before}
+    if not dry_run and (not isinstance(preview, dict) or preview.get('scope') != scope
+                        or not isinstance(preview.get('eligible'), dict)):
+        raise ValueError('The original preview for this app and cutoff is required')
+
+    redis = lanying_redis.get_redis_connection()
+    deleting = grow.conversation_deletion.deleting_task_ids(app_id)
+    binding_key = lanying_openclaw.get_chatbot_node_bind_key(app_id)
+    fields = ('create_time', 'status', 'loop_model', 'schedule_template', 'chatbot_id', 'revision')
+    changes, skipped, failed, check_result = {}, {}, {}, {}
+    tasks = grow.get_task_id_list(app_id) if dry_run else preview['eligible']
+    for task_id in tasks:
+        try:
+            key = grow.get_task_key(app_id, task_id)
+            with redis.pipeline() as pipe:
+                # Normal task/Agent reads can sync materials or fill missing capsule IDs.
+                pipe.watch(key)
+                created, status, model, template, bot, revision = pipe.hmget(key, fields)
+                if not created or task_id in deleting or status == b'archived':
+                    skipped[task_id] = 'inactive'
+                    continue
+                # An explicit {} means follow Agent. New plans can also omit the field.
+                if model is not None and not dry_run:
+                    # A previous EXEC may have succeeded without returning a reply.
+                    expected = tasks[task_id]
+                    pinned = {'vendor': expected['vendor'], 'model': expected['model']}
+                    if (int(revision or 0) == expected['revision'] + 1 and bot.decode() == expected['chatbot_id']
+                            and json.loads(model) == pinned):
+                        check_result[task_id] = 'already_matches'
+                    else:
+                        skipped[task_id] = 'configured_since_preview'
+                    continue
+                if model is not None or int(created) >= created_before:
+                    skipped[task_id] = 'configured_or_new'
+                    continue
+                if (template != b'seenical' and
+                        not grow.lanying_agent_tools_storage.get_seenical_loop_conversation_binding(app_id, task_id)):
+                    skipped[task_id] = 'not_seenical'
+                    continue
+                bot = bot.decode()
+                agent_key = lanying_chatbot.get_chatbot_key(app_id, bot)
+                pipe.watch(agent_key, binding_key)
+                if pipe.hget(binding_key, bot):
+                    skipped[task_id] = 'openclaw'
+                    continue
+                preset = json.loads(pipe.hget(agent_key, 'preset') or '{}')
+                choice = {field: preset.get(field) for field in ('vendor', 'model')}
+                if not grow.valid_loop_model(app_id, choice):
+                    failed[task_id] = 'missing_or_unavailable_model'
+                    continue
+                entry = dict(choice, chatbot_id=bot, revision=int(revision or 0))
+                if not dry_run:
+                    if entry != tasks[task_id]:
+                        skipped[task_id] = 'changed_since_preview'
+                        continue
+                    entry['revision'] += 1
+                    pipe.multi()
+                    pipe.hmset(key, {'loop_model': json.dumps(choice), 'revision': entry['revision'],
+                                     'update_time': int(time.time())})
+                    try:
+                        pipe.execute()
+                    except Exception as exc:
+                        check_result[task_id] = type(exc).__name__
+                        continue
+                changes[task_id] = entry
+        except Exception as exc:
+            failed[task_id] = type(exc).__name__
+        finally:
+            if not dry_run:
+                outcome = 'updated' if task_id in changes else (
+                    skipped.get(task_id) or failed.get(task_id) or check_result.get(task_id) or 'interrupted')
+                info(f'LOOP model backfill | app_id:{app_id} task_id:{task_id} result:{outcome}')
+
+    action = 'eligible' if dry_run else 'updated'
+    info(f'LOOP model backfill | app_id:{app_id} created_before:{created_before} '
+         f'{action}:{len(changes)} skipped:{len(skipped)} failed:{len(failed)} '
+         f'check_result:{len(check_result)} reasons:{failed}')
+    return {'scope': scope, action: changes, 'skipped': skipped, 'failed': failed, 'check_result': check_result}
+
 
 def transform_chatbot_preset(dry_run):
     redis = lanying_redis.get_redis_connection()
