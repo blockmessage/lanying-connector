@@ -823,6 +823,134 @@ class LoopOntologyTest(unittest.TestCase):
         payload = json.loads(self.load().splitlines()[-1])
         self.assertEqual({'entities': ['Atlas', '团队版'], 'facts_incomplete': True}, payload)
 
+    def overflow_prompt(self, source=None):
+        self.index['entities'].append({'name': '其他套餐', 'pages': {'zh-hans': {'source': source or self.price}}})
+        self.set_offer('完整条款' * 700, -1)
+        return self.load_prompt()
+
+    def test_overflow_navigation_titles_do_not_mask_an_offer(self):
+        self.index['entities'][1].update(type='Offer', name='松塔样品台团队版')
+        self.set_offer('月付 299')
+        title = '松塔样品台团队版两个月预算及次月剩余席位怎么算？'
+        for kind, section in [('Question', 'qa'), ('Article', 'news'),
+                              ('Question', 'pricing'), ('Article', 'pricing')]:
+            path = f'{section}/budget-{kind}.md'
+            self.data['zh-hans/' + path] = '# ' + title
+            self.data['zh-hans/SUMMARY.md'] += f'* [预算]({path})\n'
+            self.index['entities'].append({'type': kind, 'name': title, 'aliases': ['Pro'],
+                                           'pages': {'zh-hans': {'source': 'zh-hans/' + path}}})
+        prompt = self.overflow_prompt()
+        for keyword in (title, title.rstrip('？'), 'Pro 月付'):
+            payload = json.loads(prompt.for_title(keyword).splitlines()[-1])
+            self.assertIn(title, payload['entities'])
+            self.assertEqual(['月付 299'], [row['facts'] for row in payload.get('facts', [])])
+
+    def test_overflow_untyped_pricing_entry_still_blocks_one_sided_comparison(self):
+        self.set_offer('月付 299')
+        self.index['entities'].append({'name': '企业版', 'pages': {'zh-hans': {'source': self.price}}})
+        prompt = self.overflow_prompt()
+        self.assertNotIn('"facts":', prompt.for_title('团队版与企业版对比'))
+        self.assertIn('月付 299', prompt.for_title('团队版月付'))
+
+    def test_overflow_url_only_offer_blocks_one_sided_comparison_without_fetching_url(self):
+        self.index['entities'].append({'type': 'Offer', 'name': {'zh-hans': '企业版'},
+                                       'aliases': {'zh-hans': ['企业包'], 'en': ['Enterprise']},
+                                       'pages': {'zh-hans': {'url': '/pricing/enterprise.html'}}})
+        self.set_offer('月付 299')
+        prompt = self.overflow_prompt()
+        for title in ('团队版与企业版对比', '团队版与企业包对比'):
+            self.assertNotIn('"facts":', prompt.for_title(title))
+        self.assertIn('月付 299', prompt.for_title('团队版月付'))
+        self.assertNotIn('enterprise.html', prompt.text)
+        self.assertFalse(any('enterprise' in call.args[0] for call in self.repo.read.call_args_list))
+
+    def test_overflow_display_id_never_matches_but_declared_alias_still_does(self):
+        self.index['entities'][0].update(id='12', name={'en': 'Enterprise'}, aliases={'zh-hans': ['企业版']})
+        self.set_offer('企业报价 899', 0)
+        self.set_offer('团队报价 299')
+        prompt = self.overflow_prompt()
+        payload = json.loads(prompt.for_title('团队版有 12 个席位吗？').splitlines()[-1])
+        self.assertIn('12', payload['entities'])
+        self.assertEqual(['团队报价 299'], [row['facts'] for row in payload['facts']])
+        self.assertIn('企业报价 899', prompt.for_title('企业版报价'))
+        self.assertNotIn('"facts":', prompt.for_title('12 个人多少钱'))
+
+    def test_catalog_limit_is_inclusive_before_and_after_selection(self):
+        def payload(prompt, title):
+            return json.loads(prompt.for_title(title).splitlines()[-1])
+
+        self.set_offer('月付 299')
+        row = json.loads(self.load().splitlines()[-1])['facts'][0]
+        row['facts'] += '字' * (2700 - len(json.dumps([row], ensure_ascii=False)))
+        self.set_offer(row['facts'])
+        prompt = self.load_prompt()
+        self.assertEqual({'entities': ['Atlas'], 'facts': [row]}, payload(prompt, '无关标题'))
+        self.set_offer('产品说明', 0)
+        prompt = self.load_prompt()
+        self.assertNotIn('facts', payload(prompt, '无关标题'))
+        self.assertEqual([row], payload(prompt, '团队版')['facts'])
+        self.assertNotIn('facts', payload(prompt, 'Atlas 和团队版'))
+        self.set_offer(row['facts'] + '字')
+        self.assertNotIn('facts', payload(self.load_prompt(), '团队版'))
+
+    def test_overflow_matches_each_claimed_title_and_reuses_it_for_continuations(self):
+        self.index['entities'][0]['name'] = {'zh-hans': '企业版', 'en': 'Business'}
+        self.index['entities'][1]['aliases'] = {'zh-hans': ['Pro'], 'en': ['Team']}
+        self.set_offer('企业报价 899', 0)
+        self.set_offer('团队报价 299')
+        prompt = self.overflow_prompt()
+        self.repo.read.reset_mock()
+        self.repo.request.reset_mock()
+        for title, expected in [('pRo月付', ['团队报价 299']), ('企业版价格', ['企业报价 899']),
+                                ('团队版 Pro 和企业版对比', ['企业报价 899', '团队报价 299']),
+                                ('Product Team Business', []), ('其他套餐与团队版', [])]:
+            with self.subTest(title=title):
+                self.mock_generation('length', 'stop')
+                with self.assertRaises(StopIteration):
+                    self.grow.do_run_task_article('app', self.run, self.plan, 'article', 'bot', title,
+                                                  'zh-hans', facts_prompt=prompt)
+                calls = self.grow.request_to_ai.call_args_list
+                self.assertEqual(2, len(calls))
+                for call in calls:
+                    text, ext = call.args[3:]
+                    self.assertTrue(ext['seenical_ontology_facts'])
+                    self.assertIn('"facts_incomplete": true', text)
+                    self.assertNotIn('完整条款', text)
+                    for fact in ('企业报价 899', '团队报价 299'):
+                        self.assertEqual(int(fact in expected), text.count(fact))
+        self.repo.read.assert_not_called()
+        self.repo.request.assert_not_called()
+
+    def test_overflow_handles_nested_names_and_ambiguous_aliases(self):
+        self.index['entities'][0].update(name='高级团队版', aliases=['Pro', '甲乙'])
+        self.index['entities'][1]['aliases'].append('乙丙')
+        self.set_offer('高级报价 899', 0)
+        self.set_offer('普通报价 299')
+        prompt = self.overflow_prompt()
+        self.assertNotIn('普通报价', prompt.for_title('高级团队版'))
+        self.assertIn('高级报价', prompt.for_title('高级团队版'))
+        self.assertIn('普通报价', prompt.for_title('高级团队版与团队版'))
+        self.assertNotIn('"facts":', prompt.for_title('Pro 月付'))
+        self.assertNotIn('"facts":', prompt.for_title('甲乙丙'))
+
+    def test_overflow_never_compares_a_known_unavailable_offer(self):
+        self.index['entities'][0]['name'] = '企业版'
+        self.set_offer('企业报价 899', 0)
+        self.set_offer('团队报价 299')
+        self.overflow_prompt('zh-hans/wiki/atlas.md')
+        original = self.data[self.price]
+        summary = self.data['zh-hans/SUMMARY.md']
+        for reason in ('stale', 'unlisted', 'missing source'):
+            with self.subTest(reason=reason):
+                self.data[self.price] = original + '已改价' if reason == 'stale' else original
+                self.data['zh-hans/SUMMARY.md'] = '* [产品](wiki/atlas.md)' if reason == 'unlisted' else summary
+                if reason == 'missing source':
+                    del self.index['entities'][1]['pages']['zh-hans']['source']
+                    self.data[ontology.INDEX] = json.dumps(self.index)
+                prompt = self.load_prompt()
+                self.assertNotIn('"facts":', prompt.for_title('企业版与团队版'))
+                self.assertIn('企业报价', prompt.for_title('企业版'))
+
     def test_overflow_keeps_first_24_eligible_names_in_index_order(self):
         self.index['entities'].extend(
             {'name': str(i), 'pages': {'zh-hans': {'source': self.price}}} for i in range(24))

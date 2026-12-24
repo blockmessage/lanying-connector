@@ -4213,7 +4213,7 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
                       '如果生成计划的额外要求明确指定了标题语言或形式，优先遵循额外要求。'
                       '文章第一行和 metadata.title 必须使用处理后的标题。\n')
     extra_prompt = f'注意：一定不要生成图片。正文及元数据中除 url 和标题中需要保留的原文外，文本一定要使用{action_language}。\n'
-    facts_text = facts_prompt.text if facts_prompt else ''
+    facts_text = facts_prompt.for_title(keyword) if facts_prompt else ''
     text_prompt = f'{action_prompt}{article_prompt_text}{word_prompt}{image_placeholder_prompt}{meta_prompt}{facts_text}{keyword_prompt}{subject_prompt}{extra_prompt}'
     clean_user_message_count(app_id, from_user_id)
     if dry_run == 'on':
