@@ -66,10 +66,10 @@ def state(app_id):
 
 
 def validate(data):
-    if not isinstance(data, dict) or set(data) != FIELDS:
+    if not isinstance(data, dict) or set(data) - {'renewal_grace_until'} not in (FIELDS, FIELDS | {'base_points', 'pack_points'}):
         raise ValueError('invalid stripe entitlement fields')
     if (not isinstance(data['app_id'], str) or not data['app_id'] or len(data['app_id']) > 64
-            or data['environment'] not in ('test', 'live') or data['status'] not in ('active', 'paused', 'free')
+            or data['environment'] not in ('test', 'live', 'balance') or data['status'] not in ('active', 'paused', 'free')
             or not isinstance(data['subscription_id'], str) or not data['subscription_id'].startswith('sub_')):
         raise ValueError('invalid stripe entitlement identity')
     for field in ('revision', 'period_start', 'period_end', 'product_id', 'hosting_product_id',
@@ -78,7 +78,15 @@ def validate(data):
             raise ValueError('invalid stripe entitlement number')
     if data['revision'] < 1 or data['period_end'] <= data['period_start']:
         raise ValueError('invalid stripe period')
-    lanying_gift_quota.amount(data['message_allowance'])
+    if 'renewal_grace_until' in data and (
+            data['environment'] == 'balance' or data['status'] != 'active'
+            or type(data['renewal_grace_until']) is not int
+            or data['renewal_grace_until'] != data['period_end'] + 7200):
+        raise ValueError('invalid stripe renewal grace')
+    allowance = lanying_gift_quota.amount(data['message_allowance'])
+    if 'base_points' in data and (lanying_gift_quota.amount(data['base_points'])
+                                 + lanying_gift_quota.amount(data['pack_points']) != allowance):
+        raise ValueError('monthly credit total mismatch')
     if not Decimal(str(data['website_traffic_limit'])).is_finite() or Decimal(str(data['website_traffic_limit'])) < 0:
         raise ValueError('invalid traffic allowance')
 
@@ -125,7 +133,14 @@ def paused(config, now=None):
     current = (config or {}).get('stripe_billing')
     if not current or current['status'] == 'free':
         return False
-    return current['status'] != 'active' or (time.time() if now is None else now) >= current['period_end']
+    return current['status'] != 'active' or (time.time() if now is None else now) >= current.get('renewal_grace_until', current['period_end'])
+
+
+def renewal_pending(config, now=None):
+    # In-flight settlements can arrive even after the grace deadline. They still
+    # belong to the old period and cannot spend separately purchased credits.
+    current = (config or {}).get('stripe_billing') or {}
+    return 'renewal_grace_until' in current and (time.time() if now is None else now) >= current['period_end']
 
 
 def quota_period(current):

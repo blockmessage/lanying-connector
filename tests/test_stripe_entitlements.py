@@ -48,6 +48,20 @@ class StripeEntitlementTest(unittest.TestCase):
                           message_allowance=3000, storage_limit=10, hosting_product_id=9801,
                           website_storage_limit=100, website_traffic_limit=1, max_domain_num=1)
 
+    def test_balance_uses_paid_period_and_replaces_allowance_once(self):
+        doc = dict(self.value, environment='balance', subscription_id='sub_balance_app',
+                   product_id=7052, hosting_product_id=9853, storage_limit=50, max_domain_num=3,
+                   website_storage_limit=2000, website_traffic_limit=20,
+                   base_points=800, pack_points=1000, message_allowance=1800)
+        for _ in range(2):
+            self.assertTrue(stripe.apply(doc)['applied'])
+        config = stripe.overlay('app', {})
+        self.assertEqual(1800, config['message_per_month'])
+        self.assertEqual(3, config['stripe_billing']['max_domain_num'])
+        with self.assertRaises(ValueError):
+            stripe.apply(dict(doc, revision=2, pack_points=3000))
+        self.assertEqual(1800, stripe.state('app')['message_allowance'])
+
     def test_repeat_and_old_projection_cannot_reset_entitlements(self):
         self.assertTrue(stripe.apply(self.value)['applied'])
         self.assertTrue(stripe.apply(self.value)['applied'])
@@ -130,6 +144,31 @@ class StripeEntitlementTest(unittest.TestCase):
             lanying_gift_quota=types.SimpleNamespace(enabled=lambda:False))
         self.redis.hgetall=lambda key:{}
         self.assertEqual(6500.1234,fn('app')['message_count_allowance'])
+        end = self.value['period_end']
+        self.value['renewal_grace_until'] = end+7200
+        self.redis.hgetall=lambda key:{b'message_count_quota': b'6500', b'message_count_quota_buy': b'1000'}
+        with mock.patch.object(stripe.time, 'time', return_value=end+1):
+            self.assertAlmostEqual(0.1234, fn('app')['message_count_available'])
+
+    def test_renewal_grace_preserves_usage_key_and_expires_exactly(self):
+        end = self.value['period_end']
+        active = dict(self.value, renewal_grace_until=end+7200)
+        stripe.apply(active)
+        config = stripe.overlay('app', {})
+        for now, waiting, blocked in ((end-1, False, False), (end, True, False),
+                                      (end+7199, True, False), (end+7200, True, True)):
+            self.assertEqual(waiting, stripe.renewal_pending(config, now))
+            self.assertEqual(blocked, stripe.paused(config, now))
+        self.assertEqual(end, stripe.quota_period(active)['expires_epoch'])
+        keys = extract('get_message_statistic_keys')
+        self.assertEqual(keys(config, 'app')[0], keys({'stripe_billing': self.value}, 'app')[0])
+        stripe.apply(dict(self.value, revision=2))
+        self.assertTrue(stripe.paused(stripe.overlay('app', {}), end))
+        self.assertFalse(stripe.apply(active)['applied'])
+        for change in ({'status': 'paused'}, {'status': 'free'}, {'environment': 'balance'},
+                       {'renewal_grace_until': end+7201}):
+            with self.assertRaises(ValueError):
+                stripe.validate(dict(active, **change))
 
     def test_pause_and_exact_expiry_block_ai_not_other_apps(self):
         config = {'stripe_billing':self.value}
@@ -150,6 +189,18 @@ class StripeEntitlementTest(unittest.TestCase):
         self.assertIn('sub_test',key)
         self.assertTrue(key.endswith(str(self.value['period_start'])))
         self.assertEqual(4,len(scope['get_service_statistic_key_list']('app','article_count')))
+
+    def test_site_access_stops_at_grace_deadline_even_without_another_callback(self):
+        end = self.value['period_end']
+        stripe.apply(dict(self.value, renewal_grace_until=end+7200))
+        self.redis.hget = lambda key, site: 'app'
+        grow = types.SimpleNamespace(get_site=lambda *args: {'site_id': 'site'},
+            app_custom_domains=lambda app: [{'site_id': 'site', 'domain_name': 'brand.test'}])
+        with mock.patch.dict(sys.modules, {'lanying_grow_ai': grow}):
+            for now, allowed in ((end, True), (end+7199, True), (end+7200, False)):
+                with mock.patch.object(stripe.time, 'time', return_value=now):
+                    self.assertEqual(allowed, stripe.site_access('site', 'brand.test')['allowed'])
+                    self.assertEqual('normal' if allowed else 'stopped', stripe.hosting('app', None)['status'])
 
     def test_site_access_pause_and_infrastructure_failure_policy(self):
         stripe.apply(dict(self.value, status='paused'))

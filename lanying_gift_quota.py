@@ -131,7 +131,7 @@ def grant_purchase(business_id, app_id, points, expires_epoch, source, now=None)
         if row is None:
             if expires_epoch <= now:
                 raise PurchaseExpired('purchase expired')
-            if expires_epoch > now + 32*86400:
+            if expires_epoch != NO_EXPIRY_EPOCH and expires_epoch > now + 32*86400:
                 raise ValueError('invalid purchase expiry')
             _ignore(conn, grants, dict(business_id=business_id, app_id=app_id, points=points,
                 remaining=points, granted_epoch=now, expires_epoch=expires_epoch, credit_source=source))
@@ -224,7 +224,8 @@ def settle(payload, redis=None):
         if not inserted:
             return dict(gift_used=float(row['gift_used']), purchase_used=float(row['purchase_used']), applied=row['applied'])
         now = int(payload['occurred_epoch'])
-        rows = conn.execute(select(grants).where(grants.c.app_id == payload['app_id'],
+        # Preserve the admission policy on retries, including an overrun on the last call.
+        rows = [] if payload.get('period_only') else conn.execute(select(grants).where(grants.c.app_id == payload['app_id'],
             grants.c.credit_source.in_((list(GIFT_SOURCES) if gift_enabled() else [])
                                      + (['manual', 'auto'] if purchases_enabled() else [])),
             grants.c.granted_epoch <= now, grants.c.expires_epoch > now,

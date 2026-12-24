@@ -35,7 +35,7 @@ def auto_recharge(app_id, config):
     stripe = lanying_stripe_credits.preference(app_id)
     if stripe is not None:
         return bool(stripe['auto_recharge'])
-    if config.get('stripe_billing'):
+    if config.get('stripe_billing') and config['stripe_billing'].get('environment') != 'balance':
         return False
     raw = preference(app_id)
     if raw in ('true', 'false'):

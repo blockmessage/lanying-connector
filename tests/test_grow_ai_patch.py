@@ -141,6 +141,22 @@ def book_sync_redis(stored):
 
 
 class GrowAIPatchTest(unittest.TestCase):
+    def test_paid_limits_and_schedules_after_downgrade(self):
+        grow = load_grow_ai()
+        for product, sites, loops, interval in [(9853,1,5,86400),(9854,3,20,3600),(9855,10,50,0)]:
+            with mock.patch.object(grow, 'get_service_status', return_value={'product_id':product, 'status':'normal'}), \
+                    mock.patch.object(grow, 'get_site_count', return_value=sites) as count, \
+                    mock.patch.object(grow, 'get_task_id_list', return_value=list(range(loops+1))):
+                self.assertEqual('error', grow.check_site_num_limit('app')['result'])
+                count.return_value = sites-1
+                self.assertEqual('ok', grow.check_site_num_limit('app')['result'])
+                task = {'cycle_type':'cycle', 'cycle_interval':max(interval,60)}
+                self.assertIsNone(grow.loop_violation('app',task,loops-1))
+                self.assertTrue(grow.loop_violation('app',task,loops))
+                if interval:
+                    task['cycle_interval'] -= 1
+                    self.assertTrue(grow.loop_violation('app',task,0))
+
     def test_new_free_plan_caps_site_and_loop_creation(self):
         grow = load_grow_ai()
         setting = types.SimpleNamespace(app_id='app', cycle_type='cycle', cycle_interval=86400)

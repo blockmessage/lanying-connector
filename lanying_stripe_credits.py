@@ -1,12 +1,10 @@
 """Stripe credit consent and grants; no prices, card calls, or renewal scheduler."""
-import calendar
 import logging
 import os
 import requests
 import lanying_redis
 import re
 import time
-from datetime import datetime, timezone
 from sqlalchemy import BigInteger, Boolean, Column, MetaData, String, Table, select, update
 import lanying_gift_quota as quota
 import lanying_agent_tools_storage
@@ -51,9 +49,7 @@ def grant(business_id, app_id, points, source, now=None):
             or not app_id or source not in ('manual', 'auto') or points <= 0 or points != int(points)):
         raise ValueError('invalid Stripe credit grant')
     now = int(time.time()) if now is None else int(now)
-    start = datetime.fromtimestamp(now, timezone.utc)
-    year, month = (start.year+1, 1) if start.month == 12 else (start.year, start.month+1)
-    expiry = int(start.replace(year=year, month=month, day=min(start.day, calendar.monthrange(year, month)[1])).timestamp())
+    expiry = quota.NO_EXPIRY_EPOCH
     with quota.engine().begin() as conn:
         quota._ignore(conn, quota.grants, dict(business_id=business_id, app_id=app_id, points=points,
             remaining=points, granted_epoch=now, expires_epoch=expiry, credit_source=source))

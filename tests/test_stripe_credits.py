@@ -1,4 +1,5 @@
 import ast
+import uuid
 from pathlib import Path
 from flask import Flask,request
 import unittest
@@ -21,12 +22,17 @@ class StripeCreditTest(unittest.TestCase):
             patch.start();self.addCleanup(patch.stop)
         self.addCleanup(self.db.dispose)
     def epoch(self,value): return int(datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp())
-    def test_calendar_month_clamps_and_retry_does_not_extend(self):
-        for index,start,end in [(1,'2028-01-31T12:34:56','2028-02-29T12:34:56'),(2,'2027-01-31T12:34:56','2027-02-28T12:34:56'),(3,'2027-12-15T12:34:56','2028-01-15T12:34:56')]:
-            identity='seenical-stripe-credit:'+str(index)*32
-            result=stripe.grant(identity,'app',1000,'manual',self.epoch(start))
-            self.assertEqual(self.epoch(end),result['expires_epoch'])
-            self.assertEqual(result,stripe.grant(identity,'app',1000,'manual',self.epoch(start)+86400*40))
+    def test_permanent_and_idempotent_purchases(self):
+        now=self.epoch('2028-01-31T12:34:56')
+        later=now+400*86400
+        identity='seenical-stripe-credit:'+'a'*32
+        result=stripe.grant(identity,'app',1000,'manual',now)
+        self.assertEqual(quota.NO_EXPIRY_EPOCH,result['expires_epoch'])
+        self.assertEqual(result,stripe.grant(identity,'app',1000,'manual',later))
+        for _ in range(2):
+            quota.grant_purchase('seenical-message-credit:'+'f'*32,'app',1000,quota.NO_EXPIRY_EPOCH,'manual',now)
+        self.assertEqual(2000,quota.status('app',later,purchased=True)['remaining'])
+        self.assertIsNone(quota.status('app',later,purchased=True)['expires_epoch'])
     def test_identity_mismatch_and_negative_rejected(self):
         identity='seenical-stripe-credit:'+'a'*32
         stripe.grant(identity,'app',1000,'auto')
@@ -40,7 +46,7 @@ class StripeCreditTest(unittest.TestCase):
         self.assertTrue(messages.auto_recharge('app',{'product_id':7001}))
         with self.assertRaises(ValueError):stripe.set_preference('app','live',4,True)
         with self.assertRaises(ValueError):stripe.set_preference('app','test',3,False)
-    def test_calendar_credits_keep_existing_consumption_order(self):
+    def test_permanent_credits_keep_existing_consumption_order(self):
         now=self.epoch('2027-01-31T00:00:00');redis=FakeRedis()
         quota.grant('seenical-invitation:1','app',10,now)
         stripe.grant('seenical-stripe-credit:'+'b'*32,'app',1000,'manual',now)
@@ -48,6 +54,35 @@ class StripeCreditTest(unittest.TestCase):
         self.assertEqual(10,result['gift_used']);self.assertEqual(20,result['purchase_used'])
         self.assertEqual(980,quota.status('app',now+1,purchased=True)['remaining'])
         self.assertEqual(0,quota.status('other',now+1,purchased=True)['remaining'])
+
+    def test_grace_never_spends_permanent_points_or_triggers_auto_purchase(self):
+        import time
+        now = int(time.time())
+        tree = ast.parse(Path('services/openai_service.py').read_text())
+        names = {'_has_message_quota_remaining', '_record_quota_statistics'}
+        nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        notify = mock.Mock()
+        ns = dict(lanying_gift_quota=quota, lanying_message_credits=messages, notify_butler=notify,
+                  time=time, uuid=uuid, get_message_statistic_keys=lambda *args: ['old'])
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), 'admission', 'exec'), ns)
+        stripe.set_preference('app', 'test', 1, True)
+        stripe.grant('seenical-stripe-credit:'+'c'*32, 'app', 1000, 'manual', now-10)
+        redis = FakeRedis()
+        config = dict(_quota_app_id='app', message_per_month=800, stripe_billing={
+            'status': 'active', 'period_end': now-10, 'renewal_grace_until': now+7190})
+        admit = ns['_has_message_quota_remaining']
+        self.assertTrue(admit(redis, 'old', config, 799, 1000))
+        self.assertFalse(admit(redis, 'old', config, 800, 1000))
+        self.assertFalse(admit(redis, 'old', config, 800, 0))
+        redis.hincrby('old', 'message_count_quota', 799)
+        response = {}
+        with mock.patch.object(quota, 'enabled', return_value=True):
+            record = ns['_record_quota_statistics']
+            self.assertTrue(record(redis, 'app', config, 5, 'share', response=response))
+            self.assertFalse(record(redis, 'app', config, 5, 'share', response=response))
+        self.assertEqual(1000, quota.status('app', now, purchased=True)['remaining'])
+        self.assertEqual(804, redis.hincrby('old', 'message_count_quota', 0))
+        notify.assert_not_called()
 
     def test_admission_uses_stripe_consent_and_never_legacy_payg_buffer(self):
         tree=ast.parse(Path('services/openai_service.py').read_text())
@@ -78,6 +113,12 @@ class StripeCreditTest(unittest.TestCase):
         with mock.patch.object(quota,'purchases_enabled',return_value=False):
             result=app.test_client().post('/credits/state',json={'app_id':'app'},headers={'access-token':'test'})
         self.assertEqual(200,result.status_code);self.assertFalse(result.json['data']['purchase_enabled'])
+        import time
+        end = int(time.time())-10
+        config.get_lanying_connector.return_value.update(stripe_billing={
+            'status':'active','period_end':end,'renewal_grace_until':end+7200})
+        result=app.test_client().post('/credits/state',json={'app_id':'app'},headers={'access-token':'test'})
+        self.assertFalse(result.json['data']['purchase_enabled'])
 
     def test_operator_inspection_is_app_scoped_and_never_restores_consumed_points(self):
         identity='seenical-stripe-credit:'+'d'*32
@@ -171,7 +212,7 @@ class StripeNotificationTest(unittest.TestCase):
         with mock.patch.object(lanying_stripe_entitlements, 'paused', return_value=False):
             for status in ('processing', 'unknown', 'payment_required'):
                 expected = stripe.purchase_error(status)
-                def exhausted(redis, key, call_config, *args):
+                def exhausted(redis, key, call_config, *args, **kwargs):
                     call_config['_credit_purchase_error'] = expected
                     return False
                 ns['_has_message_quota_remaining'] = exhausted

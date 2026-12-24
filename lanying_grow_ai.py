@@ -212,6 +212,8 @@ def handle_schedule(schedule_info):
         if task_info:
             schedule = task_info['schedule']
             if schedule == 'on':
+                if loop_violation(app_id, task_info, task_id):
+                    return
                 run_task(app_id, task_id, adopt_seenical=task_info.get('schedule_template') == 'seenical')
             else:
                 logging.info(f"not run task for no schedule: app_id:{app_id}, task_id:{task_id}")
@@ -236,9 +238,10 @@ def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seen
         return {'result': 'error', 'message': 'task_id not exist'}
     if schedule not in ['on', 'off']:
         return {'result': 'error', 'message': 'schedule has an invalid value'}
-    if (schedule == 'on' and check_free_loop_interval(task_info.get('cycle_type'), task_info.get('cycle_interval', 0))
-            and uses_seenical_free_hosting_v4(app_id)):
-        return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
+    if schedule == 'on':
+        error = loop_violation(app_id, task_info, task_id)
+        if error:
+            return {'result': 'error', 'message': error}
     current_revision = int(task_info.get('revision', 0) or 0)
     conflict = {'result': 'error', 'message': 'Loop changed before resume. Reload and try again.'}
     if schedule == 'on' and expected_revision is not None and expected_revision != current_revision:
@@ -464,19 +467,40 @@ class FreeLoopLimitExceeded(ValueError):
     pass
 
 
-def check_free_loop_interval(cycle_type, cycle_interval):
-    return cycle_type == 'cycle' and int(cycle_interval) < FREE_LOOP_INTERVAL_SECONDS
+# Hosting IDs are unique to v4. A legacy product keeps its original limits.
+# (sites, Loops, minimum scheduled interval in seconds)
+PLAN_LIMITS = {9852: (1, 1, FREE_LOOP_INTERVAL_SECONDS), 9853: (1, 5, 86400),
+               9854: (3, 20, 3600), 9855: (10, 50, 0)}
+
+
+def plan_limits(app_id):
+    status = get_service_status(app_id) or {}
+    return PLAN_LIMITS.get(status.get('product_id'))
+
+
+def loop_violation(app_id, task, task_id=None):
+    limits = plan_limits(app_id)
+    if not limits:
+        return None
+    _, maximum, interval = limits
+    if task.get('cycle_type') == 'cycle' and int(task.get('cycle_interval', 0)) < interval:
+        return FREE_LOOP_INTERVAL if maximum == 1 else 'Loop frequency exceeds your plan.'
+    if task_id is not None and task_id not in get_task_id_list(app_id)[:maximum]:
+        return FREE_LOOP_LIMIT if maximum == 1 else 'Loop count exceeds your plan.'
+    return None
 
 
 def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
-    free_plan = uses_seenical_free_hosting_v4(app_id)
-    if free_plan:
-        if check_free_loop_interval(task_setting.cycle_type, task_setting.cycle_interval):
-            return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
-        if get_task_id_list(app_id):
-            return {'result': 'error', 'message': FREE_LOOP_LIMIT}
+    limits = plan_limits(app_id)
+    if limits:
+        _, maximum, interval = limits
+        limit_error = FREE_LOOP_LIMIT if maximum == 1 else 'Loop count exceeds your plan.'
+        if task_setting.cycle_type == 'cycle' and int(task_setting.cycle_interval) < interval:
+            return {'result': 'error', 'message': FREE_LOOP_INTERVAL if maximum == 1 else 'Loop frequency exceeds your plan.'}
+        if len(get_task_id_list(app_id)) >= maximum:
+            return {'result': 'error', 'message': limit_error}
     if task_setting.loop_model is not None and not valid_loop_model(app_id, task_setting.loop_model):
         return {'result': 'error', 'message': 'Invalid LOOP model'}
     result = validate_task_chatbot(app_id, task_setting, loop_model=task_setting.loop_model,
@@ -513,9 +537,9 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
         # MySQL references. A failed write must not pin invisible inputs.
         task_list_key = get_task_list_key(app_id)
         with redis.pipeline(transaction=True) as pipe:
-            if free_plan:
+            if limits:
                 pipe.watch(task_list_key)
-                if pipe.llen(task_list_key):
+                if pipe.llen(task_list_key) >= maximum:
                     raise FreeLoopLimitExceeded(FREE_LOOP_LIMIT)
                 pipe.multi()
             pipe.hmset(get_task_key(app_id, task_id), fields)
@@ -530,15 +554,15 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
                                          persist_owner=persist_plan)
             except materials.MaterialError as exc:
                 return {'result': 'error', 'message': str(exc)}
-        elif free_plan:
+        elif limits:
             persist_plan()
         else:
             redis.hmset(get_task_key(app_id, task_id), fields)
             redis.rpush(get_task_list_key(app_id), task_id)
     except FreeLoopLimitExceeded:
-        return {'result': 'error', 'message': FREE_LOOP_LIMIT}
+        return {'result': 'error', 'message': limit_error}
     except WatchError:
-        if not free_plan:
+        if not limits:
             raise
         return {'result': 'error', 'message': TASK_WRITE_BUSY}
     task_info = get_task(app_id, task_id)
@@ -590,9 +614,9 @@ def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=Fal
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
-    if (check_free_loop_interval(task_setting.cycle_type, task_setting.cycle_interval)
-            and uses_seenical_free_hosting_v4(app_id)):
-        return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
+    error = loop_violation(app_id, vars(task_setting))
+    if error:
+        return {'result': 'error', 'message': error}
     result = _validate_loop_agent_update(app_id, task_id, task_info, task_setting, adopt_seenical)
     if result['result'] == 'error':
         return result
@@ -919,10 +943,10 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     if int(merged.get('word_count_max', 0)) < int(merged.get('word_count_min', 0)):
         return {'result': 'error', 'message': 'word_count_max must be greater than or equal to word_count_min'}
     task_setting = _task_setting_from_info(app_id, merged)
-    if ({'cycle_type', 'cycle_interval'} & normalized.keys()
-            and check_free_loop_interval(task_setting.cycle_type, task_setting.cycle_interval)
-            and uses_seenical_free_hosting_v4(app_id)):
-        return {'result': 'error', 'message': FREE_LOOP_INTERVAL}
+    if {'cycle_type', 'cycle_interval'} & normalized.keys():
+        error = loop_violation(app_id, merged)
+        if error:
+            return {'result': 'error', 'message': error}
     if adopt_seenical:
         error = prepare_seenical_loop_language(task_setting, task_info)
         if error:
@@ -5525,11 +5549,11 @@ def check_deploy(deploy_code, release_size):
     new_website_storage = total_website_storage - old_website_storage + release_size
     new_website_storage_mb = new_website_storage / 1024 / 1024
     logging.info(f"check_deploy calc website_storage | old_website_storage:{old_website_storage}, total_website_storage:{total_website_storage}, new_website_storage_mb:{new_website_storage_mb}")
-    # Free hosting permits reaching the quota exactly and reducing existing usage.
+    # Seenical hosting permits reaching the quota exactly and reducing existing usage.
     # Never force a customer to delete their site just to publish a smaller release.
-    free_release_fits = product_id in (9851, 9852) and (
+    release_fits = product_id in (9851, 9852, 9853, 9854, 9855) and (
         new_website_storage_mb <= website_storage_limit or new_website_storage <= total_website_storage)
-    if new_website_storage_mb >= website_storage_limit and not free_release_fits:
+    if new_website_storage_mb >= website_storage_limit and not release_fits:
         record_deployment_result(code_info, 'failed', failure_reason='website storage limit reached')
         return {'result': 'error', 'message': f'website storage limit reached : {new_website_storage_mb}/{website_storage_limit}'}
     else:
@@ -5819,7 +5843,7 @@ def create_site(site_setting: SiteSetting, site_template='growai'):
     seenical_hosted = site_template == 'seenical' and site_setting.github_hosting == 'on'
     if seenical_hosted and site_setting.language not in site_languages.LANGUAGES:
         return {'result': 'error', 'message': 'Unsupported site language.'}
-    quota_keys = (get_site_list_key(app_id),) if uses_seenical_free_hosting_v4(app_id) else ()
+    quota_keys = (get_site_list_key(app_id),) if plan_limits(app_id) else ()
     if seenical_hosted:
         fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         retry_key = f'lanying_connector:grow_ai:site_create:{app_id}:{fingerprint}'
@@ -5944,11 +5968,12 @@ def uses_seenical_free_hosting_v4(app_id):
 
 def check_site_num_limit(app_id):
     count = get_site_count(app_id)
-    limit = 1 if uses_seenical_free_hosting_v4(app_id) else 5
+    limits = plan_limits(app_id)
+    limit = limits[0] if limits else 5
     if limit == 5 and app_id == 'ddabwkppllo':
         return {'result': "ok"}
     if count >= limit:
-        message = 'The free plan supports one site.' if limit == 1 else 'site count limit exceeded'
+        message = 'The free plan supports one site.' if limits == PLAN_LIMITS[9852] else 'site count limit exceeded'
         return {'result': 'error', 'message': message}
     return {'result': "ok"}
 

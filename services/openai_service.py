@@ -4154,6 +4154,7 @@ def add_quota(redis, key, field, quota):
             return redis.hincrby(key, field, 0)
 
 def _record_quota_statistics(redis, app_id, config, quota, api_key_type, counters=None, response=None, origin=None, include_capsules=False):
+    import lanying_stripe_entitlements
     # Validate before any counters change, including the legacy Redis-only path.
     # Keep the original value so existing rounding and accounting stay unchanged.
     lanying_gift_quota.amount(quota)
@@ -4176,6 +4177,8 @@ def _record_quota_statistics(redis, app_id, config, quota, api_key_type, counter
                        'counters': counters or {}, 'origin': origin,
                        'package_allowance': config.get('message_per_month', 0) + redis.hincrby(keys[0], 'message_count_quota_buy', 0),
                        'occurred_epoch': int(time.time())}
+            if lanying_stripe_entitlements.renewal_pending(config, payload['occurred_epoch']):
+                payload['period_only'] = True
             if include_capsules:
                 payload['capsule_statistics'] = _capsule_statistics_snapshot(
                     config, app_id, config.get('product_id', 0), api_key_type, payload['occurred_epoch'])
@@ -4192,6 +4195,8 @@ def _record_quota_statistics(redis, app_id, config, quota, api_key_type, counter
                 add_quota(redis, key, origin, quota)
             add_quota(redis, key, 'message_count_quota_share' if api_key_type == 'share' else 'message_count_quota_self', quota)
             add_quota(redis, key, 'message_count_quota', quota)
+    if lanying_stripe_entitlements.renewal_pending(config):
+        return True
     # Existing purchase callback must see discounted, not gross, usage.
     total = lanying_gift_quota.billable_used(keys[0], _gross_quota(redis, keys[0]), redis)
     legacy_due = total > 100 and (total+99)//100 != (total-quota+99)//100
@@ -4217,6 +4222,9 @@ def _gift_allowance(app_id, key, gross, redis):
             (lanying_gift_quota.status(app_id)['remaining'] or 0) + lanying_message_credits.remaining(app_id))
 
 def _has_message_quota_remaining(redis, key, config, used, gift_remaining, *, before_auto_recharge=None):
+    import lanying_stripe_entitlements
+    if lanying_stripe_entitlements.renewal_pending(config):
+        return used < config.get('message_per_month', 0)
     # A positive balance permits this call even if its actual cost is larger.
     # Credits never become negative; uncovered usage stays in the normal ledger.
     purchased = redis.hincrby(key, 'message_count_quota_buy', 0)
@@ -4487,7 +4495,11 @@ def get_message_limit_state(app_id):
                 ret['purchased_credit_expires_epoch'] = purchased['expires_epoch']
                 ret['message_count_quota_buy'] = ret.get('message_count_quota_buy', 0) + int(purchased['remaining'] or 0)
             if config.get('stripe_billing'):
+                import lanying_stripe_entitlements
                 ret['message_count_allowance'] = config.get('message_per_month', 0)
+                if lanying_stripe_entitlements.renewal_pending(config):
+                    ret['message_count_available'] = 0 if lanying_stripe_entitlements.paused(config) else max(
+                        0, ret['message_count_allowance'] - ret.get('message_count_quota', 0))
             ret['quota_period'] = get_message_quota_period(config)
             return ret
     return {}

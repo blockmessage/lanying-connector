@@ -467,8 +467,11 @@ def stripe_credits(operation):
             result['available'] = (max(0, config.get('message_per_month', 0)
                 + result.get('message_count_quota_buy', 0) - int(purchased)
                 - result.get('message_count_quota', 0)) + (result.get('gift_quota_remaining') or 0) + purchased)
+            if 'message_count_available' in result:
+                result['available'] = result['message_count_available']
             result['purchase_enabled'] = (lanying_gift_quota.purchases_enabled() and bool(config.get('product_id'))
-                and config.get('enabled', True) and not lanying_stripe_entitlements.paused(config))
+                and config.get('enabled', True) and not lanying_stripe_entitlements.paused(config)
+                and not lanying_stripe_entitlements.renewal_pending(config))
         else:
             return {'code': 400, 'message': 'invalid request'}, 400
         return {'code': 200, 'data': result}
