@@ -145,6 +145,35 @@ class GrowAIPatchTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_loop_model_is_optional_and_saved_as_an_app_scoped_pair(self):
+        grow = self.module
+        choice = {'vendor': 'custom', 'model': 'writer'}
+        catalog = [dict(choice, type='chat')]
+        vendor = types.SimpleNamespace(list_models=mock.Mock(return_value=catalog))
+        current = task()
+        self.assertNotIn('loop_model', grow._task_setting_from_info('app', current).to_hmset_fields())
+        redis = FakeRedis(4)
+        with mock.patch.dict(sys.modules, {'lanying_vendor': vendor}), \
+                mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow, 'validate_task_chatbot', return_value={'result': 'ok'}), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis):
+            result = grow.patch_task('app', 'task', {'loop_model': choice}, expected_plan_revision=4)
+            self.assertEqual('ok', result['result'])
+            vendor.list_models.assert_called_once_with('app')
+            self.assertEqual(choice, json.loads(redis.hmset_calls[0][1]['loop_model']))
+            current.update(loop_model=choice, revision=5)
+            self.assertEqual(grow.PUBLICATION_CONFLICT, grow.patch_task(
+                'app', 'task', {'loop_model': {}}, expected_plan_revision=4)['message'])
+            self.assertEqual('ok', grow.patch_task('app', 'task', {'loop_model': {}}, expected_plan_revision=5)['result'])
+            self.assertEqual({}, json.loads(redis.hmset_calls[1][1]['loop_model']))
+            self.assertNotIn('schedule', redis.hmset_calls[1][1])
+            for bad in [dict(choice, api_key='unexpected'), dict(choice, vendor='other'), {'model': 'writer'}]:
+                self.assertEqual('error', grow.patch_task('app', 'task', {'loop_model': bad})['result'])
+            for item in [dict(choice, type='image'), dict(choice, type='chat', hidden=True)]:
+                catalog[:] = [item]
+                self.assertFalse(grow.valid_loop_model('app', choice))
+            self.assertEqual(2, len(redis.hmset_calls))
+
     def test_conversation_language_is_optional_and_independent_of_batch_language(self):
         grow = self.module
         settings = task()
@@ -2790,6 +2819,21 @@ class GrowAIPatchTest(unittest.TestCase):
                     chatbot_id="bot", site_id_list=site_ids))
                 self.assertEqual(result, {"result": "ok"})
                 sites.assert_not_called()
+
+    def test_openclaw_loop_requires_following_agent(self):
+        grow = self.module
+        model = {'vendor': 'custom', 'model': 'writer'}
+        current = dict(task(), loop_model=model)
+        redis = FakeRedis(4)
+        with mock.patch.object(grow.lanying_chatbot, 'get_chatbot', create=True, return_value={'openclaw_id': 'node'}), \
+                mock.patch.object(grow, 'get_task', return_value=current), \
+                mock.patch.object(grow, 'valid_loop_model', return_value=True), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis):
+            setting = grow._task_setting_from_info('app', current)
+            self.assertIn('OpenClaw', grow.create_task(setting)['message'])
+            self.assertIn('OpenClaw', grow.patch_task('app', 'task', {'loop_model': model})['message'])
+            self.assertEqual('ok', grow.patch_task('app', 'task', {'loop_model': {}})['result'])
+            self.assertEqual('{}', redis.hmset_calls[0][1]['loop_model'])
 
     def test_task_binding_still_rejects_missing_chatbot(self):
         with mock.patch.object(self.module.lanying_chatbot, "get_chatbot", create=True, return_value=None):

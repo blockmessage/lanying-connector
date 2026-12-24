@@ -795,6 +795,14 @@ class AgentToolsTest(unittest.TestCase):
             self.assertEqual("ok", created["result"])
             self.assertEqual(args, created["data"]["arguments"])
             self.assertEqual("pending", created["data"]["status"])
+            self.assertNotIn("loop_model", created["data"]["preview"])
+            model = {"vendor": "alpha", "model": "writer"}
+            config["chatbot"] = {"preset": dict(model, messages=["private"])}
+            card = request("seenical.plan.create", args)["data"]
+            config["chatbot"]["preset"]["model"] = "other"
+            self.assertEqual(model, self.module.public_request(card)["preview"]["loop_model"])
+            config["chatbot"]["openclaw_id"] = "node"
+            self.assertNotIn("loop_model", request("seenical.plan.create", args)["data"]["preview"])
             config["seenical_verified_workspace_context"] = {"content_language": "ja"}
             for extra, expected in (({}, "ja"), ({"article_language": "auto"}, "ja"), ({"article_language": "en"}, "en")):
                 created = request("seenical.plan.create", dict(args, **extra))
@@ -809,8 +817,10 @@ class AgentToolsTest(unittest.TestCase):
         grow = self.module.lanying_grow_ai
         with mock.patch.object(grow, "TaskSetting", create=True) as setting, \
                 mock.patch.object(grow, "create_task", create=True):
+            model = {"vendor": "alpha", "model": "writer"}
             self.module._plan_create("app", {"name": "English wiki", "article_language": "en"},
-                                     {"workspace_context": {"content_language": "zh-hans"}})
+                                     {"workspace_context": {"content_language": "zh-hans"}, "preview": {"loop_model": model}})
+            self.assertEqual(model, setting.call_args.kwargs["loop_model"])
             self.assertEqual("zh-hans", setting.call_args.kwargs["conversation_language"])
             self.assertEqual("en", setting.call_args.kwargs["article_language"])
 

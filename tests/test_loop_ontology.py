@@ -355,6 +355,48 @@ class LoopOntologyTest(unittest.TestCase):
             grow.run_task.assert_not_called()
             grow.enqueue_task_run_publication.assert_not_called()
 
+    def test_unavailable_text_model_releases_title_and_only_pauses_recurring_runs(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.plan['loop_model'] = {'vendor': 'custom', 'model': 'writer'}
+        self.snapshot['loop_model'] = self.plan['loop_model']
+        self.pipe.hget.return_value = self.plan['revision']
+        for cycle in ('cycle', 'none'):
+            self.plan['cycle_type'] = self.run['cycle_type'] = cycle
+            for code in ('model_not_support', 'invalid_vendor_auth'):
+                self.mock_generation('unused')
+                grow.request_to_ai = Mock(return_value={'result': 'error', 'message': code})
+                self.pipe.hmset.reset_mock()
+                self.redis.hdel.reset_mock()
+                result = grow.do_run_task('app', 'run', True)
+                self.assertFalse(result['retry'])
+                self.assertIn('LOOP model unavailable', result['message'])
+                self.redis.hdel.assert_called_once_with(grow.article_title_used_key('app', 'task', 'en'), 'Team')
+                self.assertFalse(any('failed_times' in call.args[0] for call in self.redis.hincrby.call_args_list))
+                if cycle == 'cycle':
+                    self.assertEqual('off', self.pipe.hmset.call_args.args[1]['schedule'])
+                else:
+                    self.pipe.hmset.assert_not_called()
+                grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_old_batch_cannot_pause_a_plan_after_model_change(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.run['cycle_type'] = self.plan['cycle_type'] = 'cycle'
+        self.pipe.hget.return_value = self.plan['revision']
+        a = {'vendor': 'alpha', 'model': 'writer'}
+        b = {'vendor': 'beta', 'model': 'writer'}
+        for snapshot, current in (({'loop_model': a}, b), ({}, b), ({'loop_model': a}, {})):
+            self.snapshot = snapshot
+            self.plan['loop_model'] = current
+            self.mock_generation('content_filter')
+            self.assertFalse(grow.do_run_task('app', 'run', True)['retry'])
+            self.pipe.hmset.assert_not_called()
+        self.snapshot = {}
+        self.mock_generation('content_filter')
+        grow.do_run_task('app', 'run', True)
+        self.assertEqual('off', self.pipe.hmset.call_args.args[1]['schedule'])
+
     def test_incomplete_old_run_does_not_pause_an_edited_schedule(self):
         grow = self.grow
         self.prepare_incomplete_run()
@@ -371,6 +413,22 @@ class LoopOntologyTest(unittest.TestCase):
             self.assertFalse(result['retry'])
             self.pipe.hmset.assert_not_called()
             grow.enqueue_task_run_publication.assert_not_called()
+
+    def test_temporary_model_failure_keeps_title_for_retry(self):
+        grow = self.grow
+        self.prepare_incomplete_run()
+        self.plan['cycle_type'] = self.run['cycle_type'] = 'cycle'
+        self.mock_generation('unused')
+        for reason in ('tool_model_request_failed', 'fail_to_get_access_token'):
+            with self.subTest(reason=reason):
+                self.redis.hdel.reset_mock()
+                grow.request_to_ai = Mock(return_value={'result': 'error', 'message': reason})
+                result = grow.do_run_task_internal('app', 'run', True)
+                self.assertTrue(result['retry'])
+                self.redis.hdel.assert_called_once_with(grow.article_title_used_key('app', 'task', 'en'), 'Team')
+                self.assertFalse(any('failed_times' in call.args[0] for call in self.redis.hincrby.call_args_list))
+                self.pipe.hmset.assert_not_called()
+                grow.enqueue_task_run_publication.assert_not_called()
 
     def test_empty_cycle_releases_title_without_pausing(self):
         grow = self.grow

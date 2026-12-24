@@ -20,6 +20,33 @@ def apply_openai_chat_model(preset, model):
     return preset
 
 
+def loop_model_http_error(prepare_info, response):
+    """Keep a definite model failure across retries without forwarding the provider body."""
+    if not prepare_info.get('loop_generation'):
+        return None
+    status = getattr(response, 'status_code', None)
+    if status == 401:
+        code = 'invalid_vendor_auth'
+    elif status in (400, 403, 404):
+        try:
+            body = response.json()
+        except ValueError:
+            return None
+        error = body.get('error') if isinstance(body, dict) else None
+        provider_code = error.get('code') if isinstance(error, dict) else None
+        if provider_code == 'invalid_api_key':
+            code = 'invalid_vendor_auth'
+        elif provider_code == 'model_not_found':
+            code = 'model_not_support'
+        else:
+            return None
+    else:
+        return None
+    # The IM reply sender also needs a non-empty message after a tool call.
+    return {'result': 'error', 'status_code': status, 'code': code, 'msg': 'bad_status_code',
+            'reason': 'bad_status_code'}
+
+
 def chat_timeout_options(prepare_info):
     timeout = (prepare_info.get('auth_info') or {}).get('request_timeout_seconds')
     return {'timeout': timeout} if timeout else {}

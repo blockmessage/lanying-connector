@@ -1536,6 +1536,18 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
         chatbot = config.get('chatbot')
         if chatbot:
             preset = chatbot['preset']
+            if msg.get('ext'):
+                import lanying_seenical_materials as materials
+                run_id = materials.message_ext(msg).get('seenical_task_run_id')
+                if run_id:
+                    # Only the server-side batch snapshot may select a LOOP model.
+                    _, snapshot = materials.verified_run_inputs(msg, chatbot, run_id)
+                    choice = snapshot.get('loop_model')
+                    if choice:
+                        # A node can be attached after the batch was queued. It cannot honor a pinned model.
+                        if is_openclaw_redirect:
+                            return {'result': 'error', 'code': 'model_not_support', 'msg': 'OpenClaw LOOP must follow Agent'}
+                        preset = dict(copy.deepcopy(preset), vendor=choice['vendor'], model=choice['model'])
     checkres = check_message_per_month_per_user(msg, config)
     if checkres['result'] == 'error':
         return checkres
@@ -1782,6 +1794,14 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
     if stream_failed:
         notice = '回复生成中断，请重试。'
         response.update(result='error', reason='stream_error', code='stream_error', msg=notice)
+    if (response.get('result') == 'error' and prepare_info.get('loop_generation')
+            and not (response.get('msg') or response.get('message')) and 'msg_list' not in response):
+        # A raw provider error after a tool call has no IM message. Never forward its body.
+        status = response.get('status_code')
+        notice = 'Model request failed after tool call'
+        if isinstance(status, int):
+            notice += f' (HTTP {status})'
+        response = {'result': 'error', 'code': 'tool_model_request_failed', 'msg': notice}
     if response.get('result') == 'error' and stream_msg_id > 0:
         failure = normalize_chat_handler_result(response)
         notice = '\n'.join(filter(None, failure.replies)) or failure.error_message or '回复生成中断，请重试。'
@@ -2366,6 +2386,9 @@ def handle_chat_message_with_config(config, model_config, vendor, msg, preset, l
         if redirect_result == '':
             config['defer_debug_finish_to_openclaw'] = True
         return redirect_result
+    # retrieval_scope already verified this run. Tool continuations reuse prepare_info.
+    if run_ext.get('seenical_task_run_id'):
+        prepare_info = dict(prepare_info, loop_generation=True)
     model_response = invoke_chat_model(
         app_id, config, vendor, prepare_info, model_config, prompt)
     if model_response.error:

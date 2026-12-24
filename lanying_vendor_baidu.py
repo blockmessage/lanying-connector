@@ -219,7 +219,11 @@ def prepare_chat(auth_info, preset):
         'secret_key': auth_info['secret_key']
     }
 
-def get_access_token(api_key, secret_key, **request_options):
+class _InvalidBaiduClient(Exception):
+    """OAuth rejected the credentials, distinct from cache and transport failures."""
+
+
+def get_access_token(api_key, secret_key, *, loop_generation=False, **request_options):
     key = access_token_key(api_key, secret_key)
     redis = lanying_redis.get_redis_connection()
     access_token = lanying_redis.redis_get(redis, key)
@@ -233,17 +237,22 @@ def get_access_token(api_key, secret_key, **request_options):
     }
     try:
         response = requests.request("POST", url, headers=headers, data=payload, **request_options)
-        access_token = response.json().get("access_token")
+        rejected = loop_generation and response.status_code == 401
+        data = {} if rejected else response.json()
+        access_token = data.get("access_token")
         if access_token:
             redis.setex(key, ACCESS_TOKEN_REFRESH_TIME, access_token)
             logging.info("refresh baidu access_token: success")
-        else:
-            logging.info("refresh baidu access_token: fail")
-        return access_token
-    except Exception as e:
-        logging.exception(e)
-        logging.info("refresh baidu access_token: fail")
+            return access_token
+    except Exception as exc:
+        # The OAuth request URL contains both credentials.
+        logging.warning("refresh baidu access_token failed | error_type:%s", type(exc).__name__)
         return None
+    if rejected or (loop_generation and response.status_code in (200, 400, 403)
+                    and data.get('error') == 'invalid_client'):
+        raise _InvalidBaiduClient
+    logging.info("refresh baidu access_token: fail")
+    return None
 
 def chat_model_url(model):
     return next((config['url'] for config in model_configs()
@@ -263,7 +272,11 @@ def chat(prepare_info, preset, model_config):
     timeout = auth.get('request_timeout_seconds') or auth.get('validation_timeout_seconds')
     deadline = time.monotonic() + timeout if timeout else None
     request_options = {'timeout': timeout} if timeout else {}
-    access_token = get_access_token(api_key, secret_key, **request_options)
+    try:
+        access_token = get_access_token(
+            api_key, secret_key, loop_generation=prepare_info.get('loop_generation', False), **request_options)
+    except _InvalidBaiduClient:
+        return {'result': 'error', 'code': 'invalid_vendor_auth', 'msg': 'Baidu authentication failed'}
     if access_token is None:
         logging.info("baidu chat_completion | failed to get access_token")
         return {
@@ -287,6 +300,8 @@ def chat(prepare_info, preset, model_config):
         stream = final_preset.get("stream", False)
         if stream:
             response = requests.request("POST", url, headers=headers, json=final_preset, stream=True, **request_options)
+            if error := lanying_openai_compat.loop_model_http_error(prepare_info, response):
+                return error
             logging.info(f"baidu chat_completion finish | code={response.status_code}, stream={stream}")
             if response.status_code == 200:
                 def generator():
@@ -338,6 +353,8 @@ def chat(prepare_info, preset, model_config):
                 }
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset, **request_options)
+            if error := lanying_openai_compat.loop_model_http_error(prepare_info, response):
+                return error
             logging.info(f"baidu chat_completion finish | code={response.status_code}")
             res = response.json()
             error_code = res.get('error_code')

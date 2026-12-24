@@ -876,19 +876,25 @@ def material_api(app_id, actor, operation, data):
     return {'success': True}
 
 
-def retrieval_scope(msg, chatbot):
+def verified_run_inputs(msg, chatbot, run_id):
     import lanying_grow_ai
+    run = lanying_grow_ai.get_task_run(str(msg['appId']), str(run_id))
+    if (not run or run.get('status') not in {'wait', 'running', 'retry', 'continue'}
+            or str(run.get('user_id')) != str(msg.get('from', {}).get('uid'))
+            or str(chatbot.get('user_id')) != str(msg.get('to', {}).get('uid'))):
+        raise MaterialError('material_run_invalid')
+    snapshot = json.loads(run.get('material_input_snapshot', '{}'))
+    if str(snapshot.get('chatbot_id')) != str(chatbot.get('chatbot_id')):
+        raise MaterialError('material_run_invalid')
+    return run, snapshot
+
+
+def retrieval_scope(msg, chatbot):
     app_id = str(msg['appId'])
     run_id = message_ext(msg).get('seenical_task_run_id')
     if run_id:
-        run = lanying_grow_ai.get_task_run(app_id, str(run_id))
-        if (not run or run.get('status') not in {'wait', 'running', 'retry', 'continue'}
-                or str(run.get('user_id')) != str(msg.get('from', {}).get('uid'))
-                or str(chatbot.get('user_id')) != str(msg.get('to', {}).get('uid'))):
-            raise MaterialError('material_run_invalid')
-        snapshot = json.loads(run.get('material_input_snapshot', '{}'))
-        if str(snapshot.get('chatbot_id')) != str(chatbot.get('chatbot_id')):
-            raise MaterialError('material_run_invalid')
+        import lanying_grow_ai
+        run, snapshot = verified_run_inputs(msg, chatbot, run_id)
         ids = reference_ids(app_id, 'run', run_id)
         if ids != validate_ids(snapshot.get('reference_document_ids', [])):
             raise MaterialError('material_run_invalid')

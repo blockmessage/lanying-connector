@@ -562,6 +562,8 @@ def format_chat_request(prepare_info, preset, model_config):
 
 
 def chat_http_error(prepare_info, response):
+    if error := lanying_openai_compat.loop_model_http_error(prepare_info, response):
+        return error
     try:
         body = response.json()
     except Exception:

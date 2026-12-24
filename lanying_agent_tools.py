@@ -919,6 +919,7 @@ def _plan_create(app_id, arguments, request_info):
         article_prompt=str(arguments.get('article_prompt', '')),
         article_language=str(arguments.get('article_language', 'auto')),
         conversation_language=(request_info.get('workspace_context') or {}).get('content_language'),
+        loop_model=(request_info.get('preview') or {}).get('loop_model'),
         publish_language=arguments.get('publish_language'),
         keywords=str(arguments.get('keywords', '')),
         word_count_min=int(arguments.get('word_count_min', 800)),
@@ -1559,6 +1560,13 @@ def create_client_request(app_id, config, tool_call, function_info, arguments, c
         'created_at': int(time.time()),
         'expires_at': int(time.time()) + REQUEST_TTL_SECONDS,
     }
+    if tool_id == 'seenical.plan.create':
+        # Keep the choice seen when the card was created, even if approval comes later.
+        target_id = str(arguments.get('chatbot_id') or chatbot_id)
+        target = config.get('chatbot') if target_id == chatbot_id else lanying_chatbot.get_chatbot(app_id, target_id)
+        preset = (continuation or {}).get('preset') or (config.get('chatbot') or {}).get('preset') or {}
+        if target and not target.get('openclaw_id') and preset.get('vendor') and preset.get('model'):
+            request_info['preview']['loop_model'] = {'vendor': preset['vendor'], 'model': preset['model']}
     _store_request(request_info)
     _audit(app_id, request_id, 'created', {
         'tool_id': tool_id, 'risk': tool['risk'],

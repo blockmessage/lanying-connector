@@ -167,9 +167,9 @@ def chat(prepare_info, preset, model_config):
                     'total_tokens' : usage.total_tokens
                 }
             }
-    except APIRequestFailedError as e:
-        pass
     except Exception as e:
+        if error := lanying_openai_compat.loop_model_http_error(prepare_info, getattr(e, 'response', None)):
+            return error
         logging.error("chat adapter error | error_type:%s", type(e).__name__)
 
         return {

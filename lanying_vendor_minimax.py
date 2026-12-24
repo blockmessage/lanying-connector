@@ -100,6 +100,8 @@ def chat(prepare_info, preset, model_config):
         if stream:
             response = requests.request("POST", url, headers=headers, json=final_preset, stream=True,
                                         **lanying_openai_compat.chat_timeout_options(prepare_info))
+            if error := lanying_openai_compat.loop_model_http_error(prepare_info, response):
+                return error
             logging.info(f"minimax chat_completion finish | code={response.status_code}, stream={stream}")
             if response.status_code == 200:
                 def generator():
@@ -154,6 +156,8 @@ def chat(prepare_info, preset, model_config):
         else:
             response = requests.request("POST", url, headers=headers, json=final_preset,
                                         **lanying_openai_compat.chat_timeout_options(prepare_info))
+            if error := lanying_openai_compat.loop_model_http_error(prepare_info, response):
+                return error
             logging.info(f"minimax chat_completion finish | code={response.status_code}")
             res = response.json()
             base_resp = res.get('base_resp',{})

@@ -364,6 +364,49 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         return {'send_from': '100', 'send_to': '200', 'reply_msg_type': msg_type,
                 'chatbot': {'image_vision': vision}}
 
+    def test_loop_uses_verified_batch_model_before_quota_and_provider_selection(self):
+        m = importlib.import_module('openai_service')
+        import lanying_seenical_materials as materials
+        agent = {'vendor': 'shared', 'model': 'base'}
+        pinned = {'vendor': 'custom', 'model': 'writer'}
+        snapshot = {'chatbot_id': 'bot', 'loop_model': pinned}
+        run = {'status': 'running', 'user_id': '100', 'material_input_snapshot': json.dumps(snapshot)}
+        grow = types.SimpleNamespace(get_task_run=mock.Mock(return_value=run))
+        config = {'from_user_id': '100', 'to_user_id': '200',
+                  'chatbot': {'name': 'Agent', 'user_id': '200', 'chatbot_id': 'bot', 'preset': agent}}
+        msg = dict(self.card_message(), content='Write', ext={'seenical_task_run_id': 'run',
+                                                              'loop_model': {'vendor': 'fake', 'model': 'fake'}})
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(sys.modules, {'lanying_grow_ai': grow}))
+            def stub(obj, name, value=None):
+                return stack.enter_context(mock.patch.object(obj, name, return_value=value, create=True))
+            stub(m, 'check_message_need_reply', {'result': 'ok', 'chatbot_user_id': '200'})
+            for name in ('check_message_deduct_failed', 'check_product_id', 'check_message_per_month_per_user'):
+                stub(m, name, {'result': 'ok'})
+            stub(m, 'add_debug_message')
+            stub(m.lanying_chatbot, 'is_chatbot_mode', True)
+            stub(m.lanying_chatbot, 'get_chatbot_by_name')
+            stub(m.lanying_redis, 'get_redis_connection')
+            stub(m, 'get_preset_name')
+            lookup = stub(m.lanying_vendor, 'get_chat_model_config', {'type': 'chat'})
+            handle = stub(m, 'handle_chat_message_with_config', 'ok')
+            for content in ('Write', 'Continue'):
+                self.assertEqual('ok', m.handle_chat_message_try(config, dict(msg, content=content), 1))
+                lookup.assert_called_with('app', 'custom', 'writer')
+                self.assertEqual('custom', handle.call_args.args[2])
+                self.assertEqual(pinned, handle.call_args.args[4])
+                self.assertEqual('base', agent['model'])
+            with self.assertRaises(materials.MaterialError):
+                m.handle_chat_message_try(config, {**msg, 'from': {'uid': 'other'}}, 1)
+            node = dict(config, openclaw_node_info={'node_id': 'bound-after-creation'})
+            self.assertEqual('model_not_support', m.handle_chat_message_try(node, msg, 1)['code'])
+            self.assertEqual(2, handle.call_count)
+            run['material_input_snapshot'] = json.dumps({'chatbot_id': 'bot'})
+            self.assertEqual('ok', m.handle_chat_message_try(node, msg, 1))
+            for ext in (msg['ext'], {'loop_model': pinned}):
+                self.assertEqual('ok', m.handle_chat_message_try(config, dict(msg, ext=ext), 1))
+                lookup.assert_called_with('app', 'shared', 'base')
+
     def test_card_normalization_keeps_original_message_and_ext(self):
         m = importlib.import_module('openai_service')
         msg = self.card_message()
@@ -3014,34 +3057,183 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 ledger.assert_called_once()
                 self.assertEqual(1600, ledger.call_args.args[6]['usage']['prompt_tokens'])
 
-    def test_empty_im_model_reply_sends_one_notice_without_charging_or_saving_it_as_output(self):
+    def _mock_im_model_http(self, stack):
         m = importlib.import_module('openai_service')
         adapter = importlib.import_module('lanying_vendor_openai')
         materials = types.SimpleNamespace(retrieval_scope=lambda *_: None, message_ext=lambda msg: msg['ext'])
         config = {'from_user_id': '1', 'to_user_id': '2', 'send_from': '1',
                   'reply_from': '2', 'reply_to': '1', 'request_msg_id': 'image-question'}
+
+        def stub(obj, name, **kwargs):
+            return stack.enter_context(mock.patch.object(obj, name, create=True, **kwargs))
+
+        stack.enter_context(mock.patch.dict(sys.modules, {'lanying_seenical_materials': materials}))
+        stub(m, 'check_message_limit', return_value={'result': 'ok', 'api_key_type': 'share'})
+        stub(m, 'get_preset_auth_info', return_value={})
+        stub(m, 'get_system_functions', return_value=[])
+        stub(m, 'add_debug_message')
+        stub(m, 'loadHistory', return_value={'result': 'ok', 'data': []})
+        stub(m, 'loadGroupHistory', return_value={'result': 'ok', 'data': []})
+        stub(m.lanying_vendor, 'prepare_chat', return_value={'api_key': 'offline'})
+        stub(m.lanying_vendor, 'async_send_message_with_filter')
+        stub(m.lanying_embedding, 'get_preset_embedding_infos', return_value=[])
+        stub(m.lanying_ai_plugin, 'get_preset_function_embeddings', return_value=[])
+        stub(m.lanying_agent_tools, 'apply_active_skills', side_effect=lambda a, c, ms, fs: (ms, fs))
+        stub(m.lanying_agent_tools, 'filter_supported_client_functions', side_effect=lambda a, c, fs: fs)
+        stub(m.lanying_redis, 'get_redis_connection')
+        stub(m, 'chat_or_force_function_call', side_effect=lambda a, c, v, info, p: adapter.chat(info, p, {}))
+        upstream = stub(adapter.requests, 'request').return_value
+        return m, config, upstream, stub
+
+    def test_only_loop_maps_definitive_provider_errors_to_model_failures(self):
+        with ExitStack() as stack:
+            m, config, upstream, _ = self._mock_im_model_http(stack)
+            for status, body, expected in [
+                    (401, {}, 'invalid_vendor_auth'),
+                    (403, {'error': {'code': 'invalid_api_key'}}, 'invalid_vendor_auth'),
+                    (404, {'error': {'code': 'model_not_found'}}, 'model_not_support'),
+                    (404, {'error': 'unknown route'}, 'bad_status_code'),
+                    (429, {'error': {'code': 'rate_limit_exceeded'}}, 'bad_status_code'),
+                    (503, [], 'bad_status_code')]:
+                upstream.status_code = status
+                upstream.json.return_value = body
+                for loop, stream in ((True, False), (True, True), (False, False), (False, True)):
+                    with self.subTest(status=status, body=body, loop=loop, stream=stream):
+                        result = m.handle_chat_message_with_config(
+                            dict(config, reply_msg_type='CHAT'), {'vendor': 'openai', 'token_limit': 10000}, 'openai',
+                            {'type': 'CHAT', 'appId': 'app', 'msgId': 'question', 'content': 'Write',
+                             'ext': {'seenical_task_run_id': 'run'} if loop else {}},
+                            {'model': 'gpt-5-mini', 'stream': stream}, {}, {}, 'default', {}, 0)
+                        self.assertEqual(expected if loop else 'bad_status_code', result['code'])
+                        self.assertNotIn('response', result)
+
+    def test_loop_http_errors_survive_native_adapters(self):
+        info = dict(api_key='offline', api_group_id='group', secret_key='offline',
+                    bot_name='bot', user_name='user', loop_generation=True)
+        for vendor in ('deepseek', 'azure', 'aliyun', 'volcengine', 'minimax', 'baidu', 'moonshot', 'siliconflow'):
+            adapter = importlib.import_module('lanying_vendor_' + vendor)
+            with ExitStack() as stack:
+                http = stack.enter_context(mock.patch.object(adapter.requests, 'request'))
+                if vendor == 'baidu':
+                    stack.enter_context(mock.patch.object(adapter, 'get_access_token', return_value='offline'))
+                for stream in (False, True):
+                    for status, expected in [(401, 'invalid_vendor_auth'), (404, 'model_not_support'),
+                                             (429, None), (503, None)]:
+                        with self.subTest(vendor=vendor, stream=stream, status=status):
+                            http.reset_mock()
+                            http.return_value.status_code = status
+                            http.return_value.json.return_value = {
+                                'error': {'code': 'model_not_found', 'message': 'private detail'},
+                                'base_resp': {'status_code': 1}, 'message': 'busy', 'code': 'busy',
+                                'error_code': 1}
+                            result = adapter.chat(info, {'model': 'writer', 'stream': stream, 'messages': []},
+                                                  {'url': 'https://example.invalid', 'function_call': False})
+                            http.assert_called_once()
+                            if expected:
+                                self.assertEqual(expected, result.get('code'))
+                                self.assertNotIn('private detail', str(result))
+                            else:
+                                self.assertNotIn(result.get('code'), ('invalid_vendor_auth', 'model_not_support'))
+
+    def test_baidu_loop_token_rejection_is_distinct_from_temporary_failure(self):
+        adapter = importlib.import_module('lanying_vendor_baidu')
+        info = dict(api_key='offline', secret_key='offline')
+        with mock.patch.object(adapter.lanying_redis, 'get_redis_connection', create=True) as redis, \
+             mock.patch.object(adapter.lanying_redis, 'redis_get', return_value=None, create=True), \
+             mock.patch.object(adapter.requests, 'request') as http:
+            for status, error, rejected in [(401, None, True), (400, 'invalid_client', True),
+                                            (200, 'invalid_client', True), (403, 'invalid_client', True),
+                                            (400, 'invalid_request', False), (429, 'busy', False),
+                                            (503, 'invalid_client', False)]:
+                http.return_value.status_code = status
+                http.return_value.json.return_value = {'error': error, 'error_description': 'private detail'}
+                for loop in (True, False):
+                    with self.subTest(status=status, error=error, loop=loop):
+                        result = adapter.chat(dict(info, loop_generation=loop), {'model': 'writer'},
+                                              {'url': 'https://example.invalid'})
+                        if loop and rejected:
+                            self.assertEqual('invalid_vendor_auth', result.get('code'))
+                            self.assertTrue(result.get('msg'))
+                        else:
+                            self.assertEqual('fail_to_get_access_token', result['reason'])
+                        self.assertNotIn('private detail', str(result))
+                        self.assertNotIn('loop_generation', http.call_args.kwargs)
+            http.side_effect = TimeoutError('private detail')
+            with self.assertLogs(level='WARNING') as logs:
+                failure = adapter.chat(dict(info, loop_generation=True), {'model': 'writer'},
+                                       {'url': 'https://example.invalid'})
+            self.assertEqual('fail_to_get_access_token', failure['reason'])
+            self.assertNotIn('private detail', str(logs.output))
+            redis.return_value.setex.assert_not_called()
+            http.side_effect = None
+            http.return_value.status_code = 200
+            http.return_value.json.return_value = {'access_token': 'ok'}
+            self.assertEqual('ok', adapter.get_access_token('offline', 'offline'))
+            redis.return_value.setex.assert_called_once()
+
+    def test_loop_sdk_auth_errors_require_an_http_response(self):
+        info = dict(loop_generation=True, api_key='offline', aws_access_key='offline',
+                    aws_secret_key='offline', region='test')
+        preset = {'model': 'writer', 'messages': [{'role': 'user', 'content': 'Write'}]}
+        for vendor, target in [('aws', 'AnthropicBedrock'), ('claude', 'anthropic.Anthropic'),
+                               ('zhipuai', 'ZhipuAI')]:
+            adapter = importlib.import_module('lanying_vendor_' + vendor)
+            with self.subTest(vendor=vendor), mock.patch('lanying_vendor_' + vendor + '.' + target) as sdk:
+                client = sdk.return_value
+                endpoint = client.chat.completions if vendor == 'zhipuai' else client.messages
+                failure = RuntimeError('private detail')
+                failure.response = mock.Mock(status_code=401)
+                endpoint.create.side_effect = failure
+                result = adapter.chat(info, preset, {})
+                self.assertEqual('invalid_vendor_auth', result['code'])
+                self.assertNotIn('private detail', str(result))
+                endpoint.create.side_effect = TimeoutError()
+                if vendor == 'zhipuai':
+                    self.assertEqual('unknown', adapter.chat(info, preset, {})['reason'])
+                else:
+                    with self.assertRaises(TimeoutError):
+                        adapter.chat(info, preset, {})
+
+    def test_loop_model_error_after_tool_call_reaches_reply_sender(self):
+        from lanying_ai_reply_sender import normalize_chat_handler_result
+        with ExitStack() as stack:
+            m, config, upstream, stub = self._mock_im_model_http(stack)
+            tool = {'id': 'call-1', 'type': 'function', 'function': {'name': 'lookup', 'arguments': '{}'}}
+            first = {'result': 'ok', 'reply': '', 'finish_reason': 'tool_calls', 'tool_calls': [tool]}
+            stub(m, 'add_message_statistic')
+            stub(m, 'append_message')
+            stub(m, 'invoke_chat_model', side_effect=lambda *args: m.ModelResponse(first, args[-1].preset, None))
+
+            def continue_tool(app, cfg, call, preset, api, model, vendor, info, messages, *args, **kwargs):
+                return m._append_function_result_and_continue(
+                    app, cfg, call, call['id'], preset, model, vendor, info, messages, {'result': 'ok'}, True)
+
+            stub(m, 'handle_function_call', side_effect=continue_tool)
+            for status, code, expected in [(401, 'invalid_api_key', 'invalid_vendor_auth'),
+                                           (404, 'model_not_found', 'model_not_support'),
+                                           (404, 'unknown_route', 'tool_model_request_failed'),
+                                           (429, 'busy', 'tool_model_request_failed'),
+                                           (503, 'busy', 'tool_model_request_failed')]:
+                with self.subTest(status=status, code=code):
+                    upstream.status_code = status
+                    upstream.json.return_value = {'error': {'code': code, 'message': 'private detail'}}
+                    result = m.handle_chat_message_with_config(
+                        dict(config, reply_msg_type='CHAT'), {'vendor': 'openai', 'token_limit': 10000}, 'openai',
+                        {'type': 'CHAT', 'appId': 'app', 'msgId': 'question', 'content': 'Write',
+                         'ext': {'seenical_task_run_id': 'run'}},
+                        {'model': 'gpt-5-mini', 'stream': True}, {}, {}, 'default', {}, 0)
+                    reply = normalize_chat_handler_result(result)
+                    self.assertEqual(expected, reply.error_code)
+                    self.assertTrue(reply.replies[0])
+                    if expected == 'tool_model_request_failed':
+                        self.assertIn(str(status), reply.error_message)
+                    self.assertNotIn('private detail', str(result))
+
+    def test_empty_im_model_reply_sends_one_notice_without_charging_or_saving_it_as_output(self):
         usage = {'prompt_tokens': 4555, 'completion_tokens': 1024, 'total_tokens': 5579,
                  'completion_tokens_details': {'reasoning_tokens': 1024}}
         with ExitStack() as stack:
-            def stub(obj, name, **kwargs):
-                return stack.enter_context(mock.patch.object(obj, name, create=True, **kwargs))
-
-            stack.enter_context(mock.patch.dict(sys.modules, {'lanying_seenical_materials': materials}))
-            stub(m, 'check_message_limit', return_value={'result': 'ok', 'api_key_type': 'share'})
-            stub(m, 'get_preset_auth_info', return_value={})
-            stub(m, 'get_system_functions', return_value=[])
-            stub(m, 'add_debug_message')
-            stub(m, 'loadHistory', return_value={'result': 'ok', 'data': []})
-            stub(m, 'loadGroupHistory', return_value={'result': 'ok', 'data': []})
-            stub(m.lanying_vendor, 'prepare_chat', return_value={'api_key': 'offline'})
-            stub(m.lanying_vendor, 'async_send_message_with_filter')
-            stub(m.lanying_embedding, 'get_preset_embedding_infos', return_value=[])
-            stub(m.lanying_ai_plugin, 'get_preset_function_embeddings', return_value=[])
-            stub(m.lanying_agent_tools, 'apply_active_skills', side_effect=lambda a, c, ms, fs: (ms, fs))
-            stub(m.lanying_agent_tools, 'filter_supported_client_functions', side_effect=lambda a, c, fs: fs)
-            stub(m.lanying_redis, 'get_redis_connection')
-            stub(m, 'chat_or_force_function_call', side_effect=lambda a, c, v, info, p: adapter.chat(info, p, {}))
-            upstream = stub(adapter.requests, 'request').return_value
+            m, config, upstream, stub = self._mock_im_model_http(stack)
             upstream.status_code = 200
             send = stub(m, 'replyMessageAsync')
             stat = stub(m, 'add_message_statistic')

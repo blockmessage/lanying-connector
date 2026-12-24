@@ -55,8 +55,9 @@ SITE_LANGUAGE_SYNC_REQUEUE_SECONDS = 300
 
 
 class TaskSetting:
-    def __init__(self, app_id, name, note, chatbot_id, prompt, keywords, word_count_min, word_count_max, image_count, article_count, cycle_type, cycle_interval, file_list, deploy, title_reuse, site_id_list, target_dir, commit_type, target_summary_dir, embedding_condition, auto_deploy, article_prompt='', article_language='auto', reference_document_ids=None, conversation_language=None, publish_language=None):
+    def __init__(self, app_id, name, note, chatbot_id, prompt, keywords, word_count_min, word_count_max, image_count, article_count, cycle_type, cycle_interval, file_list, deploy, title_reuse, site_id_list, target_dir, commit_type, target_summary_dir, embedding_condition, auto_deploy, article_prompt='', article_language='auto', reference_document_ids=None, conversation_language=None, publish_language=None, loop_model=None):
         self.app_id = app_id
+        self.loop_model = loop_model
         self.reference_document_ids = reference_document_ids
         self.conversation_language = conversation_language
         self.publish_language = publish_language
@@ -89,6 +90,7 @@ class TaskSetting:
             'name': self.name,
             'note': self.note,
             'chatbot_id': self.chatbot_id,
+            **({'loop_model': json.dumps(self.loop_model)} if self.loop_model is not None else {}),
             'prompt': self.prompt,
             'article_prompt': self.article_prompt,
             'article_language': self.article_language,
@@ -452,7 +454,9 @@ def has_title_source(keywords, file_list):
 def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False):
     now = int(time.time())
     app_id = task_setting.app_id
-    result = validate_task_chatbot(app_id, task_setting)
+    if task_setting.loop_model is not None and not valid_loop_model(app_id, task_setting.loop_model):
+        return {'result': 'error', 'message': 'Invalid LOOP model'}
+    result = validate_task_chatbot(app_id, task_setting, loop_model=task_setting.loop_model)
     if result['result'] == 'error':
         return result
     if (run_immediately and task_setting.cycle_type == 'none'
@@ -529,7 +533,8 @@ def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=Fal
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
-    result = validate_task_chatbot(app_id, task_setting)
+    result = validate_task_chatbot(app_id, task_setting, loop_model=task_info.get('loop_model')
+                                   if str(task_setting.chatbot_id) != str(task_info.get('chatbot_id')) else None)
     if result['result'] == 'error':
         return result
     if adopt_seenical:
@@ -624,7 +629,7 @@ TASK_PATCH_INTEGER_FIELDS = {
     'cycle_interval'
 }
 TASK_PATCH_JSON_FIELDS = {
-    'file_list', 'deploy', 'site_id_list', 'embedding_condition', 'reference_document_ids'
+    'file_list', 'deploy', 'site_id_list', 'embedding_condition', 'reference_document_ids', 'loop_model'
 }
 TASK_PATCH_ENUM_FIELDS = {
     'article_language': ARTICLE_LANGUAGE_VALUES,
@@ -661,6 +666,7 @@ def _task_setting_from_info(app_id, task_info):
         name=str(task_info.get('name', '')),
         note=str(task_info.get('note', '')),
         chatbot_id=str(task_info.get('chatbot_id', '')),
+        loop_model=task_info.get('loop_model'),
         prompt=str(task_info.get('prompt', '')),
         article_prompt=str(task_info.get('article_prompt', '')),
         article_language=str(task_info.get('article_language', 'auto')),
@@ -802,6 +808,8 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     if normalized_result['result'] == 'error':
         return normalized_result
     normalized = normalized_result['data']
+    if 'loop_model' in normalized and not valid_loop_model(app_id, normalized['loop_model']):
+        return {'result': 'error', 'message': 'Invalid LOOP model'}
     # Hosted cards approve a particular task snapshot. Legacy expected_revision
     # remains advisory for older patch callers.
     if expected_plan_revision is not None and (
@@ -856,7 +864,9 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
         error = prepare_seenical_loop_language(task_setting, task_info)
         if error:
             return error
-    security_result = validate_task_chatbot(app_id, task_setting)
+    check_binding = 'loop_model' in normalized or 'chatbot_id' in normalized
+    security_result = validate_task_chatbot(app_id, task_setting,
+                                            loop_model=task_setting.loop_model if check_binding else None)
     if security_result['result'] == 'error':
         return security_result
     if 'file_list' in normalized:
@@ -982,6 +992,7 @@ def rollback_task_revision(app_id, task_id, revision, expected_revision=None, re
         return {'result': 'error', 'message': 'task revision snapshot not found'}
     changes = {field: snapshot[field] for field in TASK_PATCH_FIELDS if field in snapshot}
     changes.setdefault('publish_language', 'auto')
+    changes.setdefault('loop_model', {})
     schedule = snapshot.get('schedule', 'off')
     if schedule not in ['on', 'off']:
         schedule = 'off'
@@ -1153,7 +1164,7 @@ def get_task(app_id, task_id):
                 dto[key] = int(value)
             elif key in ["text_message_quota_usage", "image_message_quota_usage"]:
                 dto[key] = float(value)
-            elif key in ['file_list', 'deploy', 'site_id_list', 'embedding_condition']:
+            elif key in ['file_list', 'deploy', 'site_id_list', 'embedding_condition', 'loop_model']:
                 dto[key] = json.loads(value)
             else:
                 dto[key] = value
@@ -1594,7 +1605,7 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
         task_run_id = generate_task_run_id(task_id)
         user_id = generate_dummy_user_id()
         material_snapshot = {key: task_info[key] for key in [
-            'chatbot_id', 'prompt', 'article_prompt', 'article_language', 'keywords',
+            'chatbot_id', 'loop_model', 'prompt', 'article_prompt', 'article_language', 'keywords',
             'file_list', 'word_count_min', 'word_count_max', 'image_count', 'article_count',
             'embedding_condition', 'reference_document_ids', 'title_reuse'] if key in task_info}
         site = loop_ontology_site(app_id, task_info) if adopt_seenical else None
@@ -2046,6 +2057,9 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
                 or current_task.get('schedule') != 'on'):
             return
         # A retry can still be using the old title pool or writing instructions.
+        # A missing model in the original snapshot means follow Agent, even after a later edit.
+        if (snapshot.get('loop_model') or {}) != (current_task.get('loop_model') or {}):
+            return
         fields = ('keywords', 'file_list', 'title_reuse', 'article_language', 'chatbot_id',
                   'prompt', 'article_prompt', 'word_count_min', 'word_count_max')
         if any(current_task.get(key) != task.get(key) for key in fields):
@@ -4041,7 +4055,7 @@ def handle_ai_response_error(result, default_error_message, app_id, task_id, tit
         del_article_title_used(
             app_id, task_id, title, article_language, article_language_scoped
         )
-    elif 'http_request_fail' in result and result['http_request_fail']:
+    elif result.get('http_request_fail') or message in ('tool_model_request_failed', 'fail_to_get_access_token'):
         del_article_title_used(
             app_id, task_id, title, article_language, article_language_scoped
         )
@@ -4261,6 +4275,9 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
             word_count_min, word_count_max, embedding_condition,
             loop_fact_context=loop_fact_context)
     if text_result['result'] == 'error':
+        if text_result['message'] in ('model_not_support', 'invalid_vendor_auth'):
+            return {'result': 'error', 'retry': False, 'pause_schedule': True,
+                    'message': 'LOOP model unavailable. Check the model and credentials, then start a new run.'}
         return handle_ai_response_error(
             text_result, 'failed to generate article text', app_id, task_id,
             keyword, article_language, article_language_scoped
@@ -8804,11 +8821,30 @@ def is_valid_domain(url):
     pattern = re.compile(r'^(https?://)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,6}(/.*)?$')
     return bool(pattern.match(url))
 
-def validate_task_chatbot(app_id, task_setting: TaskSetting):
+def valid_loop_model(app_id, choice):
+    # An explicit empty object restores Agent inheritance. Older clients omit the field.
+    if choice == {}:
+        return True
+    if not isinstance(choice, dict) or set(choice) != {'vendor', 'model'}:
+        return False
+    if not all(isinstance(value, str) and value.strip() for value in choice.values()):
+        return False
+    import lanying_vendor
+    matches = [item for item in lanying_vendor.list_models(app_id)
+               if item.get('type') == 'chat' and item.get('vendor') == choice['vendor']
+               and item.get('model') == choice['model']]
+    return (len(matches) == 1 and not matches[0].get('hidden') and not matches[0].get('disabled')
+            and matches[0].get('enabled') is not False and matches[0].get('available') is not False)
+
+
+def validate_task_chatbot(app_id, task_setting: TaskSetting, *, loop_model=None):
     # Hosted sites require a CDN token; domain configuration does not determine
     # whether a task may use an agent with content security disabled.
-    if lanying_chatbot.get_chatbot(app_id, task_setting.chatbot_id) is None:
+    chatbot = lanying_chatbot.get_chatbot(app_id, task_setting.chatbot_id)
+    if chatbot is None:
         return {'result': 'error', 'message': 'chatbot id not exist'}
+    if loop_model and chatbot.get('openclaw_id'):
+        return {'result': 'error', 'message': 'OpenClaw LOOP must follow Agent'}
     return {'result': 'ok'}
 
 def get_site_index_info_list():

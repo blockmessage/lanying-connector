@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import MagicMock, call, mock_open, patch
 
@@ -314,6 +315,22 @@ class GrowAIPreviewTest(unittest.TestCase):
                     else:
                         self.assertNotIn('baidu_token', fields)
 
+    def test_create_loop_forwards_only_the_requested_model(self):
+        payload = {'app_id': 'app', 'name': 'Plan', 'chatbot_id': 'bot', 'prompt': 'Test',
+                   'site_template': 'seenical', 'run_immediately': False}
+        for choice in (None, {'vendor': 'alpha', 'model': 'writer'}):
+            if choice:
+                payload['loop_model'] = choice
+            with Flask(__name__).test_request_context(json=payload), patch.object(
+                    grow_ai_service, 'check_access_token_valid', return_value=True), patch.object(
+                    lanying_grow_ai, 'create_task', return_value={'result': 'ok', 'data': {}}) as create:
+                self.assertEqual(200, grow_ai_service.create_task().get_json()['code'])
+                fields = create.call_args.args[0].to_hmset_fields()
+                if choice:
+                    self.assertEqual(choice, json.loads(fields['loop_model']))
+                else:
+                    self.assertNotIn('loop_model', fields)
+
     def test_immediate_run_forwards_empty_material_selection(self):
         payload = {'app_id': 'app', 'task_id': 'task', 'site_template': 'seenical',
                    'expected_run_revision': 0, 'expected_reference_document_ids': []}
@@ -420,7 +437,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         with patch.object(lanying_grow_ai, 'get_task_site_list', return_value=[]), \
                 patch.object(lanying_grow_ai, 'clean_user_message_count'), \
                 patch.object(lanying_grow_ai, 'generate_article', return_value={
-                    'result': 'error'
+                    'result': 'error', 'message': 'internal error'
                 }) as generate_article, \
                 patch.object(lanying_grow_ai, 'handle_ai_response_error', return_value={
                     'result': 'error'
@@ -449,7 +466,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         with patch.object(lanying_grow_ai, 'get_task_site_list', return_value=[]), \
                 patch.object(lanying_grow_ai, 'clean_user_message_count'), \
                 patch.object(lanying_grow_ai, 'generate_article', return_value={
-                    'result': 'error'
+                    'result': 'error', 'message': 'internal error'
                 }) as generate_article, \
                 patch.object(lanying_grow_ai, 'handle_ai_response_error', return_value={
                     'result': 'error'

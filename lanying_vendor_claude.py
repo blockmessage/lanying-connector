@@ -183,6 +183,8 @@ def chat(prepare_info, preset, model_config):
             break
         except Exception as e:
             if i == retry_times - 1:
+                if error := lanying_openai_compat.loop_model_http_error(prepare_info, getattr(e, 'response', None)):
+                    return error
                 logging.info(f"vendor claude chat complete stop retry: task_id:{task_id}, {i}/{retry_times}")
                 raise e
             else:

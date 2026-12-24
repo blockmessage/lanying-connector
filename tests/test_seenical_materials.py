@@ -255,7 +255,7 @@ class MaterialReferencesTest(unittest.TestCase):
     def test_failed_plan_creation_does_not_leave_phantom_references(self):
         from test_grow_ai_patch import load_grow_ai
         grow = load_grow_ai()
-        setting = types.SimpleNamespace(app_id='a', file_list=[], reference_document_ids=['1-1'],
+        setting = types.SimpleNamespace(app_id='a', file_list=[], reference_document_ids=['1-1'], loop_model=None,
                                         to_hmset_fields=lambda: {'cycle_type': 'none'})
         redis = mock.MagicMock()
         pipe = redis.pipeline.return_value.__enter__.return_value
@@ -416,7 +416,8 @@ class MaterialReferencesTest(unittest.TestCase):
     def test_run_queues_generation_even_when_all_saved_materials_are_unready(self):
         from test_grow_ai_patch import load_grow_ai, task
         grow = load_grow_ai()
-        current = dict(task(), reference_document_ids=['1-1', '1-2'])
+        model = {'vendor': 'provider', 'model': 'writer'}
+        current = dict(task(), reference_document_ids=['1-1', '1-2'], loop_model=model)
         self.set_state('pending', '1-1')
         self.set_state('failed', '1-2')
         m.set_references('a', 'plan', 'task', ['1-1', '1-2'])
@@ -435,6 +436,7 @@ class MaterialReferencesTest(unittest.TestCase):
         self.assertEqual(result, {'result': 'ok', 'data': {'task_run_id': 'run'}})
         job.apply_async.assert_called_once()
         self.assertEqual(json.loads(state['material_input_snapshot'])['reference_document_ids'], [])
+        self.assertEqual(json.loads(state['material_input_snapshot'])['loop_model'], model)
         self.assertEqual(state['material_skipped_count'], 2)
         self.assertEqual(m.reference_ids('a', 'plan', 'task'), ['1-1', '1-2'])
         self.assertEqual(m.reference_ids('a', 'run', 'run'), [])

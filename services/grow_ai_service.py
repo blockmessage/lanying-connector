@@ -166,6 +166,7 @@ def create_task():
         app_id = app_id,
         name = name,
         reference_document_ids = data.get('reference_document_ids'),
+        loop_model = data.get('loop_model'),
         conversation_language = conversation_language,
         publish_language = publish_language,
         note = note,
@@ -229,7 +230,7 @@ def configure_task():
     }
     guard_fields = ('expected_article_prompt', 'expected_keywords', 'expected_publication', 'expected_plan_revision')
     guards = {key: data.pop(key) for key in guard_fields if key in data}
-    if (not legacy_required.issubset(data) or 'reference_document_ids' in data
+    if (not legacy_required.issubset(data) or 'reference_document_ids' in data or 'loop_model' in data
             or guards or 'conversation_language' in data or 'publish_language' in data):
         changes = {key: value for key, value in data.items() if key not in ('app_id', 'task_id')}
         result = lanying_grow_ai.patch_task(app_id, task_id, changes, adopt_seenical=adopt_seenical, **guards)
