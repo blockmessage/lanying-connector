@@ -175,6 +175,26 @@ class GrowAIPatchTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_v4_frequency_limits_keep_model_and_bound_agent_checks(self):
+        grow = self.module
+        current = dict(task(), schedule_template='seenical')
+        with mock.patch.object(grow, 'get_task', return_value=current), mock.patch.object(grow, 'set_admin_token'), \
+                mock.patch.object(grow, 'get_task_id_list', return_value=[]), \
+                mock.patch.object(grow, 'valid_loop_model', return_value=False), \
+                mock.patch.object(grow.lanying_agent_tools_storage, 'get_seenical_loop_conversation_binding',
+                                  return_value={'chatbot_id': 'bot', 'seenical_session_id': 'session'}), \
+                mock.patch.object(grow, 'get_service_status') as status:
+            for product, interval, message in [(9852, 604800, grow.FREE_LOOP_INTERVAL),
+                                                (9853, 86400, 'Loop frequency exceeds your plan.')]:
+                status.return_value = {'product_id': product, 'status': 'normal'}
+                setting = grow._task_setting_from_info('app', dict(current, chatbot_id='other',
+                    cycle_type='cycle', cycle_interval=interval - 1, loop_model={'vendor': 'v', 'model': 'bad'}))
+                self.assertEqual(message, grow.create_task(setting, False, adopt_seenical=True)['message'])
+                self.assertEqual(message, grow.configure_task('task', setting)['message'])
+                setting.cycle_interval = interval
+                self.assertEqual('Invalid LOOP model', grow.create_task(setting, False, adopt_seenical=True)['message'])
+                self.assertIn('linked to a conversation', grow.configure_task('task', setting)['message'])
+
     def test_seenical_creation_pins_the_agent_only_when_no_model_is_selected(self):
         grow = self.module
         default = dict(vendor='v', model='default')
@@ -3339,7 +3359,8 @@ class GrowAIPatchTest(unittest.TestCase):
     def test_retry_cannot_replay_empty_snapshot_after_adding_titles(self):
         grow = self.module
         run = {'status': 'error', 'material_input_snapshot': json.dumps({'keywords': '', 'file_list': []})}
-        with mock.patch.object(grow, 'get_task_run', return_value=run), \
+        with mock.patch.dict(sys.modules, {'lanying_seenical_materials': types.SimpleNamespace(MaterialError=ValueError)}), \
+                mock.patch.object(grow, 'get_task_run', return_value=run), \
                 mock.patch.object(grow, 'get_task', return_value=task()), \
                 mock.patch.object(grow, 'prepare_run_materials') as prepare, \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection') as redis:
