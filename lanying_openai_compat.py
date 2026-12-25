@@ -28,6 +28,12 @@ def resolve_chat_model(vendor, model):
     return model
 
 
+def inherited_loop_model(preset):
+    # Pin the effective model on new LOOPs without editing the Agent's saved preset.
+    vendor = preset.get('vendor')
+    return {'vendor': vendor, 'model': resolve_chat_model(vendor, preset.get('model'))}
+
+
 def apply_openai_chat_model(preset, model):
     # Keep saved presets unchanged, including the retired model's minimal effort.
     preset = dict(preset, model=model)

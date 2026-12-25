@@ -79,7 +79,7 @@ def backfill_loop_models(app_id, created_before, *, dry_run=True, preview=None):
                     skipped[task_id] = 'openclaw'
                     continue
                 preset = json.loads(pipe.hget(agent_key, 'preset') or '{}')
-                choice = {field: preset.get(field) for field in ('vendor', 'model')}
+                choice = grow.inherited_loop_model(preset)
                 if not grow.valid_loop_model(app_id, choice):
                     failed[task_id] = 'missing_or_unavailable_model'
                     continue

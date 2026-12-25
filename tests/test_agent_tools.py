@@ -801,6 +801,10 @@ class AgentToolsTest(unittest.TestCase):
             card = request("seenical.plan.create", args)["data"]
             config["chatbot"]["preset"]["model"] = "other"
             self.assertEqual(model, self.module.public_request(card)["preview"]["loop_model"])
+            config["chatbot"]["preset"] = {"vendor": "openai", "model": "gpt-5-nano"}
+            preview = request("seenical.plan.create", args)["data"]["preview"]
+            self.assertEqual({"vendor": "openai", "model": "gpt-6-luna"}, preview["loop_model"])
+            self.assertEqual("gpt-5-nano", config["chatbot"]["preset"]["model"])
             config["chatbot"]["openclaw_id"] = "node"
             self.assertNotIn("loop_model", request("seenical.plan.create", args)["data"]["preview"])
             config["seenical_verified_workspace_context"] = {"content_language": "ja"}
@@ -961,6 +965,15 @@ class AgentToolsTest(unittest.TestCase):
             "ok": True, "data": {"list": [{"name": "plugin", "headers": {"Authorization": "secret"}}]}
         }, ["list"])
         self.assertEqual({"ok": True, "data": {"list": [{"name": "plugin"}]}}, redacted)
+
+    def test_model_catalog_preserves_late_aliases_without_relaxing_other_results(self):
+        rows = [{'model': str(i)} for i in range(60)]
+        rows.append({'model': 'gpt-4', 'replacement_model': 'gpt-6-luna', 'apiKey': 'secret'})
+        value = {'ok': True, 'data': {'list': rows, 'other': rows}}
+        result = self.module._constrain_client_result(value, ['list'], tool_id='seenical.model.list')
+        self.assertEqual({'list': rows[:-1] + [{'model': 'gpt-4', 'replacement_model': 'gpt-6-luna'}]},
+                         result['data'])
+        self.assertEqual(rows[:50], self.module._constrain_client_result(value, ['list'])['data']['list'])
 
     def test_client_result_redacts_secret_field_name_variants(self):
         result = self.module._constrain_client_result({

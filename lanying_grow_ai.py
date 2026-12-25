@@ -3,6 +3,7 @@ import lanying_github_hosting as hosting
 import lanying_site_languages as site_languages
 import lanying_site_template as site_template
 import lanying_loop_ontology as ontology
+from lanying_openai_compat import inherited_loop_model
 import logging
 from collections import Counter
 from contextlib import nullcontext
@@ -825,7 +826,7 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     if normalized_result['result'] == 'error':
         return normalized_result
     normalized = normalized_result['data']
-    if 'loop_model' in normalized and not valid_loop_model(app_id, normalized['loop_model']):
+    if 'loop_model' in normalized and not valid_loop_model(app_id, normalized['loop_model'], saved=task_info.get('loop_model')):
         return {'result': 'error', 'message': 'Invalid LOOP model'}
     # Hosted cards approve a particular task snapshot. Legacy expected_revision
     # remains advisory for older patch callers.
@@ -8851,7 +8852,8 @@ def is_valid_domain(url):
     pattern = re.compile(r'^(https?://)?([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,6}(/.*)?$')
     return bool(pattern.match(url))
 
-def valid_loop_model(app_id, choice):
+
+def valid_loop_model(app_id, choice, *, saved=None):
     # OpenClaw requires an empty model. Legacy clients may also send it for a normal Agent.
     if choice == {}:
         return True
@@ -8863,8 +8865,12 @@ def valid_loop_model(app_id, choice):
     matches = [item for item in lanying_vendor.list_models(app_id)
                if item.get('type') == 'chat' and item.get('vendor') == choice['vendor']
                and item.get('model') == choice['model']]
-    return (len(matches) == 1 and not matches[0].get('hidden') and not matches[0].get('disabled')
-            and matches[0].get('enabled') is not False and matches[0].get('available') is not False)
+    if len(matches) != 1:
+        return False
+    item = matches[0]
+    if item.get('hidden') and not (choice == saved and choice['vendor'] == 'openai' and item.get('replacement_model')):
+        return False
+    return not item.get('disabled') and item.get('enabled') is not False and item.get('available') is not False
 
 
 def validate_task_chatbot(app_id, task_setting: TaskSetting, *, loop_model=None, pin_default=False):
@@ -8883,7 +8889,7 @@ def validate_task_chatbot(app_id, task_setting: TaskSetting, *, loop_model=None,
         return {'result': 'error', 'message': 'OpenClaw LOOP must follow Agent'}
     if pin_default and not loop_model and not chatbot.get('openclaw_id'):
         preset = chatbot.get('preset') or {}
-        choice = {field: preset.get(field) for field in ('vendor', 'model')}
+        choice = inherited_loop_model(preset)
         if not valid_loop_model(app_id, choice):
             return {'result': 'error', 'message': 'Invalid LOOP model'}
         task_setting.loop_model = choice

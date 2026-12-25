@@ -32,6 +32,7 @@ import lanying_im_api
 import lanying_redis
 import lanying_vendor
 from lanying_site_languages import LANGUAGES
+from lanying_openai_compat import inherited_loop_model
 
 
 SCHEMA_VERSION = 1
@@ -1566,7 +1567,7 @@ def create_client_request(app_id, config, tool_call, function_info, arguments, c
         target = config.get('chatbot') if target_id == chatbot_id else lanying_chatbot.get_chatbot(app_id, target_id)
         preset = (continuation or {}).get('preset') or (config.get('chatbot') or {}).get('preset') or {}
         if target and not target.get('openclaw_id') and preset.get('vendor') and preset.get('model'):
-            request_info['preview']['loop_model'] = {'vendor': preset['vendor'], 'model': preset['model']}
+            request_info['preview']['loop_model'] = inherited_loop_model(preset)
     _store_request(request_info)
     _audit(app_id, request_id, 'created', {
         'tool_id': tool_id, 'risk': tool['risk'],
@@ -2039,7 +2040,7 @@ def _submit_local_result_locked(app_id, request_id, actor, client_result):
     if request_info.get('execution') == 'butler_api':
         try:
             client_result = _constrain_client_result(
-                client_result, request_info.get('result_fields', []))
+                client_result, request_info.get('result_fields', []), tool_id=request_info.get('tool_id'))
         except (TypeError, ValueError) as error:
             return {'result': 'error', 'message': str(error)}
     encoded = _json(client_result)
@@ -2062,7 +2063,7 @@ def _submit_local_result_locked(app_id, request_id, actor, client_result):
     return {'result': 'ok', 'data': result, 'request': request_info, 'resume': True}
 
 
-def _constrain_client_result(value, allowed_fields):
+def _constrain_client_result(value, allowed_fields, *, tool_id=None):
     if not isinstance(value, dict):
         raise ValueError('client result must be an object')
     allowed = set(str(field) for field in allowed_fields)
@@ -2076,13 +2077,16 @@ def _constrain_client_result(value, allowed_fields):
         envelope['data'] = {'value': payload}
         return envelope
     envelope['data'] = {
-        key: _redact_sensitive_result(item) for key, item in payload.items()
+        # A model and its replacement can fall on opposite sides of the 50-row limit.
+        # The complete result is still subject to MAX_LOCAL_RESULT_BYTES.
+        key: _redact_sensitive_result(item, limit=None if tool_id == 'seenical.model.list' and key == 'list' else 50)
+        for key, item in payload.items()
         if key in allowed and not _is_secret_field_name(key)
     }
     return envelope
 
 
-def _redact_sensitive_result(value):
+def _redact_sensitive_result(value, *, limit=50):
     if isinstance(value, dict):
         return {
             key: _redact_sensitive_result(item)
@@ -2090,7 +2094,7 @@ def _redact_sensitive_result(value):
             if not _is_secret_field_name(key)
         }
     if isinstance(value, list):
-        return [_redact_sensitive_result(item) for item in value[:50]]
+        return [_redact_sensitive_result(item) for item in value[:limit]]
     if isinstance(value, str):
         return value[:4000]
     return copy.deepcopy(value)

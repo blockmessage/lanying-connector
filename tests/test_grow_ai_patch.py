@@ -269,6 +269,22 @@ class GrowAIPatchTest(unittest.TestCase):
                 fields = pipe.hmset.call_args.args[1]
                 self.assertEqual(choice if chatbot_id == 'next' else None, json.loads(fields.get('loop_model', 'null')))
 
+    def test_retired_loop_choice_can_only_be_preserved_and_new_inheritance_uses_target(self):
+        grow = self.module
+        old = dict(vendor='openai', model='gpt-5-nano')
+        target = dict(old, model='gpt-6-luna')
+        catalog = [dict(old, type='chat', hidden=True, replacement_model=target['model']), dict(target, type='chat')]
+        vendor = types.SimpleNamespace(list_models=mock.Mock(return_value=catalog))
+        with mock.patch.dict(sys.modules, {'lanying_vendor': vendor}):
+            self.assertFalse(grow.valid_loop_model('app', old))
+            self.assertTrue(grow.valid_loop_model('app', old, saved=old))
+            self.assertTrue(grow.valid_loop_model('app', target))
+            self.assertEqual(target, grow.inherited_loop_model(old))
+            custom = dict(old, vendor='custom')
+            self.assertEqual(custom, grow.inherited_loop_model(custom))
+            catalog[0]['disabled'] = True
+            self.assertFalse(grow.valid_loop_model('app', old, saved=old))
+
     def test_loop_model_is_optional_and_saved_as_an_app_scoped_pair(self):
         grow = self.module
         choice = {'vendor': 'custom', 'model': 'writer'}
