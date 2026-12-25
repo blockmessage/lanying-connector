@@ -1724,6 +1724,7 @@ class GrowAIPatchTest(unittest.TestCase):
                         ([{'type': 'file', 'sha': 'tip'}], 'Restore the unlisted article'),
                         ([None, [{'sha': 'removed'}]], 'moved or deleted')]:
                     for mode, preview, prior in [('branch', None, {'deploy_success_times': '1'}),
+                                                 ('branch', None, {'deploy_fail_times': '1'}),
                                                  ('pull_request', None, {'pr_url': 'https://github.com/org/site/pull/7'}),
                                                  ('branch', 'preview-58', {'publication_receipt': 'published'})]:
                         site['commit_type'] = mode
@@ -1741,6 +1742,21 @@ class GrowAIPatchTest(unittest.TestCase):
                                 'sha': 'base', 'path': 'en/articles/article.md', 'per_page': 1})
                         github.patch.assert_not_called()
                         discard.assert_not_called()
+                site['commit_type'] = 'branch'
+                # On the last Celery retry Redis may still have neither receipt nor failure count.
+                repo.request.side_effect = [None, [], None, [{'sha': 'removed'}]]
+                result = grow.do_deploy_task_run('app', 'run', False, is_retry=True)
+                self.assertFalse(result['retry'])
+                self.assertIn('moved or deleted', result['message'])
+                github.patch.assert_not_called()
+                # A failed first attempt is still allowed to add genuinely new articles.
+                repo.request.side_effect = lambda method, path, **kwargs: [] if path == 'commits' else None
+                for prior, is_retry in [({'deploy_fail_times': '1'}, False), ({}, True)]:
+                    with mock.patch.dict(run, prior):
+                        result = grow.do_deploy_task_run('app', 'run', False, is_retry=is_retry)
+                    self.assertEqual('ok', result['result'])
+                    github.patch.assert_called_once()
+                    github.reset_mock()
                 run.update(pr_url='https://github.com/org/site/pull/7', deploy_success_times='1')
                 repo.request.side_effect = [None, ValueError('History unavailable')]
                 result = grow.do_deploy_task_run_internal('app', 'run', False, replace_previews=['other-preview'])

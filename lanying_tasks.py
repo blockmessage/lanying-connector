@@ -811,7 +811,7 @@ def grow_ai_deply_task_run(self, app_id, task_run_id, adopt_seenical=False, auto
     try:
         lanying_grow_ai.do_deploy_task_run(app_id, task_run_id, has_retry_times, adopt_seenical=adopt_seenical,
                                            auto_upgrade_site_id=auto_upgrade_site_id,
-                                           replace_previews=replace_previews)
+                                           replace_previews=replace_previews, is_retry=self.request.retries > 0)
     except Exception as e:
         raise self.retry(exc=e, countdown=10)
 

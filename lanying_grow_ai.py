@@ -2528,12 +2528,12 @@ def discard_site_previews_for_direct_publish(app_id, site):
 
 @conversation_deletion.guarded('run')
 def do_deploy_task_run(app_id, task_run_id, has_retry_times, adopt_seenical=False, auto_upgrade_site_id=None,
-                       replace_previews=None):
+                       replace_previews=None, *, is_retry=False):
     try:
         update_task_run_field(app_id, task_run_id, "deploy_status", "running")
         result = do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, adopt_seenical=adopt_seenical,
                                              auto_upgrade_site_id=auto_upgrade_site_id,
-                                             replace_previews=replace_previews)
+                                             replace_previews=replace_previews, is_retry=is_retry)
         if result['result'] == 'error':
             logging.info(f"do_deploy_task_run result | {result}")
             increase_task_run_field(app_id, task_run_id, "deploy_fail_times", 1)
@@ -2673,7 +2673,7 @@ def checked_publication_site(app_id, site, run):
 
 
 def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_branch=None, *,
-                                adopt_seenical=False, auto_upgrade_site_id=None, replace_previews=None):
+                                adopt_seenical=False, auto_upgrade_site_id=None, replace_previews=None, is_retry=False):
     logging.info(f"deploy task_run start | app_id:{app_id}, task_run_id:{task_run_id}, has_retry_times:{has_retry_times}")
     timestr = datetime.now().strftime('%Y%m%d%H%M%S')
     task_run = get_task_run(app_id, task_run_id)
@@ -2865,6 +2865,8 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         # A direct push, a promoted preview or a PR can precede a replay of this batch.
         previous_submission = (task_run.get('publication_receipt') or task_run.get('pr_url')
                                or int(task_run.get('deploy_success_times') or 0) > 0)
+        # The branch may have moved even if Redis lost both the receipt and the failure count.
+        check_missing_history = is_retry or previous_submission or int(task_run.get('deploy_fail_times') or 0) > 0
         retained_article = None
         first_new_article = None
         summary_link_list = []
@@ -2902,7 +2904,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                     try:
                         existing = repository.request('GET', 'contents/' + quote(github_path, safe='/'),
                                                       params={'ref': commit_sha}, missing_ok=True)
-                        if existing is None and previous_submission and filename.endswith('.md'):
+                        if existing is None and check_missing_history and filename.endswith('.md'):
                             # A missing path is a clean add to Git. Only base-branch history
                             # distinguishes a removed article from an unmerged submission.
                             history = repository.request('GET', 'commits', params={
