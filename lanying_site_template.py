@@ -11,7 +11,7 @@ import lanying_site_languages as languages
 
 
 # Release the template before enabling this upgrade. Never fetch a moving branch.
-KB_REF = '0f90ff2be5bac4abb43059de75bb682110339764'
+KB_REF = '74d1c3cfac4ad35c015c94deb0624006ce89f610'
 UPGRADE_MESSAGE = 'Upgrade Seenical knowledge base template to v1'
 WORKFLOW = '.github/workflows/build.yml'
 LEGACY_WORKFLOW_DIGEST = '0470785c506ff4f81af69a1fae222daabfa8b3c992498e3b408a68466b5ac36a'
