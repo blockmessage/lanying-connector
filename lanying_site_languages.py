@@ -83,6 +83,7 @@ KNOWN_CHINESE_SEEDS = {
     'fc0831633f71b065734f8e77fe7d52cfe616d6f2',  # 0205398
     '834dc729533ed0bc4893b91676859e01ec24750c',  # d754513
     'f5f5f7a8226df51883562b63d290193db43f0e39',  # KB template v1
+    '1a660a293354bc09af83fd8ea29828159fc697c8',  # KB v1 with Seenical summary styles
 }
 # Official build.yml before and after the deployment-wait change.
 LEGACY_WORKFLOW_SHA256 = '64e2d51eb76f81357df9cd3d8a812cce493a0c849187d93eb30c4928cca2cc3b'

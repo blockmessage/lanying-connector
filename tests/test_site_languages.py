@@ -1349,8 +1349,9 @@ class SiteLanguagesTest(unittest.TestCase):
         template.return_value.request.return_value = {
             'tree': [{'type': 'tree', 'path': 'zh-hans', 'sha': 'new-template'}]}
         for kb, seed in [(False, '834dc729533ed0bc4893b91676859e01ec24750c'),
-                         (True, 'f5f5f7a8226df51883562b63d290193db43f0e39')]:
-            with self.subTest(kb=kb):
+                         (True, 'f5f5f7a8226df51883562b63d290193db43f0e39'),
+                         (True, '1a660a293354bc09af83fd8ea29828159fc697c8')]:
+            with self.subTest(kb=kb, seed=seed):
                 repo = self.seenical_repo(['zh-hans'], kb=kb)
                 tree = repo.request.return_value['tree']
                 next(item for item in tree if item['path'] == 'zh-hans')['sha'] = seed
