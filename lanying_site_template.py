@@ -1,20 +1,18 @@
 """Explicit, in-place upgrade of a hosted Seenical language tree."""
 import hashlib
-import io
 import json
-import zipfile
+from pathlib import Path
 from urllib.parse import quote
 
-import requests
-
 import lanying_site_languages as languages
+from lanying_workspace_github import blob_sha
 
 
-# Release the template before enabling this upgrade. Never fetch a moving branch.
-KB_REF = '74d1c3cfac4ad35c015c94deb0624006ce89f610'
+KB_TEMPLATE = Path(__file__).resolve().parent / 'templates' / 'seenical-kb-v1'
+# Keep outstanding upgrade confirmations valid for the same bundle. No GitHub lookup.
+KB_REVISION = '74d1c3cfac4ad35c015c94deb0624006ce89f610'
 UPGRADE_MESSAGE = 'Upgrade Seenical knowledge base template to v1'
 WORKFLOW = '.github/workflows/build.yml'
-LEGACY_WORKFLOW_DIGEST = '0470785c506ff4f81af69a1fae222daabfa8b3c992498e3b408a68466b5ac36a'
 LAYOUT = 'scripts/language_layout.py'
 # Blob IDs from the official pre-KB templates. Missing new files are added,
 # never replace arbitrary customer files that happen to use the same name.
@@ -33,15 +31,9 @@ PR_PREFIX = 'seenical-kb-v1-'
 LANGUAGE_PR_PREFIX = 'seenical-language-upgrade-'
 
 
-def template_files(headers):
-    # Read the pinned archive once. Only send the build files as UTF-8 Git tree
-    # entries. Do not copy template articles, customer settings or sample assets.
-    response = requests.get(f'{languages.TEMPLATE_API}/zipball/{KB_REF}', headers=headers, timeout=25)
-    response.raise_for_status()
-    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
-        root = archive.namelist()[0].split('/')[0]
-        return {path: archive.read(f'{root}/{path}').decode('utf-8')
-                for path in (*OLD_BLOBS, *NEW_FILES)}
+def template_files():
+    # Publish only the reviewed build files, never site settings or content.
+    return {path: (KB_TEMPLATE / path).read_bytes().decode('utf-8') for path in (*OLD_BLOBS, *NEW_FILES)}
 
 
 def standard_file(repo, parent, branch, path, item):
@@ -52,12 +44,8 @@ def standard_file(repo, parent, branch, path, item):
     if path == LAYOUT:
         return languages.known_layout_builder(repo.read(path, parent))
     if path == WORKFLOW:
-        workflow = repo.read(path, parent).replace(f'      - {branch}\n'.encode(), b'      - master\n', 2)
-        return hashlib.sha256(workflow).hexdigest() in {
-            languages.LEGACY_WORKFLOW_SHA256, languages.GITHUB_WAIT_WORKFLOW_SHA256,
-            languages.CONNECTOR_WAIT_WORKFLOW_SHA256, languages.QUEUED_WAIT_WORKFLOW_SHA256,
-            languages.LONG_WAIT_WORKFLOW_SHA256, languages.SUBMIT_ONLY_WORKFLOW_SHA256,
-            LEGACY_WORKFLOW_DIGEST}
+        workflow = languages.normalized_workflow(repo.read(path, parent), branch)
+        return workflow is not None and (blob_sha(workflow) in OLD_BLOBS[path] or languages.is_legacy_workflow(workflow))
     return False
 
 
@@ -179,7 +167,7 @@ def upgrade(repo, site, info, revision, current_site, deployment, *, has_preview
     if not (info.get('permissions') or {}).get('push') or info.get('archived') or info.get('disabled'):
         return {'status': 'permission'}
     use_pr = site['commit_type'] == 'pull_request'
-    snapshot = [info['id'], name, branch, parent, use_pr, KB_REF]
+    snapshot = [info['id'], name, branch, parent, use_pr, KB_REVISION]
     if flat:
         if revision is not None:
             return {'status': 'changed'}
@@ -213,7 +201,7 @@ def upgrade(repo, site, info, revision, current_site, deployment, *, has_preview
 
 
 def publish(repo, branch, parent, tree_sha, manifest, use_pr, check_current):
-    files = template_files(repo.headers)
+    files = template_files()
     # Leave the end of the file untouched for normal Connector patch_level updates.
     manifest.pop('kb_template_version', None)
     files['seenical.json'] = languages.json_bytes({'kb_template_version': 1, **manifest}).decode()

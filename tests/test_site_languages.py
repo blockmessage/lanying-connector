@@ -1,4 +1,3 @@
-import base64
 import copy
 import hashlib
 import json
@@ -48,6 +47,27 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual('new', languages.adopt_growai_repository(
             repo, 'new', 'master', site, layout, 'seenical.json', final))
         repo.create_commit.assert_called_once()
+
+    @patch.object(languages, 'Repository')
+    def test_adoption_only_repairs_the_official_formatter_from_local_files(self, template):
+        repo = Mock()
+        layout = languages.layout_for('en', {'default_language': 'en', 'overrides': {}})
+        path = 'scripts/subdirectory_summary.py'
+        repo.json.return_value = None
+        repo.request.return_value = {'tree': {'sha': 'tree'}}
+        repo.blob.side_effect = lambda content: content
+        repo.create_commit.return_value = ('new', 'tree2')
+        with patch.object(languages, 'LEGACY_SUMMARY_FORMATTER', hashlib.sha256(b'old').hexdigest()):
+            for script in (b'old', b'custom'):
+                repo.read.side_effect = lambda name, *args, **kw: script if name == path else None
+                languages.adopt_growai_repository(repo, 'base', 'master', {'language': 'en'}, layout,
+                                                  'seenical.json', {}, book={'plugins': ['lanying-grow-ai']})
+                changes = repo.create_commit.call_args.args[2]
+                if script == b'old':
+                    self.assertEqual((languages.LEGACY_TEMPLATE / path).read_bytes(), changes[path]['sha'])
+                else:
+                    self.assertNotIn(path, changes)
+        template.assert_not_called()
 
     def test_combined_layout_save_keeps_manifest_fields_and_batch_language(self):
         settings = {'default_language': 'zh-hans', 'overrides': {'en': {}}}
@@ -124,17 +144,12 @@ class SiteLanguagesTest(unittest.TestCase):
     def test_patch_only_replaces_the_known_deployment_workflow(self):
         path = '.github/workflows/build.yml'
         old = b'push:\n      - master\npull_request:\n      - master\nold callback\n'
-        new = old.replace(b'old callback', b'deployment request submitted')
-        repo = Mock()
-        with patch.object(languages, 'LEGACY_WORKFLOW_SHA256', hashlib.sha256(old).hexdigest()), \
-                patch.object(languages, 'Repository') as official:
-            official.return_value.request.return_value = {'content': base64.b64encode(new)}
-            updated = languages.updated_deployment_workflow(repo, old.replace(b'master', b'main'), 'main')
-            official.return_value.request.assert_called_once_with(
-                'GET', f'git/blobs/{languages.SUBMIT_WORKFLOW_BLOB}', missing_ok=True)
-            self.assertEqual(new.replace(b'master', b'main'), updated)
+        new = (languages.LEGACY_TEMPLATE / path).read_bytes()
+        with patch.object(languages, 'LEGACY_WORKFLOW_SHA256', hashlib.sha256(old).hexdigest()):
+            updated = languages.updated_deployment_workflow(old.replace(b'master', b'main'), 'main')
+            self.assertEqual(new.replace(b'      - master\n', b'      - main\n', 2), updated)
             for content in (new, old + b'custom step', old.replace(b'master', b'main', 1), None):
-                self.assertIsNone(languages.updated_deployment_workflow(repo, content, 'main'))
+                self.assertIsNone(languages.updated_deployment_workflow(content, 'main'))
 
     def test_asset_priority_patches_official_builder_once_on_single_and_multilingual_sites(self):
         path = 'scripts/language_layout.py'
@@ -167,20 +182,16 @@ class SiteLanguagesTest(unittest.TestCase):
                 files[path] = script + b'# custom build\n'
                 self.assertEqual({}, apply())
 
-    @patch.object(languages, 'Repository')
-    def test_native_build_upgrade_installs_the_make_target_and_helper_together(self, template):
+    def test_native_build_upgrade_installs_the_make_target_and_helper_together(self):
         makefile = b'build:\n\t$(GITBOOK) build\n\t$(MAKE) refine\n'
         files = {'Makefile': makefile}
         repo = Mock()
         set_repository_files(repo, files)
         with patch.object(languages, 'TEMPLATE_MAKEFILE_SHA256', hashlib.sha256(makefile).hexdigest()):
             changes = {}
-            template.return_value.request.return_value = None
             languages.patch_native_build(repo, 'head', changes)
-            self.assertEqual({}, changes)
-            template.return_value.request.return_value = {'content': base64.b64encode(b'official helper')}
-            languages.patch_native_build(repo, 'head', changes)
-            self.assertEqual(b'official helper', changes[languages.NATIVE_BUILD_SCRIPT])
+            self.assertEqual((languages.LEGACY_TEMPLATE / languages.NATIVE_BUILD_SCRIPT).read_bytes(),
+                             changes[languages.NATIVE_BUILD_SCRIPT])
             self.assertIn(b'python3 scripts/build_languages.py $(GITBOOK)', changes['Makefile'])
             for current in (changes, {'Makefile': makefile + b'# custom'},
                             {'Makefile': makefile, languages.NATIVE_BUILD_SCRIPT: b'custom helper'}):
@@ -198,12 +209,8 @@ class SiteLanguagesTest(unittest.TestCase):
         def apply():
             return languages.repository_patches(repo, 'sha', 'master', {'language': 'en'}, layout,
                                                 'seenical.json', manifest, book={'plugins': ['seenical']})
-        with patch.object(languages, 'GITHUB_WAIT_WORKFLOW_SHA256', hashlib.sha256(b'old wait').hexdigest()), \
-                patch.object(languages, 'Repository') as template:
+        with patch.object(languages, 'GITHUB_WAIT_WORKFLOW_SHA256', hashlib.sha256(b'old wait').hexdigest()):
             repo.read.return_value = b'old wait'
-            template.return_value.request.return_value = None
-            self.assertEqual({}, apply())
-            template.return_value.request.return_value = {'content': base64.b64encode(b'submission accepted')}
             updated = apply()
             self.assertEqual({path}, set(updated))
             repo.read.return_value = updated[path]['sha']
@@ -238,11 +245,9 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.blob.side_effect = lambda data: data
         def sync(previous):
             current, path, manifest = languages.read_site_layout(repo, 'head', site)
-            with patch.object(languages, 'Repository') as template:
-                template.return_value.read.return_value = b'new renderer\ndef main():\ncombined reader'
-                languages.sync(repo, 'master', '', 'head', current, site,
-                               lambda settings, book, changed: transform(settings, book, 'org', 'docs', 'master', changed),
-                               None, manifest=manifest, layout_path=path, previous=languages.book_sync_state(previous))
+            languages.sync(repo, 'master', '', 'head', current, site,
+                           lambda settings, book, changed: transform(settings, book, 'org', 'docs', 'master', changed),
+                           None, manifest=manifest, layout_path=path, previous=languages.book_sync_state(previous))
             call = repo.commit.call_args
             settings = {k: entry['sha'] for k, entry in call.args[1].items()}
             upgrade = {k: entry['sha'] for k, entry in call.kwargs['patch_entries'].items()}
@@ -278,7 +283,8 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual({'template': 'seenical', 'repository_version': 1, 'patch_level': 1, **expected_layout},
                          json.loads(upgrade['seenical.json']))
         self.assertIsNone(upgrade['site-layout.json'])
-        self.assertEqual(b'old renderer\ndef main():\ncombined reader', upgrade[script_path])
+        self.assertTrue(upgrade[script_path].startswith(b'old renderer\ndef main():\n'))
+        self.assertIn(b'seenical.json', upgrade[script_path])
         files.update(settings)
         before_patch = dict(files)
         files.update(upgrade)
@@ -334,12 +340,12 @@ class SiteLanguagesTest(unittest.TestCase):
         self.assertEqual({'seenical.json', 'site-layout.json'}, set(changes))
         self.assertTrue(json.loads(changes['seenical.json']['sha'])['extra'])
         workflow_path = '.github/workflows/build.yml'
-        with patch.dict(files, {workflow_path: b'old build'}), \
-                patch.object(languages, 'LEGACY_WORKFLOW_SHA256', hashlib.sha256(b'old build').hexdigest()), \
-                patch.object(languages, 'Repository') as official:
-            official.return_value.request.return_value = {'content': base64.b64encode(b'deployment request submitted')}
+        old = b'push:\n      - master\npull_request:\n      - master\nold build'
+        with patch.dict(files, {workflow_path: old.replace(b'master', b'main')}), \
+                patch.object(languages, 'LEGACY_WORKFLOW_SHA256', hashlib.sha256(old).hexdigest()):
             changes = run_patch(book)
-            self.assertEqual(b'deployment request submitted', changes[workflow_path]['sha'])
+            expected = (languages.LEGACY_TEMPLATE / workflow_path).read_bytes()
+            self.assertEqual(expected.replace(b'      - master\n', b'      - main\n', 2), changes[workflow_path]['sha'])
             self.assertEqual({'seenical.json', 'site-layout.json', workflow_path}, set(changes))
             migrated = languages.repository_patches(repo, 'head', 'main', site, layout, 'seenical.json',
                                                     {'template': 'seenical', 'repository_version': 1},
@@ -1125,10 +1131,9 @@ class SiteLanguagesTest(unittest.TestCase):
         repo.read.side_effect = lambda path, *args, **opts: workflow if path.endswith('build.yml') else None
         repo.request.return_value = {'tree': [
             languages.entry(path, path) for path in ['README.md', 'SUMMARY.md', 'AGENTS.md', 'en/wiki/page.md']]}
-        template.return_value.read.return_value = b'template'
         with patch.object(languages, 'FLAT_WORKFLOWS', {hashlib.sha256(workflow).hexdigest()}):
             entries = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master', adopt=True)
-        self.assertEqual({languages.LEGACY_TEMPLATE_REF}, {call.args[1] for call in template.return_value.read.call_args_list})
+        template.assert_not_called()
         self.assertEqual('en/wiki/page.md', entries['zh-hans/en/wiki/page.md']['sha'])
         self.assertNotIn('AGENTS.md', entries)
         self.assertNotIn('zh-hans/AGENTS.md', entries)
@@ -1141,11 +1146,23 @@ class SiteLanguagesTest(unittest.TestCase):
                 languages.sync(repo, 'master', '', 'base', current, {'language': 'zh-hans', 'site_languages': settings}, None, None)
         repo.commit.assert_not_called()
 
+    def test_flat_migration_preserves_mixed_workflow_branches(self):
+        repo = Mock()
+        repo.json.return_value = {'language': 'en'}
+        official = b'push:\n      - master\npull_request:\n      - master\nmake refine release_finish'
+        set_repository_files(repo, {'.github/workflows/build.yml': official.replace(b'master', b'main', 1)})
+        with patch.object(languages, 'FLAT_WORKFLOWS', {hashlib.sha256(official).hexdigest()}):
+            for adopt in (True, False):
+                with self.assertRaisesRegex(ValueError, 'workflow'):
+                    languages.legacy_upgrade_entries(repo, 'base', 'en', 'main', adopt=adopt)
+        repo.blob.assert_not_called()
+
     def test_flat_migrations_stop_before_writing_custom_exclusions_or_downloads(self):
         repo = Mock()
         workflow = b'make refine release_finish'
         repo.json.return_value = {'language': 'zh-hans', 'plugins': ['lanying-grow-ai']}
-        for path in ('.gitignore', '.ignore', '.bookignore', 'scripts/docs/download.txt', 'tests/example-data.json'):
+        for path in ('.gitignore', '.ignore', '.bookignore', 'scripts/docs/download.txt',
+                     'tests/example-data.json', languages.NATIVE_BUILD_SCRIPT):
             with self.subTest(path=path), patch.object(languages, 'FLAT_WORKFLOWS', {hashlib.sha256(workflow).hexdigest()}):
                 set_repository_files(repo, {'README.md': b'home', 'SUMMARY.md': b'contents',
                                             '.github/workflows/build.yml': workflow, path: b'custom'})
@@ -1167,13 +1184,12 @@ class SiteLanguagesTest(unittest.TestCase):
             for name in ['README.md', 'SUMMARY.md', 'AGENTS.md', 'articles/AGENTS.md', 'articles/guide.md', 'assets/logo.png']
         ] + [languages.entry('scripts/subdirectory_summary.py', '73c1bc6dff5661be5c1325de733ef3deea3f6a65'),
              languages.entry('tests/test_subdirectory_summary.py', '83a598ae28837a1ac63f3ce43362e4ed910dda87')]}
-        def read_template(path, ref):
-            self.assertEqual('d75451318b6f59abd44a62fda0d10d4d7fcc2489', ref)
-            return b'python3 scripts/build_languages.py' if path == 'Makefile' else b'template'
-
-        template.return_value.read.side_effect = read_template
+        repo.blob.side_effect = lambda data: data
         changes = languages.legacy_upgrade_entries(repo, 'base', 'zh-hans', 'master')
-        self.assertIn('scripts/build_languages.py', changes)
+        template.assert_not_called()
+        self.assertEqual((languages.LEGACY_TEMPLATE / languages.NATIVE_BUILD_SCRIPT).read_bytes(),
+                         changes[languages.NATIVE_BUILD_SCRIPT]['sha'])
+        self.assertIn(b'python3 scripts/build_languages.py', changes['Makefile']['sha'])
         self.assertNotIn('AGENTS.md', changes)
         self.assertNotIn('zh-hans/AGENTS.md', changes)
         self.assertEqual('sha-articles/AGENTS.md', changes['zh-hans/articles/AGENTS.md']['sha'])
@@ -1372,6 +1388,7 @@ class SiteLanguagesTest(unittest.TestCase):
                 template.assert_not_called()
 
     @patch.object(languages, 'Repository')
+    @patch.object(languages, 'LEGACY_SUMMARY_FORMATTER', hashlib.sha256(b'old').hexdigest())
     def test_seenical_adds_localized_template_homepages(self, template):
         for primary, added, seed in (
                 ('zh-hans', 'en', 'scripts/home/en.md'), ('en', 'zh-hans', 'zh-hans/README.md'),
@@ -1381,7 +1398,8 @@ class SiteLanguagesTest(unittest.TestCase):
                 homepage = '# Localized heading\n\n## Quick start\n'.encode()
                 template.return_value.read.return_value = homepage
                 repo = Mock()
-                set_repository_files(repo, {f'{primary}/README.md': b'# Custom home'})
+                script = 'scripts/subdirectory_summary.py'
+                set_repository_files(repo, {f'{primary}/README.md': b'# Custom home', script: b'old'})
                 book = {'pluginsConfig': {'edit-link': {'base': 'github'}, 'seenical': {}}}
                 repo.json.side_effect = lambda path, *_args, **_opts: book if path == 'book.json' else None
                 repo.blob.side_effect = lambda data: data
@@ -1391,6 +1409,11 @@ class SiteLanguagesTest(unittest.TestCase):
                 languages.sync(repo, 'master', '', 'parent', current, site,
                                lambda _site, config, _changed: config, None)
                 template.return_value.read.assert_called_once_with(seed, 'master')
+                patches = repo.commit.call_args.kwargs['patch_entries']
+                if added in ('zh-hant', 'ja'):
+                    self.assertEqual((languages.LEGACY_TEMPLATE / script).read_bytes(), patches[script]['sha'])
+                else:
+                    self.assertNotIn(script, patches)
                 entries = repo.commit.call_args.args[1]
                 self.assertEqual(homepage, entries[f'{added}/README.md']['sha'])
                 self.assertNotIn(f'{primary}/README.md', entries)

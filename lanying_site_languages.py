@@ -74,9 +74,8 @@ URL_FIELDS = {'hook_sentence_image', 'official_website_url', 'lanying_link'}
 # Only build tooling is copied when the administrator explicitly adds a language.
 TEMPLATE_REPOSITORY = 'lanying-ai/seenical-gitbook'
 TEMPLATE_API = f'https://api.github.com/repos/{TEMPLATE_REPOSITORY}'
-# Flat-site upgrades copy a fixed file list. Keep that builder and its workflow
-# together at the last compatible revision before the eight-section template.
-LEGACY_TEMPLATE_REF = 'd75451318b6f59abd44a62fda0d10d4d7fcc2489'
+# Legacy builder d754513 with the existing customer deployment workflow.
+LEGACY_TEMPLATE = Path(__file__).resolve().parent / 'templates' / 'seenical-legacy'
 # Official zh-hans subtree IDs, not commit IDs. A retry can cross a template
 # release, but must never remove a directory containing a customer's edits.
 KNOWN_CHINESE_SEEDS = {
@@ -94,7 +93,6 @@ QUEUED_WAIT_WORKFLOW_SHA256 = '89b580d066372ffdd11dd742243dc9a58cbc295e990733f25
 LONG_WAIT_WORKFLOW_SHA256 = 'f59e594889807f1d41e50ca1ae704bbd4af70c3d1360045e0ab7935eeca3525a'
 SUBMIT_ONLY_WORKFLOW_SHA256 = '910fb9c040671e341d87f18e06558745b711f39e445dff83d43d999985744aca'
 SUBMIT_WORKFLOW_BLOB = 'a30e95a81b642ad6c9f698e0004c3767df4ebecd'
-COMBINED_LAYOUT_REF = '6b9463cc777603edf4577b4406d2d594f81fb307'
 # The three official pre-manifest builders share main(), but render different public URLs.
 LEGACY_LAYOUT_BUILDERS = {
     'ff642382573b7e7715b39ed3adc5b4a0248bd882763f23f044867cfdda57b762',
@@ -254,26 +252,31 @@ def read_site_layout(repository, parent, site, *, base_dir=''):
     return layout, 'seenical.json', manifest
 
 
-def updated_deployment_workflow(repository, workflow, branch):
+def normalized_workflow(workflow, branch):
     if not workflow:
         return
     master_trigger = b'      - master\n'
     site_trigger = f'      - {branch}\n'.encode()
     normalized = workflow.replace(site_trigger, master_trigger, 2)
+    # A site can intentionally use different branches for pushes and PRs.
     if normalized != workflow and normalized.replace(master_trigger, site_trigger, 2) != workflow:
         return
-    if hashlib.sha256(normalized).hexdigest() not in (LEGACY_WORKFLOW_SHA256, GITHUB_WAIT_WORKFLOW_SHA256,
-                                                       CONNECTOR_WAIT_WORKFLOW_SHA256, QUEUED_WAIT_WORKFLOW_SHA256,
-                                                       LONG_WAIT_WORKFLOW_SHA256, SUBMIT_ONLY_WORKFLOW_SHA256):
+    return normalized
+
+
+def is_legacy_workflow(normalized):
+    return hashlib.sha256(normalized).hexdigest() in (
+        LEGACY_WORKFLOW_SHA256, GITHUB_WAIT_WORKFLOW_SHA256, CONNECTOR_WAIT_WORKFLOW_SHA256,
+        QUEUED_WAIT_WORKFLOW_SHA256, LONG_WAIT_WORKFLOW_SHA256, SUBMIT_ONLY_WORKFLOW_SHA256)
+
+
+def updated_deployment_workflow(workflow, branch):
+    normalized = normalized_workflow(workflow, branch)
+    if not normalized or not is_legacy_workflow(normalized):
         return
-    blob = Repository(TEMPLATE_API, repository.headers).request(
-        'GET', f'git/blobs/{SUBMIT_WORKFLOW_BLOB}', missing_ok=True)
-    if blob is None:
-        # Connector can be deployed before the new template. Recheck on the next sync.
-        return
-    updated = base64.b64decode(blob['content'])
+    updated = (LEGACY_TEMPLATE / '.github/workflows/build.yml').read_bytes()
     if normalized != workflow:
-        updated = updated.replace(master_trigger, site_trigger, 2)
+        updated = updated.replace(b'      - master\n', f'      - {branch}\n'.encode(), 2)
     return updated
 
 
@@ -307,7 +310,7 @@ def layout_patch_v1(repository, parent, manifest, layout, workflow, script, *, u
         entries[path] = content
 
     if digest in LEGACY_LAYOUT_BUILDERS:
-        official = Repository(TEMPLATE_API, repository.headers).read(script_path, COMBINED_LAYOUT_REF)
+        official = (LEGACY_TEMPLATE / script_path).read_bytes()
         main = b'\ndef main():\n'
         # Keep the site's renderer; replace just its configuration-reading entry point.
         put(script_path, script[:script.index(main)] + official[official.index(main):])
@@ -378,11 +381,7 @@ def patch_native_build(repository, parent, changes):
         return
     if repository.read(NATIVE_BUILD_SCRIPT, parent, optional=True) is not None:
         return
-    template = Repository(TEMPLATE_API, repository.headers)
-    blob = template.request('GET', f'git/blobs/{NATIVE_BUILD_BLOB}', missing_ok=True)
-    if blob is None:
-        return
-    changes[NATIVE_BUILD_SCRIPT] = base64.b64decode(blob['content'])
+    changes[NATIVE_BUILD_SCRIPT] = (LEGACY_TEMPLATE / NATIVE_BUILD_SCRIPT).read_bytes()
     changes['Makefile'] = makefile.replace(
         b'build:\n\t$(GITBOOK) build\n\t$(MAKE) refine',
         b'build: build-native\n\t$(MAKE) refine\n\n.PHONY: build-native\nbuild-native:\n\tpython3 scripts/build_languages.py $(GITBOOK)')
@@ -461,7 +460,7 @@ def repository_patches(repository, parent, branch, site, layout, layout_path, ma
     upgrade_footer = seenical and footer in (['seenical@1.0.0'], ['seenical@1.0.1'])
     workflow_path = '.github/workflows/build.yml'
     workflow = repository.read(workflow_path, parent, optional=True) if seenical or level < 1 else None
-    replacement = updated_deployment_workflow(repository, workflow, branch) if seenical else None
+    replacement = updated_deployment_workflow(workflow, branch) if seenical else None
     entries = {}
     if replacement is not None:
         entries[workflow_path] = entry(workflow_path, repository.blob(replacement))
@@ -577,13 +576,13 @@ def adopt_growai_repository(repository, parent, branch, site, layout, layout_pat
                 raise ValueError('The site has custom build files. Cannot safely replace site-layout.json.')
             manifest = json.loads(changes['seenical.json'])
         workflow = repository.read('.github/workflows/build.yml', parent, optional=True)
-        updated_workflow = updated_deployment_workflow(repository, workflow, branch)
+        updated_workflow = updated_deployment_workflow(workflow, branch)
         if updated_workflow:
             changes['.github/workflows/build.yml'] = updated_workflow
         path = 'scripts/subdirectory_summary.py'
         formatter = repository.read(path, parent, optional=True)
         if formatter and hashlib.sha256(formatter).hexdigest() == LEGACY_SUMMARY_FORMATTER:
-            changes[path] = Repository(TEMPLATE_API, repository.headers).read(path, 'master')
+            changes[path] = (LEGACY_TEMPLATE / path).read_bytes()
     for path in ['book.json', *(f'{code}/book.json' for code in layout['languages'])]:
         local = book if path == 'book.json' else repository.json(path, parent, optional=True)
         if not local:
@@ -921,17 +920,15 @@ def flat_migration_conflicts(files):
 
 
 def legacy_upgrade_entries(repository, parent, primary, branch, *, adopt=False):
-    template = Repository(TEMPLATE_API, repository.headers)
     if repository.read('LANGS.md', parent, optional=True) is not None:
         raise ValueError('This repository already uses a custom language layout.')
     book = repository.json('book.json', parent)
     if (book.get('root', '.') != '.' or book.get('structure', {}).get('readme', 'README.md') != 'README.md'
             or (not adopt and book.get('language', primary) != primary)):
         raise ValueError('This repository uses a custom GitBook layout.')
-    workflow = repository.read('.github/workflows/build.yml', parent, optional=True)
+    workflow = normalized_workflow(repository.read('.github/workflows/build.yml', parent, optional=True), branch)
     if adopt:
-        normalized = (workflow or b'').replace(f'      - {branch}\n'.encode(), b'      - master\n', 2)
-        if hashlib.sha256(normalized).hexdigest() not in FLAT_WORKFLOWS:
+        if not workflow or hashlib.sha256(workflow).hexdigest() not in FLAT_WORKFLOWS:
             raise ValueError('The hosted site has a custom build workflow. Review it before upgrading.')
     elif workflow is None or b'make refine' not in workflow or b'release_finish' not in workflow:
         raise ValueError('This site is not using the standard build workflow.')
@@ -961,15 +958,10 @@ def legacy_upgrade_entries(repository, parent, primary, branch, *, adopt=False):
         dest = f'{primary}/{path}'
         entries[dest] = entry(dest, item['sha'], item['mode'])
         entries[path] = entry(path, None, item['mode'])
-    for path in ('.bookignore', 'Makefile', 'scripts/language_layout.py',
+    for path in ('.bookignore', 'Makefile', NATIVE_BUILD_SCRIPT, 'scripts/language_layout.py',
                  'scripts/subdirectory_summary.py', 'scripts/subdirectory_summary.html',
                  'scripts/subdirectory_summary_link.html', '.github/workflows/build.yml'):
-        data = template.read(path, LEGACY_TEMPLATE_REF)
-        if path == 'Makefile' and b'python3 scripts/build_languages.py' in data:
-            helper = template.read(NATIVE_BUILD_SCRIPT, LEGACY_TEMPLATE_REF)
-            if NATIVE_BUILD_SCRIPT in paths and repository.read(NATIVE_BUILD_SCRIPT, parent) != helper:
-                raise ValueError(f'The site uses a customized {NATIVE_BUILD_SCRIPT}. Review it before upgrading.')
-            entries[NATIVE_BUILD_SCRIPT] = entry(NATIVE_BUILD_SCRIPT, repository.blob(helper))
+        data = (LEGACY_TEMPLATE / path).read_bytes()
         if path == '.github/workflows/build.yml':
             data = data.replace(b'- master\n', f'- {branch}\n'.encode(), 2)
         if adopt and path in paths and path != '.github/workflows/build.yml':
@@ -1527,7 +1519,7 @@ def sync(repository, branch, base_dir, parent, current, site, transform, image_b
             script_path = path('scripts/subdirectory_summary.py')
             script = repository.read(script_path, parent, optional=True)
             if script and hashlib.sha256(script).hexdigest() == LEGACY_SUMMARY_FORMATTER:
-                updated = Repository(TEMPLATE_API, repository.headers).read('scripts/subdirectory_summary.py', template_ref)
+                updated = (LEGACY_TEMPLATE / 'scripts/subdirectory_summary.py').read_bytes()
                 patch_entries[script_path] = entry(script_path, repository.blob(updated))
     if before_publish:
         before_publish()

@@ -1,27 +1,40 @@
-import io
+import hashlib
 import json
 import unittest
-import zipfile
 from unittest.mock import MagicMock, patch
 
 import lanying_site_template as kb
 from test_grow_ai_patch import load_grow_ai
 
 
-class TemplateArchiveTest(unittest.TestCase):
-    def test_build_files_and_workflow_come_from_one_pinned_archive(self):
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, 'w') as bundle:
-            for path in (*kb.OLD_BLOBS, *kb.NEW_FILES, 'book.json', 'zh-hans/README.md'):
-                bundle.writestr('template/' + path, 'from archive: ' + path)
-        with patch.object(kb.requests, 'get') as download, patch.object(kb.requests, 'request') as api:
-            download.return_value.content = archive.getvalue()
-            files = kb.template_files({})
-            download.assert_called_once_with(f'https://api.github.com/repos/lanying-ai/seenical-gitbook/zipball/{kb.KB_REF}',
-                                             headers={}, timeout=25)
-            api.assert_not_called()
+class TemplateBundleTest(unittest.TestCase):
+    def test_upgrade_only_uses_the_reviewed_local_build_files(self):
+        with patch('requests.sessions.Session.request', side_effect=AssertionError('unexpected network request')):
+            files = kb.template_files()
         self.assertEqual(set(files), set(kb.OLD_BLOBS) | set(kb.NEW_FILES))
-        self.assertEqual(files[kb.WORKFLOW], 'from archive: ' + kb.WORKFLOW)
+        # Preserve the exact files used by pending upgrades and PR retries.
+        digest = hashlib.sha256()
+        for path, content in sorted(files.items()):
+            digest.update(path.encode() + b'\0' + content.encode() + b'\0')
+        self.assertEqual('02b323286a5f9c209406834094918f49ad71d758556359174930386406dd887c', digest.hexdigest())
+
+    def test_migrated_site_can_upgrade_on_either_default_branch(self):
+        repo = MagicMock()
+        repo.json.return_value = {'language': 'en', 'plugins': ['seenical']}
+        repo.request.return_value = {'tree': [kb.languages.entry(p, 'old') for p in ('README.md', 'SUMMARY.md')]}
+        repo.blob.side_effect = kb.blob_sha
+        for branch in ('master', 'main'):
+            with self.subTest(branch=branch):
+                repo.read.side_effect = [None, b'make refine release_finish']
+                entries = kb.languages.legacy_upgrade_entries(repo, 'base', 'en', branch)
+                workflow = (kb.languages.LEGACY_TEMPLATE / kb.WORKFLOW).read_bytes()
+                workflow = workflow.replace(b'- master\n', f'- {branch}\n'.encode(), 2)
+                self.assertEqual(kb.blob_sha(workflow), entries[kb.WORKFLOW]['sha'])
+                repo.read.side_effect = None
+                repo.read.return_value = workflow
+                tree = [item for item in entries.values() if item['sha']]
+                tree.extend(kb.languages.entry(p, 'old') for p in ('LANGS.md', 'book.json'))
+                self.assertEqual({}, kb.preflight(repo, 'head', branch, {'languages': ['en']}, {'tree': tree}))
 
 
 class TemplateUpgradeTest(unittest.TestCase):
@@ -53,8 +66,8 @@ class TemplateUpgradeTest(unittest.TestCase):
         self.app.lanying_redis.redis_get = lambda *args: 'receipt'
         self.app.publication_stage = MagicMock(return_value='building')
         self.extra_files = {}
-        files = patch.object(kb, 'template_files', side_effect=lambda headers: {'Makefile': 'v1'})
-        self.download = files.start()
+        files = patch.object(kb, 'template_files', return_value={'Makefile': 'v1'})
+        self.load_files = files.start()
         self.addCleanup(files.stop)
 
     def read(self, path, ref, optional=False):
@@ -333,7 +346,7 @@ class TemplateUpgradeTest(unittest.TestCase):
         check = self.run_action()
         self.assertFalse(check['via_pr'])
         self.assertFalse(self.writes)
-        self.download.assert_not_called()
+        self.load_files.assert_not_called()
         result = self.run_action(check['revision'])
         self.assertEqual({'status': 'submitted', 'version': 1, 'sha': 'v1'}, result)
         self.assertFalse(self.pulls)
@@ -375,11 +388,11 @@ class TemplateUpgradeTest(unittest.TestCase):
 
     def test_policy_changes_during_upload_do_not_advance_branch(self):
         rev = self.run_action()['revision']
-        def download(headers):
+        def load_files():
             self.site['commit_type'] = 'pull_request'
             return {'Makefile': 'v1'}
 
-        self.download.side_effect = download
+        self.load_files.side_effect = load_files
         self.assertEqual('changed', self.run_action(rev)['status'])
         self.assertEqual(['git/trees', 'git/commits'], [p for _, p, _ in self.writes])
         self.assertEqual('v0', self.parent)
@@ -416,6 +429,18 @@ class TemplateUpgradeTest(unittest.TestCase):
         self.assertEqual('review', self.run_action(rev)['status'])
         self.assertEqual(['git/trees', 'git/trees', 'pulls'], [p for _, p, _ in self.writes])
 
+    def test_mixed_push_and_pr_branches_block_upgrade_before_writes(self):
+        official = (kb.languages.LEGACY_TEMPLATE / kb.WORKFLOW).read_bytes()
+        for trigger in (b'push', b'pull_request'):
+            with self.subTest(trigger=trigger):
+                section = trigger + b':\n    branches:\n      - '
+                mixed = official.replace(section + b'master\n', section + b'main\n')
+                self.tree[kb.WORKFLOW] = kb.blob_sha(mixed)
+                self.extra_files[kb.WORKFLOW] = mixed
+                self.assertEqual([kb.WORKFLOW], self.run_action().get('conflicts'))
+                self.load_files.assert_not_called()
+                self.assertFalse(self.writes)
+
     def test_flat_site_custom_files_and_unsupported_version_never_written(self):
         self.tree.update({'Makefile': 'custom', 'assets/kb.css': 'custom', kb.WORKFLOW: 'custom'})
         self.assertEqual(sorted(['Makefile', 'assets/kb.css', kb.WORKFLOW]), self.run_action()['conflicts'])
@@ -444,11 +469,11 @@ class TemplateUpgradeTest(unittest.TestCase):
             del self.site[field]
         self.assertFalse(self.writes)
 
-        def start_preview(headers):
+        def start_preview():
             self.site['active_preview_id'] = 'later'
             return {}
 
-        self.download.side_effect = start_preview
+        self.load_files.side_effect = start_preview
         self.assertEqual('changed', self.run_action(revision)['status'])
         self.assertEqual('v0', self.parent)
 

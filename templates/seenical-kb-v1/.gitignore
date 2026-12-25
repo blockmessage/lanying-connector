@@ -1,0 +1,77 @@
+node_modules
+.DS_Store
+.vscode/
+_book
+
+.build/
+.gitbook-cli/
+book.tar.gz
+
+__pycache__/
+
+# Local Skill installations and credentials
+.env
+.env.*
+/.codex/
+/.agents/skills/
+/.claude/skills/
+/skills/paige-writing-*/
+/skills/seenical-writing-*/
+/skills/seenical-api/
+/skills/seenical-console/
+/skills/seenical-product-onboarding/
+skills-manifest.json
+
+# Console downloads can contain a plain-text Admin Token. GitBook 3 only supports simple wildcards.
+admin.token.*.txt
+seenical-api.token.*.txt
+
+# Match the original ZIP and browser copies such as " (1)" without hiding other attachments.
+paige-writing-*-codex.zip
+paige-writing-*-codex (*).zip
+paige-writing-*-claude.zip
+paige-writing-*-claude (*).zip
+paige-writing-*-workbuddy.zip
+paige-writing-*-workbuddy (*).zip
+paige-writing-*-portable.zip
+paige-writing-*-portable (*).zip
+seenical-writing-*-codex.zip
+seenical-writing-*-codex (*).zip
+seenical-writing-*-claude.zip
+seenical-writing-*-claude (*).zip
+seenical-writing-*-workbuddy.zip
+seenical-writing-*-workbuddy (*).zip
+seenical-writing-*-portable.zip
+seenical-writing-*-portable (*).zip
+seenical-skills-codex.zip
+seenical-skills-codex (*).zip
+seenical-skills-claude.zip
+seenical-skills-claude (*).zip
+seenical-skills-workbuddy.zip
+seenical-skills-workbuddy (*).zip
+seenical-skills-portable.zip
+seenical-skills-portable (*).zip
+seenical-api-codex.zip
+seenical-api-codex (*).zip
+seenical-api-claude.zip
+seenical-api-claude (*).zip
+seenical-api-workbuddy.zip
+seenical-api-workbuddy (*).zip
+seenical-api-portable.zip
+seenical-api-portable (*).zip
+seenical-console-codex.zip
+seenical-console-codex (*).zip
+seenical-console-claude.zip
+seenical-console-claude (*).zip
+seenical-console-workbuddy.zip
+seenical-console-workbuddy (*).zip
+seenical-console-portable.zip
+seenical-console-portable (*).zip
+seenical-product-onboarding-codex.zip
+seenical-product-onboarding-codex (*).zip
+seenical-product-onboarding-claude.zip
+seenical-product-onboarding-claude (*).zip
+seenical-product-onboarding-workbuddy.zip
+seenical-product-onboarding-workbuddy (*).zip
+seenical-product-onboarding-portable.zip
+seenical-product-onboarding-portable (*).zip
