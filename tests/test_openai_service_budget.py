@@ -668,7 +668,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             probe = stack.enter_context(mock.patch.object(m.lanying_image, 'calculate_tokens', return_value=image_tokens))
             # Select the real OpenAI adapter without loading unrelated vendors.
             dispatch = stack.enter_context(mock.patch.object(m.lanying_vendor, 'chat', create=True,
-                side_effect=lambda _app, _vendor, prepared, preset: vendor.chat(prepared, preset, model_config)))
+                side_effect=lambda _app, _vendor, prepared, preset, model_config: vendor.chat(prepared, preset, model_config)))
             request = stack.enter_context(mock.patch.object(vendor.requests, 'request', return_value=response))
             normalized = m.normalize_card_message(msg)
             m.maybe_save_image_msg(config, normalized)
@@ -2396,6 +2396,32 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual('error', send.call_args.args[2]['ai']['result'])
             self.assertEqual('request-1', send.call_args.args[2]['seenical_tool_request']['request_id'])
 
+    def test_client_tool_resume_recovers_requested_model_for_formatting_and_billing(self):
+        m = importlib.import_module('openai_service')
+        request = {'app_id': 'app', 'request_id': 'req', 'chatbot_id': 'bot',
+                   'continuation': {'vendor': 'openai', 'model': 'gpt-6-luna',
+                                    'preset': {'model': 'gpt-4', 'messages': [], 'max_tokens': 128}}}
+        cfg = {'model': 'gpt-6-luna', 'requested_model': 'gpt-4', 'token_limit': 10000}
+        with ExitStack() as stack:
+            def stub(obj, key, value=None):
+                return stack.enter_context(mock.patch.object(obj, key, return_value=value, create=True))
+
+            stub(m.lanying_config, 'get_lanying_connector', {})
+            stub(m.lanying_chatbot, 'get_chatbot', {})
+            stub(m.lanying_agent_tools, 'record_resume_status')
+            lookup = stub(m.lanying_vendor, 'get_chat_model_config', cfg)
+            stub(m.lanying_vendor, 'prepare_chat', {})
+            stub(m, 'check_message_deduct_failed', {'result': 'ok'})
+            stub(m, 'check_message_limit', {'result': 'ok'})
+            stub(m, 'get_preset_auth_info', {})
+            stub(m, 'append_message')
+            dispatch = stub(m, 'invoke_chat_model', m.ModelResponse({}, {}, None))
+            tools = stub(m, 'run_chat_tools', m.ToolRunResult({'deferred_client_tool': True}, {}, 0, False, 0, [], []))
+            m.resume_client_tool_request(request, {'result': 'ok'})
+            lookup.assert_called_once_with('app', 'openai', 'gpt-4')
+            self.assertIs(cfg, dispatch.call_args.args[4])
+            self.assertIs(cfg, tools.call_args.args[4])
+
     def test_client_tool_empty_summary_uses_outcome_to_choose_notice(self):
         m = importlib.import_module('openai_service')
         request = {'app_id': 'app', 'request_id': 'req', 'tool_name': '创建生成计划',
@@ -2503,7 +2529,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         usage = dict(prompt_tokens=10, completion_tokens=2, total_tokens=12)
         for mode in ('stream', 'nonstream', 'partial', 'empty'):
             with self.subTest(mode=mode), ExitStack() as stack:
-                def chat(app, vendor, prepared, request):
+                def chat(app, vendor, prepared, request, model_config):
                     trace = prepared['chatbot_trace']
                     trace.update(call_id='attempt', vendor=vendor, model=model['model'])
                     response = dict(result='ok', _chatbot_trace=(trace, time.monotonic()), reply='')
@@ -3081,7 +3107,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         stub(m.lanying_agent_tools, 'apply_active_skills', side_effect=lambda a, c, ms, fs: (ms, fs))
         stub(m.lanying_agent_tools, 'filter_supported_client_functions', side_effect=lambda a, c, fs: fs)
         stub(m.lanying_redis, 'get_redis_connection')
-        stub(m, 'chat_or_force_function_call', side_effect=lambda a, c, v, info, p: adapter.chat(info, p, {}))
+        stub(m, 'chat_or_force_function_call', side_effect=lambda a, c, v, info, p, model_config: adapter.chat(info, p, {}))
         upstream = stub(adapter.requests, 'request').return_value
         return m, config, upstream, stub
 
@@ -3999,6 +4025,42 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertEqual(400, usage['prompt_tokens'])
             self.assertEqual(420, usage['total_tokens'])
 
+    def test_missing_usage_uses_effective_tokenizer_for_stream_and_nonstream(self):
+        m = importlib.import_module('openai_service')
+        preset = {'model': 'gpt-4o', 'messages': []}
+        cfg = {'type': 'chat', 'vendor': 'openai', 'model': 'gpt-6-luna', 'requested_model': 'gpt-4o'}
+        with mock.patch.object(m, 'calcMessagesTokens', return_value=200) as inputs, \
+             mock.patch.object(m, 'calcMessageTokens', return_value=3605) as outputs:
+            response = {'reply': 'answer'}
+            m.complete_chat_usage('app', preset, response, cfg)
+            stream = m.StreamAccounting()
+            stream.add_delta(0, {'content': 'answer'})
+            streamed = stream.response('app', preset, 'openai', model_config=cfg)
+            self.assertEqual(response['usage'], streamed['usage'])
+            self.assertEqual(3805, streamed['usage']['total_tokens'])
+            for counter in (inputs, outputs):
+                self.assertEqual([('gpt-6-luna', 'openai')] * 2, [call.args[2:] for call in counter.call_args_list])
+            self.assertEqual('gpt-4o', preset['model'])
+
+    def test_backup_billing_does_not_change_the_next_tool_call(self):
+        m = importlib.import_module('openai_service')
+        primary = {'model': 'gpt-4', 'vendor': 'azure', 'quota': 39.11}
+        backup = {'model': 'gpt-6-luna', 'vendor': 'openai', 'requested_model': 'gpt-4', 'quota': 0.43}
+        preset = {'model': 'gpt-4', 'messages': []}
+        first = {'result': 'ok', 'reply': '', '_billing_model_config': backup,
+                 'tool_calls': [{'id': 'a', 'function': {'name': 'query', 'arguments': '{}'}}]}
+        with (
+            mock.patch.object(m, 'build_openclaw_reply_ext', return_value={}),
+            mock.patch.object(m, 'add_debug_message'),
+            mock.patch.object(m, 'handle_function_call', return_value={'result': 'ok', 'reply': 'next'}) as tool,
+            mock.patch.object(m, 'add_message_statistic') as bill,
+        ):
+            m.run_chat_tools('app', {}, 'azure', {}, primary, m.Prompt(preset, False, {}),
+                             m.ModelResponse(first, preset, None), {}, {}, 'share', {}, {})
+            self.assertIs(primary, tool.call_args.args[5])
+            self.assertEqual([backup, primary], [call.args[4] for call in bill.call_args_list])
+            self.assertNotIn('_billing_model_config', first)
+
     def test_fallback_usage_uses_resolved_provider_tokenizer(self):
         m = importlib.import_module('openai_service')
         encoding = types.SimpleNamespace(encode=lambda text, **kwargs: list(text))
@@ -4181,6 +4243,36 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             sent = json.loads(post.call_args.kwargs['data'])
             self.assertNotIn('reasoning_effort', sent)
             self.assertEqual('gpt-6.2-sol', sent['model'])
+
+    def test_forwarding_only_normalizes_sampling_and_budget_for_replacements(self):
+        m = importlib.import_module('openai_service')
+        for original in ('openai/gpt-4', 'gpt-4', 'openai/gpt-6-luna'):
+            request = mock.Mock(path='/v1/chat/completions')
+            request.get_data.return_value = json.dumps({'model': original, 'messages': [],
+                                                        'temperature': 0.25, 'logprobs': True, 'top_logprobs': 2, 'max_tokens': 320})
+            with mock.patch.object(m.requests, 'post', create=True) as post:
+                m.forward_request('app', request, {}, False, 'json', None, 'gpt-6-luna')
+            sent = json.loads(post.call_args.kwargs['data'])
+            self.assertEqual('gpt-6-luna', sent['model'])
+            if original.endswith('gpt-4'):
+                self.assertNotIn('temperature', sent)
+                self.assertNotIn('max_tokens', sent)
+                self.assertNotIn('logprobs', sent)
+                self.assertNotIn('top_logprobs', sent)
+                self.assertEqual(320, sent['max_completion_tokens'])
+            else:
+                self.assertEqual(0.25, sent['temperature'])
+                self.assertEqual(320, sent['max_tokens'])
+
+    def test_dispatch_keeps_quota_model_when_request_crosses_cutoff(self):
+        m = importlib.import_module('openai_service')
+        preset = {'model': 'gpt-4o', 'messages': []}
+        before = {'model': 'gpt-4o', 'token_limit': 128000, 'quota': 8}
+        with mock.patch.object(m.lanying_vendor, 'get_chat_model_config', side_effect=AssertionError('reselected'), create=True), \
+             mock.patch.object(m, 'calcMessagesTokens', return_value=1), \
+             mock.patch.object(m.lanying_vendor, 'chat', return_value={'result': 'ok', 'reply': 'ok'}, create=True) as chat:
+            m.invoke_chat_model('app', {}, 'openai', {}, before, m.Prompt(preset, False, {}))
+            self.assertIs(before, chat.call_args.kwargs['model_config'])
 
     def test_retired_mini_forwarding_and_usage(self):
         m = importlib.import_module('openai_service')
@@ -4798,7 +4890,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 side_effect=lambda _config, _app_id, _model_config, preset: preset),
             mock.patch.object(
                 m, 'chat_or_force_function_call',
-                side_effect=lambda _app_id, _config, _vendor, _prepare, preset:
+                side_effect=lambda _app_id, _config, _vendor, _prepare, preset, model_config:
                 sent_presets.append(preset) or {'reply': 'ok'}),
             mock.patch.object(
                 m.lanying_openai_compat, 'normalize_vendor_response',

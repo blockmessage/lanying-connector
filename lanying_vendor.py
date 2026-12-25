@@ -1106,9 +1106,9 @@ def list_models(app_id, *, custom_vendors=None):
             if config['type'] == 'chat':
                 actual = lanying_openai_compat.resolve_chat_model(vendor, config['model'])
                 if actual != config['model']:
-                    # Keep the alias visible to existing clients, with the effective price and limits.
+                    # Saved selections still need the effective price and limits.
                     target = next(c for c in iter_configs if c['type'] == 'chat' and c['model'] == actual)
-                    new_config = dict(target, model=config['model'])
+                    new_config = dict(target, model=config['model'], hidden=True, replacement_model=actual)
                     new_config.pop('is_default', None)
             _sanitize_model_config(new_config)
             new_config['vendor'] = vendor
@@ -1384,6 +1384,8 @@ def chat_with_same_model_retry(module, vendor, prepare_info, preset, model_confi
     for i in range(try_times):
         try:
             resp = _chat_attempt(module, vendor, prepare_info, preset, model_config)
+            # Only the connector may select a backup rate, never a provider response.
+            resp.pop('_billing_model_config', None)
             if 'result' in resp and resp['result'] == 'ok':
                 return resp
         except Exception as e:
@@ -1488,6 +1490,9 @@ def do_chat_retry(vendor, prepare_info, preset, resp, unique_id):
                         if 'result' in new_resp and new_resp['result'] == 'ok':
                             logging.info(f"chat backup success | app_id:{app_id}, vendor:{vendor}, model:{model}, new_vendor:{new_vendor}, new_model:{new_model}")
                             async_send_message_with_filter(f'【蓝莺Connector】AI Chat 切换厂商，新厂商返回成功, id:{unique_id}, vendor:{vendor}, model:{model}, new_vendor:{new_vendor}, new_model:{new_model}', f'ai_switch_{new_vendor}')
+                            # Only a retired OpenAI backup changes the existing billing policy.
+                            if new_model_config.get('requested_model'):
+                                new_resp['_billing_model_config'] = new_model_config
                             return new_resp
                         else:
                             async_send_message_with_filter(f'【蓝莺Connector】AI Chat 切换厂商，新厂商返回失败, id:{unique_id}, vendor:{vendor}, model:{model}, new_vendor:{new_vendor}, new_model:{new_model}', f'ai_switch_{new_vendor}')

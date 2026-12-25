@@ -1,9 +1,28 @@
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import lanying_openai_compat as compat
 
 
 class OpenAICompatTests(unittest.TestCase):
+    def test_retirements_switch_at_utc_midnight_without_restart(self):
+        for cutoff, aliases in (
+            (datetime(2027, 1, 14, tzinfo=timezone.utc), dict.fromkeys(
+                ['gpt-4o', 'gpt-4o-mini', 'gpt-4o-mini-2024-07-18', 'gpt-4.1', 'gpt-4.1-mini'], 'gpt-6-luna')),
+            (datetime(2027, 4, 1, tzinfo=timezone.utc), {'gpt-5.4-nano': 'gpt-6-luna', 'gpt-5.1': 'gpt-6-luna'}),
+        ):
+            with patch.object(compat, 'datetime') as clock:
+                for old, target in aliases.items():
+                    clock.now.return_value = cutoff - timedelta(seconds=1)
+                    self.assertEqual(old, compat.resolve_chat_model('openai', old))
+                    clock.now.return_value = cutoff
+                    self.assertEqual(target, compat.resolve_chat_model('openai', old))
+                    clock.now.assert_called_with(timezone.utc)
+                    self.assertEqual(old, compat.resolve_chat_model('custom_vendor_a', old))
+                for other in ('gpt-5.4-mini', 'gpt-4o-audio-preview', 'dall-e-3', 'whisper-1'):
+                    self.assertEqual(other, compat.resolve_chat_model('openai', other))
+
     def test_message_assist_keeps_vendor_reply_whitespace(self):
         reply = ' \n{  "text": "hi"  }\t'
         self.assertEqual(reply, compat.vendor_reply_text(reply, {'preserve_reply_whitespace': True}))

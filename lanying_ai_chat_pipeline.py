@@ -187,7 +187,7 @@ def invoke_chat_model(app_id, config, vendor, prepare_info, model_config,
                       normalize_vendor_response):
     model_preset = transform_preset(
         config, app_id, model_config, prompt.preset)
-    response = chat_call(app_id, config, vendor, prepare_info, model_preset)
+    response = chat_call(app_id, config, vendor, prepare_info, model_preset, model_config=model_config)
     response = normalize_vendor_response(response)
     logging.info(f"vendor response | vendor:{vendor}, result:{response.get('result')}")
     if response.get('result') != 'error':

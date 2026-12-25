@@ -225,6 +225,8 @@ def list_model_options(app_id):
     seen = set()
     for config in lanying_vendor.list_models(app_id, custom_vendors=providers.values()):
         vendor = config['vendor']
+        if vendor == 'openai' and config['type'] == 'chat' and config.get('hidden') and not config.get('replacement_model'):
+            continue
         key = (vendor, config['type'], config['model'])
         if key in seen:
             continue
@@ -239,7 +241,8 @@ def list_model_options(app_id):
         for kind in options:
             if supports_model(kind, config, handler):
                 options[kind].append({field: config[field] for field in
-                                      ('vendor', 'model', 'vendor_show_name', 'model_show_name') if field in config})
+                                      ('vendor', 'model', 'vendor_show_name', 'model_show_name',
+                                       'replacement_model') if field in config})
     return options
 
 

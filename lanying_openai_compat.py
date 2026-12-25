@@ -1,10 +1,29 @@
 import copy
 import json
 import logging
+from datetime import date, datetime, timezone
+
+
+# Only built-in OpenAI chat IDs. Never rewrite saved presets or custom provider IDs.
+_RETIRED_CHAT = {
+    'gpt-5-mini', 'gpt-5-nano', 'gpt-4.1-nano',
+    'gpt-3.5-turbo', 'gpt-3.5-turbo-0125', 'gpt-3.5-turbo-1106',
+    'gpt-4o-2024-05-13', 'gpt-4', 'gpt-4-turbo', 'gpt-4-turbo-2024-04-09',
+    'gpt-5', 'o1', 'o3', 'o4-mini',
+}
+# https://developers.openai.com/api/docs/deprecations
+_CHAT_CUTOFFS = {
+    **dict.fromkeys(('gpt-4o', 'gpt-4o-mini', 'gpt-4o-mini-2024-07-18', 'gpt-4.1', 'gpt-4.1-mini'), date(2027, 1, 14)),
+    **dict.fromkeys(('gpt-5.4-nano', 'gpt-5.1'), date(2027, 4, 1)),
+}
 
 
 def resolve_chat_model(vendor, model):
-    if vendor == 'openai' and model == 'gpt-5-mini':
+    if vendor != 'openai' or not isinstance(model, str):
+        return model
+    cutoff = _CHAT_CUTOFFS.get(model)
+    if model in _RETIRED_CHAT or (cutoff and datetime.now(timezone.utc).date() >= cutoff):
+        # Keep tool calls available on the same Chat Completions endpoint.
         return 'gpt-6-luna'
     return model
 

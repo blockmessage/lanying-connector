@@ -582,6 +582,7 @@ def handle_request(request, request_type):
         prepare_info = lanying_vendor.prepare_chat(app_id, vendor, auth_info, preset)
         response = lanying_vendor.chat(app_id, vendor, prepare_info, preset)
         response = lanying_openai_compat.normalize_vendor_response(response)
+        model_config = response.pop('_billing_model_config', model_config)
         stream = 'reply_generator' in response
         logging.info(f"forward request other vendor: vendor:{vendor}, stream:{stream}, result:{response.get('result')}")
         if response.get('result', '') == 'error':
@@ -701,6 +702,12 @@ def forward_request(app_id, request, auth_info, force_no_stream, request_type, f
             stream = False
         drop_stream_usage_line = False
         if request.path == '/v1/chat/completions' and model in ('gpt-6-luna', 'gpt-6.2-sol'):
+            if model == 'gpt-6-luna' and request_json.get('model', model) not in (model, 'openai/' + model):
+                if 'max_tokens' in request_json:
+                    request_json.setdefault('max_completion_tokens', request_json.pop('max_tokens'))
+                for key in ('stop', 'temperature', 'top_p', 'presence_penalty', 'frequency_penalty',
+                            'logprobs', 'top_logprobs'):
+                    request_json.pop(key, None)
             request_json = lanying_openai_compat.apply_openai_chat_model(request_json, model)
         elif 'model' in request_json and request_json['model'] != model:
             request_json['model'] = model
@@ -1640,6 +1647,8 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
     function_messages = []
     subsequent_messages = []
     while True:
+        # A backup applies only to this response. A tool continuation starts on the original route.
+        billing_config = response.pop('_billing_model_config', model_config)
         is_stream = 'reply_generator' in response
         stream_failed = False
         if response.get('result') == 'error':
@@ -1730,8 +1739,9 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
             if stream_failed and not accounting.has_work():
                 _log_chatbot_output(response, reply, failed=True)
                 break
-            stream_response = accounting.response(app_id, model_response.preset, vendor,
-                                                  response.get('_estimated_prompt_tokens'), completed=not stream_failed)
+            stream_response = accounting.response(
+                app_id, model_response.preset, vendor, response.get('_estimated_prompt_tokens'),
+                completed=not stream_failed, model_config=billing_config)
             # Settle all candidates before selecting the reply for IM delivery.
             response['reply'] = stream_response['reply']
             response['finish_reason'] = stream_finish_reason
@@ -1745,7 +1755,7 @@ def run_chat_tools(app_id, config, vendor, prepare_info, model_config, prompt,
             response['reply'] = response['choices'][0]['message'].get('refusal') or ''
         _log_chatbot_output(response, reply if is_stream else response.get('reply'), stream_failed)
         add_message_statistic(
-            app_id, config, prompt.preset, response, model_config)
+            app_id, config, prompt.preset, response, billing_config)
         if is_stream:
             response['reply'] = reply
         if stream_failed:
@@ -1863,7 +1873,11 @@ def resume_client_tool_request(request_info, execution_result):
         preset = copy.deepcopy(continuation.get('preset', {}))
         vendor = str(continuation.get('vendor') or preset.get('vendor') or config.get('vendor', 'openai'))
         model = str(continuation.get('model') or preset.get('model', ''))
-        model_config = lanying_vendor.get_chat_model_config(app_id, vendor, model)
+        # The snapshot stores the effective ID, but the preset keeps the requested ID.
+        requested = preset.get('model') or model
+        if requested != model and lanying_openai_compat.resolve_chat_model(vendor, requested) != model:
+            requested = model
+        model_config = lanying_vendor.get_chat_model_config(app_id, vendor, requested)
         if model_config is None:
             raise ValueError('model configuration no longer exists')
         preset = lanying_openai_compat.limit_completion_tokens(preset, model_config)
@@ -2778,7 +2792,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
                     function_messages.append(function_message)
                     if continue_chat:
                         preset_maybe_vision = maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset)
-                        response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision)
+                        response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision, model_config=model_config)
                         logging.info(f"vendor function response | vendor:{vendor}, result:{response.get('result')}")
                     else:
                         response = {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
@@ -2860,7 +2874,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
             function_messages.append(function_message)
             if continue_chat:
                 preset_maybe_vision = maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset)
-                response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision)
+                response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision, model_config=model_config)
                 logging.info(f"vendor function response | vendor:{vendor}, result:{response.get('result')}")
                 return response
             return {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
@@ -2882,7 +2896,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
         function_messages.append(function_message)
         if continue_chat:
             preset_maybe_vision = maybe_transform_preset_to_vision_preset(config, app_id, model_config, preset)
-            response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision)
+            response = chat_or_force_function_call(app_id, config, vendor, prepare_info, preset_maybe_vision, model_config=model_config)
             logging.info(f"vendor function response | vendor:{vendor}, result:{response.get('result')}")
             return response
         return {'result': 'ok', 'reply': '', 'usage': {'completion_tokens': 0, 'prompt_tokens': 0, 'total_tokens': 0}}
@@ -2909,7 +2923,7 @@ def _append_function_result_and_continue(app_id, config, tool_call, tool_call_id
         preset_for_model = maybe_transform_preset_to_vision_preset(
             config, app_id, model_config, preset)
         response = chat_or_force_function_call(
-            app_id, config, vendor, prepare_info, preset_for_model)
+            app_id, config, vendor, prepare_info, preset_for_model, model_config=model_config)
         return lanying_openai_compat.normalize_vendor_response(response)
     return {
         'result': 'ok', 'reply': '',
@@ -3889,7 +3903,7 @@ def build_fallback_usage_for_stat(app_id, preset, response, model_config, estima
     usage = lanying_openai_compat.normalize_usage(response.get('usage')) or {}
     model_type = model_config.get('type')
     vendor = model_config.get('vendor', '')
-    model = preset.get('model', '')
+    model = model_config['model'] if model_config.get('requested_model') else preset.get('model', '')
     total = usage.get('total_tokens')
     encoding = message_encoding(app_id, vendor, model, provider_module) if provider_module is not None else None
     if 'completion_tokens' not in usage:
@@ -5373,7 +5387,10 @@ class StreamAccounting:
     def add_usage(self, counts):
         lanying_openai_compat.merge_stream_usage(self.usage, counts)
 
-    def response(self, app_id, preset, vendor, estimated_prompt_tokens=None, completed=True):
+    def response(self, app_id, preset, vendor, estimated_prompt_tokens=None, completed=True, model_config=None):
+        if model_config and model_config.get('requested_model'):
+            vendor = model_config['vendor']
+            preset = dict(preset, model=model_config['model'])
         messages = []
         calls = None
         for index, (text, reasoning, tools) in self.choices.items():
@@ -5406,7 +5423,7 @@ class StreamAccounting:
     def settle(self, app_id, config, preset, vendor, model_config, completed):
         if not completed and not self.has_work():
             return None
-        response = self.response(app_id, preset, vendor, completed=completed)
+        response = self.response(app_id, preset, vendor, completed=completed, model_config=model_config)
         add_message_statistic(app_id, config, preset, response, model_config)
         return response['usage']
 
@@ -7470,7 +7487,7 @@ def image_edit_check_image_and_mask(config, app_id, function_args):
                 }
     return {'result': 'error', 'message': 'fail to get image from image_id'}
 
-def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset):
+def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset, *, model_config=None):
     force_call_finish_list = config.get('force_call_finish_list', [])
     functions = lanying_openai_compat.get_tools_as_functions(preset)
     for function in functions:
@@ -7501,10 +7518,15 @@ def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset):
                 }
     # Final guard also covers tool continuations and vision-preset transforms.
     # Do not remove instructions, tool definitions or the current turn to fit.
-    model = preset['model']
-    model_config = lanying_vendor.get_chat_model_config(app_id, vendor, model)
-    input_tokens = (calcMessagesTokens(app_id, preset.get('messages', []), model, vendor)
-                    + calc_functions_tokens_for_model(app_id, functions, model, vendor, model_config))
+    # Keep the model selected for quota checks through dispatch, even across a UTC cutoff.
+    if model_config is None:
+        model_config = lanying_vendor.get_chat_model_config(app_id, vendor, preset['model'])
+    model = model_config['model'] if model_config.get('requested_model') else preset['model']
+    def count_input(model, vendor, model_config):
+        return (calcMessagesTokens(app_id, preset.get('messages', []), model, vendor)
+                + calc_functions_tokens_for_model(app_id, functions, model, vendor, model_config))
+
+    input_tokens = count_input(model, vendor, model_config)
     input_limit = lanying_token_budget.input_budget(
         model_token_limit(model_config), get_completion_budget_tokens(preset),
         model_config.get('input_token_limit'))
@@ -7515,9 +7537,14 @@ def chat_or_force_function_call(app_id, config, vendor, prepare_info, preset):
                 'msg': lanying_config.get_message_too_long(app_id)}
     message_id = config.get('request_msg_id')
     trace = dict(source='chatbot', app_id=app_id, message_id=message_id,
-                 request_id=str(message_id or uuid.uuid4().hex), requested_model=model)
+                 request_id=str(message_id or uuid.uuid4().hex), requested_model=preset['model'])
     response = lanying_openai_compat.normalize_vendor_response(
-        lanying_vendor.chat(app_id, vendor, dict(prepare_info, chatbot_trace=trace), preset))
+        lanying_vendor.chat(app_id, vendor, dict(prepare_info, chatbot_trace=trace), preset, model_config=model_config))
+    if '_billing_model_config' in response:
+        model_config = response['_billing_model_config']
+        model, vendor = model_config['model'], model_config['vendor']
+        # The original route's estimate used a different tokenizer.
+        input_tokens = count_input(model, vendor, model_config) if 'reply_generator' in response else None
     if 'reply_generator' in response:
         # Reuse this request's input estimate if the stream omits usage. Tool
         # continuations have a different prompt from the initial model call.

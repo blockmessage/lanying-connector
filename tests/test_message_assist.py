@@ -527,7 +527,10 @@ class MessageAssistTest(unittest.TestCase):
                 assist.parse_result({'reply': 'Hello'}, {'tool': tool, 'target_language': 'en'})
             self.assertEqual(10027, error.exception.code)
 
-    def test_message_assist_sends_the_configured_openai_reasoning_effort(self):
+    @patch('lanying_openai_compat.datetime')
+    def test_message_assist_sends_the_configured_openai_reasoning_effort(self, clock):
+        from datetime import datetime
+        clock.now.return_value = datetime(2026, 12, 25)
         import lanying_config
         import lanying_vendor as vendor
         import lanying_vendor_openai as openai
@@ -541,10 +544,10 @@ class MessageAssistTest(unittest.TestCase):
         )
         options = (
             ('gpt-6.1-terra', 'none'), ('gpt-6.2-sol', None),
-            ('gpt-5-mini', 'none'), ('gpt-5', 'minimal'), ('gpt-5-nano', 'minimal'),
+            ('gpt-5-mini', 'none'), ('gpt-5', 'none'), ('gpt-5-nano', 'none'),
             ('gpt-5.1', 'none'), ('gpt-5.2', 'none'),
             ('gpt-5.4', 'none'), ('gpt-5.4-mini', 'none'), ('gpt-5.4-nano', 'none'),
-            ('o1', 'low'), ('o3', 'low'), ('o4-mini', 'low'),
+            ('o1', 'none'), ('o3', 'none'), ('o4-mini', 'none'),
             ('gpt-4.1-mini', None),
         )
         with patch.dict(sys.modules, {'services': types.SimpleNamespace(openai_service=ai)}), \
@@ -573,7 +576,7 @@ class MessageAssistTest(unittest.TestCase):
                     preset = chat.call_args.args[3]
                     config = chat.call_args.kwargs['model_config']
                     outgoing = openai.format_preset(preset, config)
-                    if model == 'gpt-5-mini':
+                    if model in ('gpt-5', 'o1', 'o3', 'o4-mini', 'gpt-5-mini', 'gpt-5-nano'):
                         self.assertEqual('gpt-6-luna', outgoing['model'])
                         self.assertEqual(model, config['requested_model'])
                         self.assertEqual(0.43, config['quota'])
@@ -586,6 +589,46 @@ class MessageAssistTest(unittest.TestCase):
                     else:
                         self.assertEqual(effort, outgoing['reasoning_effort'])
                         self.assertNotIn('reasoning_effort', openai.format_preset({'model': model}, config))
+
+    @patch('lanying_openai_compat.datetime')
+    def test_retired_catalog_matches_runtime_and_keeps_old_presets(self, clock):
+        from datetime import datetime
+        import lanying_vendor as vendor
+        import lanying_vendor_openai as openai
+        for day, count in ((datetime(2026, 12, 25), 14), (datetime(2027, 1, 14), 19), (datetime(2027, 4, 1), 21)):
+            clock.now.return_value = day
+            models = {m['model']: m for m in vendor.list_models('app', custom_vendors=[])
+                      if m['vendor'] == 'openai' and m['type'] == 'chat'}
+            aliases = [row for row in models.values() if row.get('replacement_model')]
+            self.assertEqual(count, len(aliases))
+            for row in aliases:
+                self.assertEqual('gpt-6-luna', row['replacement_model'])
+                target = models[row['replacement_model']]
+                self.assertTrue(row['hidden'])
+                self.assertFalse(row.get('is_default'))
+                self.assertFalse(target.get('hidden'))
+                cfg = vendor.get_chat_model_config('app', 'openai', row['model'])
+                self.assertEqual(target['quota'], cfg['quota'])
+                self.assertEqual(target['quota'], row['quota'])
+                preset = {'model': row['model'], 'temperature': 1, 'max_tokens': 234, 'stop': ['END']}
+                self.assertEqual({'model': target['model'], 'max_completion_tokens': 234},
+                                 openai.format_preset(preset, cfg))
+                self.assertEqual(row['model'], preset['model'])
+                tools = [{'type': 'function', 'function': {'name': 'lookup'}}]
+                sent = openai.format_preset(dict(preset, tools=tools), cfg)
+                self.assertEqual(tools, sent['tools'])
+                self.assertEqual('none', sent['reasoning_effort'])
+
+    def test_model_options_hide_old_builtin_ids_without_a_replacement(self):
+        import lanying_vendor as vendor
+        custom = {'vendor_id': 'custom_vendor_local', 'name': 'Local', 'vendor_type': 'openai', 'model_config': []}
+        with patch.object(vendor, 'get_vendor_list', return_value={'data': {'list': [custom]}}):
+            rows = assist.list_model_options('app')['chat']
+        models = {(row['vendor'], row['model']): row for row in rows}
+        for old in ('gpt-4-32k', 'gpt-3.5-turbo-16k'):
+            self.assertNotIn(('openai', old), models)
+        self.assertEqual('gpt-6-luna', models['openai', 'gpt-4']['replacement_model'])
+        self.assertNotIn('replacement_model', models['custom_vendor_local', 'gpt-4'])
 
     def test_builtin_alias_lists_actual_quota_and_limits_without_becoming_default(self):
         import lanying_vendor as vendor

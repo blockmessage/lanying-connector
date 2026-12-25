@@ -210,6 +210,25 @@ class VendorBridgeTests(unittest.TestCase):
         out = lanying_vendor.get_module("app", "custom_vendor_1")
         self.assertIs(out, _NativeModule)
 
+    def test_azure_backup_carries_luna_rate_only_for_the_successful_replacement(self):
+        v = lanying_vendor
+        preset = {'model': 'gpt-4', 'messages': []}
+        primary = v.get_chat_model_config('app', 'azure', 'gpt-4')
+        prepare = {'auth_info': {'app_id': 'app', 'key_type': 'share'}}
+        with (
+            mock.patch.object(v, 'async_send_message_with_filter'),
+            mock.patch.object(v.lanying_config, 'get_lanying_connector_share_auth_info', return_value={'api_key': 'test'}),
+            mock.patch.object(v.lanying_vendor_azure, 'chat', side_effect=[
+                {'result': 'error', 'status_code': 404},
+                {'result': 'ok', 'reply': 'primary', '_billing_model_config': {'quota': 0}}]),
+            mock.patch.object(v.lanying_vendor_openai, 'chat', return_value={'result': 'ok', 'reply': 'backup'}),
+        ):
+            result = v.chat('app', 'azure', prepare, preset, model_config=primary)
+            self.assertEqual(v.get_chat_model_config('app', 'openai', 'gpt-4'), result['_billing_model_config'])
+            self.assertEqual('gpt-6-luna', result['_billing_model_config']['model'])
+            self.assertNotIn('_billing_model_config', v.chat('app', 'azure', prepare, preset, model_config=primary))
+            self.assertEqual('gpt-4', primary['model'])
+
     def test_chat_retry_skips_slack_for_custom_vendor(self):
         notices = []
         prepare_info = {"auth_info": {"key_type": "self"}}
@@ -347,7 +366,8 @@ class VendorBridgeTests(unittest.TestCase):
                     self.assertLogs(level='INFO') as captured:
                 result = invoke_chat_model('app', {}, 'openai', auth, {}, Prompt(preset, False, {}),
                     lambda config, app, model, p: p,
-                    lambda app, cfg, vendor, prepared, p: lanying_vendor.chat(app, vendor, prepared, p),
+                    lambda app, cfg, vendor, prepared, p, model_config: lanying_vendor.chat(
+                        app, vendor, prepared, p, model_config=model_config),
                     lanying_vendor.lanying_openai_compat.normalize_vendor_response)
             self.assertEqual(upstream.json.return_value, result.response['response'])
             self.assertGreater(post.call_count, 1)

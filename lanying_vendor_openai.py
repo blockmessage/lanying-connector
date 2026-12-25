@@ -709,6 +709,9 @@ def encoding_for_model(model):
 
 def format_preset(preset, model_config):
     preset = lanying_openai_compat.limit_completion_tokens(preset, model_config)
+    # Use the effective model before selecting token, role and sampling parameters.
+    if model_config.get('is_origin_vendor') and model_config.get('requested_model'):
+        preset['model'] = model_config['model']
     model = preset.get('model', '')
     is_modern_reasoning_model = _is_modern_reasoning_model(model)
     support_fields = ['model', "messages", "tools", "tool_choice", "temperature", "top_p", "n", "stop", "presence_penalty", "frequency_penalty", "logit_bias", "user", "stream"]

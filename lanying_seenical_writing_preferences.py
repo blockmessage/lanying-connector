@@ -161,7 +161,7 @@ def _complete(app_id, actor, chatbot, messages):
         model_config)
     with omit_model_log_content():
         prepare_info = lanying_vendor.prepare_chat(app_id, vendor, auth_info, preset)
-        result = ai.chat_or_force_function_call(app_id, config, vendor, prepare_info, preset)
+        result = ai.chat_or_force_function_call(app_id, config, vendor, prepare_info, preset, model_config=model_config)
         if result.get('result') == 'ok':
             ai.add_message_statistic(app_id, config, preset, result, model_config)
     return result
