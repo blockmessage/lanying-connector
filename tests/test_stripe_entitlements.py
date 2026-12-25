@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 from sqlalchemy import create_engine
 import lanying_stripe_entitlements as stripe
+import lanying_gift_quota as credits
 from test_gift_quota import FakeRedis
 
 
@@ -61,6 +62,70 @@ class StripeEntitlementTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             stripe.apply(dict(doc, revision=2, pack_points=3000))
         self.assertEqual(1800, stripe.state('app')['message_allowance'])
+
+    def balance_pack(self, points=1000):
+        credits.metadata.create_all(self.db)
+        doc = dict(self.value, environment='balance', subscription_id='sub_balance_app',
+                   product_id=7052, base_points=800, pack_points=points, message_allowance=800+points)
+        stripe.apply(doc)
+        return dict(doc, revision=2, pack_points=3000, message_allowance=3800)
+
+    def test_expired_pack_difference_is_permanent_and_retries_do_not_restore_spent_credits(self):
+        change = self.balance_pack()
+        end = change['period_end']
+        self.domain_sync.side_effect = [RuntimeError('lost response'), {'result': 'ok'}]
+        with mock.patch.object(stripe.time, 'time', return_value=end):
+            with self.assertRaises(RuntimeError):
+                stripe.apply(change)
+            stripe.apply(change)
+        self.domain_sync.side_effect = None
+        self.assertTrue(stripe.paused(stripe.overlay('app', {}), now=end))
+        self.assertEqual(2000, credits.status('app', purchased=True)['remaining'])
+        self.assertEqual(0, credits.status('app')['remaining'])
+        self.assertIsNone(credits.status('app', purchased=True)['expires_epoch'])
+        renewal = dict(change, revision=3, period_start=end, period_end=end+2592000)
+        stripe.apply(renewal)
+        used = credits.settle(dict(usage_id='use', app_id='app', quota=3900, occurred_epoch=end+1,
+                                   keys=['new-cycle'], package_allowance=3800), self.redis)
+        self.assertEqual(100, used['purchase_used'])
+        self.assertFalse(stripe.apply(change)['applied'])
+        stripe.apply(renewal)
+        self.assertEqual(1900, credits.status('app', now=end+400*86400, purchased=True)['remaining'])
+
+    def test_pack_delivered_before_expiry_is_not_compensated_on_late_retry(self):
+        change = self.balance_pack()
+        keys = extract('get_message_statistic_keys')
+        start_keys = keys(stripe.overlay('app', {}), 'app')
+        self.redis.hset(start_keys[0], 'message_count_quota', 1700)
+        with mock.patch.object(stripe.time, 'time', return_value=change['period_end']-1):
+            stripe.apply(change)
+        with mock.patch.object(stripe.time, 'time', return_value=change['period_end']+1):
+            stripe.apply(change)
+        current = stripe.overlay('app', {})
+        self.assertEqual(start_keys, keys(current, 'app'))
+        self.assertEqual(2100, current['message_per_month']-self.redis.hget(start_keys[0], 'message_count_quota'))
+        self.assertEqual(0, credits.status('app', purchased=True)['remaining'])
+
+    def test_late_first_pack_and_entitlement_roll_back_together(self):
+        change = self.balance_pack(0)
+        with mock.patch.object(stripe.time, 'time', return_value=change['period_end']+1):
+            with mock.patch.object(stripe, 'update', side_effect=RuntimeError('write failed')):
+                with self.assertRaises(RuntimeError):
+                    stripe.apply(change)
+            self.assertEqual(0, credits.status('app', purchased=True)['remaining'])
+            stripe.apply(change)
+            self.assertEqual(3000, credits.status('app', purchased=True)['remaining'])
+
+    def test_expired_scheduled_pack_renewal_and_stripe_never_grant_purchased_credits(self):
+        change = self.balance_pack()
+        end = change['period_end']
+        with mock.patch.object(stripe.time, 'time', return_value=end+3000000):
+            stripe.apply(dict(change, period_start=end, period_end=end+2592000))
+            card = dict(change, app_id='card', environment='live', subscription_id='sub_card')
+            stripe.apply(card)
+            stripe.apply(dict(card, revision=3, pack_points=10000, message_allowance=10800))
+        for app_id in ('app', 'card'):
+            self.assertEqual(0, credits.status(app_id, purchased=True)['remaining'])
 
     def test_repeat_and_old_projection_cannot_reset_entitlements(self):
         self.assertTrue(stripe.apply(self.value)['applied'])

@@ -91,6 +91,24 @@ def validate(data):
         raise ValueError('invalid traffic allowance')
 
 
+def _credit_late_pack(conn, previous, current):
+    """Only a first delivery after expiry can turn a paid pack increase into purchased credits."""
+    now = int(time.time())
+    if (current['environment'] != 'balance' or current['status'] != 'active'
+            or current['period_end'] > now or 'pack_points' not in current
+            or any(previous.get(k) != current[k] for k in
+                   ('status', 'subscription_id', 'product_id', 'period_start', 'period_end', 'base_points'))):
+        return
+    points = lanying_gift_quota.amount(current['pack_points']) - lanying_gift_quota.amount(previous['pack_points'])
+    if points > 0:
+        # The locked revision and this purchase commit together. A retry after a lost
+        # response (including a failed cache or domain sync) cannot grant it again.
+        conn.execute(lanying_gift_quota.grants.insert().values(
+            business_id=f"pack-late:{current['app_id']}:{current['revision']}",
+            app_id=current['app_id'], points=points, remaining=points, credit_source='manual',
+            granted_epoch=now, expires_epoch=lanying_gift_quota.NO_EXPIRY_EPOCH))
+
+
 def apply(data):
     validate(data)
     encoded = json.dumps(data, sort_keys=True, separators=(',', ':'))
@@ -104,6 +122,7 @@ def apply(data):
         if row['revision'] == data['revision'] and row['value_json'] != encoded:
             raise ValueError('stripe revision content mismatch')
         if row['revision'] < data['revision']:
+            _credit_late_pack(conn, json.loads(row['value_json']), data)
             conn.execute(update(entitlements).where(entitlements.c.app_id == data['app_id'])
                          .values(revision=data['revision'], value_json=encoded))
             current = data
