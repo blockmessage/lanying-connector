@@ -21,8 +21,8 @@ from lanying_workspace_github import blob_sha
 
 
 # Pin the reviewed seenical-gitbook/AGENTS.md blob. Never copy unpublished local files.
-GUIDE_SHA = 'c23f850923c8f3af9456b4c4610d9beb0972adb6'
-PREVIOUS_GUIDE_SHA = 'f03914578e5428d9c68237145cda2a817c33a2c4'
+GUIDE_SHA = '281d2624cc8c19b5e3fd7c17e526ca79c4ae069b'
+PREVIOUS_GUIDE_SHA = 'c23f850923c8f3af9456b4c4610d9beb0972adb6'
 HEAD = 'seenical-backfill-kb-agents'
 TITLE = 'Add Seenical authoring guidance to the knowledge base'
 
