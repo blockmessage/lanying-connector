@@ -228,6 +228,28 @@ class StripeEntitlementTest(unittest.TestCase):
                     self.assertEqual(allowed, stripe.site_access('site', 'brand.test')['allowed'])
                     self.assertEqual('normal' if allowed else 'stopped', stripe.hosting('app', None)['status'])
 
+    def test_balance_site_expiry_and_recovery_do_not_change_legacy_sites(self):
+        end = self.value['period_end']
+        plan = dict(self.value, environment='balance', subscription_id='sub_balance_app',
+                    product_id=7052, hosting_product_id=9853, message_allowance=800)
+        self.redis.hget = lambda key, site: 'legacy' if site == 'old' else 'app'
+        grow = types.SimpleNamespace(get_site=lambda *args: {'site_id': 'site'},
+            app_custom_domains=lambda app: [{'site_id': 'site', 'domain_name': 'brand.test'}],
+            sync_custom_domain_limit=self.domain_sync)
+        with mock.patch.dict(sys.modules, {'lanying_grow_ai': grow}), mock.patch.object(stripe.time, 'time') as now:
+            now.return_value = end - 1
+            stripe.apply(plan)
+            hosts = ('example.site.chatai101.com', 'brand.test')
+            for host in hosts:
+                self.assertTrue(stripe.site_access('site', host)['allowed'])
+            now.return_value = end
+            for host in hosts:
+                self.assertEqual('subscription_paused', stripe.site_access('site', host)['reason'])
+                self.assertEqual('allowed', stripe.site_access('old', host)['reason'])
+            stripe.apply(dict(plan, revision=2, period_start=end, period_end=end + 31 * 86400))
+            for host in hosts:
+                self.assertEqual('allowed', stripe.site_access('site', host)['reason'])
+
     def test_site_access_pause_and_infrastructure_failure_policy(self):
         stripe.apply(dict(self.value, status='paused'))
         self.redis.hget = lambda key, site: 'app'
