@@ -43,6 +43,7 @@ slow_queue = Celery('slow_queue',
              broker=lanying_redis.get_slow_task_redis_server())
 slow_queue.conf.timezone = 'Asia/Shanghai'
 slow_queue.conf.beat_schedule = {
+    'seenical_intake_tick': {'task': 'lanying_tasks.seenical_intake_tick', 'schedule': 60.0},
     'verify_notified_site_deployments': {
         'task': 'lanying_tasks.verify_notified_site_deployments',
         'schedule': 10.0
@@ -193,6 +194,18 @@ def seenical_materials_task(self, app_id):
     except Exception as exc:
         lanying_seenical_materials.mark_worker_interrupted(app_id, str(self.request.id))
         raise self.retry(exc=exc, countdown=15)
+
+
+@slow_queue.task
+def seenical_agent_run(app, run_id, body, change):
+    import lanying_intake_loops
+    lanying_intake_loops.execute(app, run_id, body, change)
+
+
+@slow_queue.task
+def seenical_intake_tick():
+    import lanying_intake_library
+    lanying_intake_library.tick()
 
 
 @slow_queue.task

@@ -255,6 +255,8 @@ def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seen
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if task_info.get('task_kind') == 'agent_task':
+        return {'result': 'error', 'message': 'Use the Agent task entry point'}
     if schedule not in ['on', 'off']:
         return {'result': 'error', 'message': 'schedule has an invalid value'}
     if schedule == 'on':
@@ -509,7 +511,7 @@ def loop_violation(app_id, task, task_id=None):
     return None
 
 
-def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False):
+def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenical=False, agent_config=None):
     now = int(time.time())
     app_id = task_setting.app_id
     limits = plan_limits(app_id)
@@ -523,7 +525,7 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
     if task_setting.loop_model is not None and not valid_loop_model(app_id, task_setting.loop_model):
         return {'result': 'error', 'message': 'Invalid LOOP model'}
     result = validate_task_chatbot(app_id, task_setting, loop_model=task_setting.loop_model,
-                                   pin_default=adopt_seenical)
+                                   pin_default=adopt_seenical and agent_config is None)
     if result['result'] == 'error':
         return result
     if (run_immediately and task_setting.cycle_type == 'none'
@@ -546,6 +548,9 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
     fields['create_time'] = now
     fields['task_id'] = task_id
     fields['schedule'] = 'on'
+    if agent_config is not None:
+        fields.update(task_kind='agent_task', task_config=json.dumps(agent_config),
+                      task_prompt=task_setting.prompt, schedule='off')
     fields['schedule_template'] = 'seenical' if adopt_seenical else 'growai'
     # Additive revision metadata used by the conversational patch API.  Old
     # readers ignore this field and old tasks lazily default to revision 0.
@@ -588,7 +593,7 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
     logging.info('create task finish | app_id:%s task_id:%s', app_id, task_id)
     cycle_type = task_info['cycle_type']
     cycle_interval = task_info['cycle_interval']
-    if cycle_type == 'cycle':
+    if cycle_type == 'cycle' and agent_config is None:
         result = lanying_schedule.create_schedule(cycle_interval, 'lanying_grow_ai', {'app_id':app_id, 'task_id':task_id})
         schedule_id = result['data']['schedule_id']
         update_task_field(app_id, task_id, "schedule_id", schedule_id)
@@ -633,6 +638,8 @@ def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=Fal
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if task_info.get('task_kind') == 'agent_task':
+        return {'result': 'error', 'message': 'Use the Agent task entry point'}
     if task_info.get('git_pool') and task_setting.keywords != task_info.get('keywords'):
         from lanying_product_raw import current_pool
         if not current_pool(app_id, task_info, editing=True):
@@ -911,6 +918,8 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if task_info.get('task_kind') == 'agent_task':
+        return {'result': 'error', 'message': 'Use the Agent task entry point'}
     normalized_result = _normalize_task_patch(changes)
     if normalized_result['result'] == 'error':
         return normalized_result
@@ -1289,7 +1298,7 @@ def get_task(app_id, task_id):
                 dto[key] = int(value)
             elif key in ["text_message_quota_usage", "image_message_quota_usage"]:
                 dto[key] = float(value)
-            elif key in ['file_list', 'deploy', 'site_id_list', 'embedding_condition', 'loop_model']:
+            elif key in ['file_list', 'deploy', 'site_id_list', 'embedding_condition', 'loop_model', 'task_config']:
                 dto[key] = json.loads(value)
             else:
                 dto[key] = value
@@ -1722,6 +1731,8 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if task_info.get('task_kind') == 'agent_task':
+        return {'result': 'error', 'message': 'Use the Agent task entry point'}
     if task_info.get('git_pool'):
         from lanying_product_raw import current_pool
         synced = current_pool(app_id, task_info, running=True)
@@ -4712,6 +4723,11 @@ def get_task_run_list(app_id, task_id):
                         task_run_info['publication_stage'] = 'building'
             if receipt_id and task_run_info.get('deploy_status') == 'success':
                 task_run_info['publication_stage'] = publication_stage(redis, receipt_id, follow_retries=True)
+            if task_run_info.get('task_kind') == 'agent_task':
+                task_run_info['files'] = json.loads(task_run_info.get('files', '[]'))
+                task_run_info['input_count'] = int(task_run_info.get('input_count', 0))
+                for private in ('material_input_snapshot', 'proposal', 'decision', 'user_id'):
+                    task_run_info.pop(private, None)
             task_run_list.append(task_run_info)
     return {
         'result': 'ok',

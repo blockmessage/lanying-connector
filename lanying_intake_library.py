@@ -222,3 +222,16 @@ def ready(app, uid, doc_id, filename, filename_on_disk, *, replacement=None):
         pipe.execute()
     emb.notify_workspace_material_change(uid)
     return True
+
+
+def tick():
+    for app in apps():
+        from lanying_intake_wechat import flush
+        from lanying_intake_loops import dispatch
+        from lanying_product_raw import periodic
+        for fn in (flush, dispatch, periodic):
+            try:
+                fn(app)
+            except Exception as error:
+                logging.warning('Seenical intake deferred app=%s stage=%s error=%s',
+                                app, fn.__name__, type(error).__name__)

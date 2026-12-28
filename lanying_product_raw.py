@@ -167,6 +167,31 @@ def export(app, workspace, catalog, tree, changes):
     return states, False
 
 
+def append_titles(app, plan, run_key, titles, result):
+    """Approve once. The normal workspace sync mirrors this edit just like Console edits."""
+    import lanying_grow_ai as grow
+    import lanying_redis
+    db = lanying_redis.get_redis_connection()
+    key = grow.get_task_key(app, plan['task_id'])
+    with db.pipeline() as pipe:
+        pipe.watch(key, run_key)
+        if (pipe.hexists(run_key, 'decision') or not pipe.exists(key)
+                or int(pipe.hget(key, 'revision') or 0) != plan['revision']):
+            raise SyncError('reload_task')
+        result.update(added_count=len(titles), skipped_count=len(result.get('selected_indexes', [])) - len(titles),
+                      revision=plan['revision'] + int(bool(titles)))
+        pipe.multi()
+        if titles:
+            previous = plan['keywords']
+            value = previous + ('\n' if previous and not previous.endswith('\n') else '') + '\n'.join(titles)
+            pipe.hset(key, mapping={'keywords': value, 'revision': result['revision'], 'update_time': int(time.time())})
+        pipe.hset(run_key, 'decision', json.dumps(result))
+        pipe.execute()
+    if titles and plan.get('git_pool'):
+        from lanying_workspace_events import materials_changed
+        materials_changed(app)
+
+
 def periodic(app):
     # Butler re-checks the original administrator grant before every background sync.
     row = product(app)

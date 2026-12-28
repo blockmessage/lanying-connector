@@ -110,6 +110,25 @@ def get_service_usage():
         resp = make_response({'code':200, 'data':result["data"]})
     return resp
 
+def agent_request(op, app_id, data):
+    from lanying_intake_library import enabled
+    import lanying_redis
+    agent = data.get('task_kind') == 'agent_task' or 'title_action' in data
+    if not agent and op != 'create' and enabled(app_id):
+        db = lanying_redis.get_redis_connection()
+        key = lanying_grow_ai.get_task_key(app_id, str(data['task_id']))
+        agent = lanying_redis.redis_hget(db, key, 'task_kind') == 'agent_task'
+    if not agent:
+        return None
+    from lanying_intake_loops import api
+    from lanying_workspace_github import SyncError
+    from redis.exceptions import WatchError
+    try:
+        return make_response({'code': 200, 'data': api(op, app_id, data)})
+    except (KeyError, TypeError, ValueError, SyncError, WatchError):
+        return make_response({'code': 400, 'message': 'Task or permissions changed. Reload and try again.'})
+
+
 @bp.route("/service/grow_ai/create_task", methods=["POST"])
 def create_task():
     if not check_access_token_valid():
@@ -117,6 +136,9 @@ def create_task():
         return resp
     text = request.get_data(as_text=True)
     data = json.loads(text)
+    agent_response = agent_request('create', str(data['app_id']), data)
+    if agent_response is not None:
+        return agent_response
     app_id = str(data['app_id'])
     name = str(data['name'])
     if 'reference_document_ids' in data and not isinstance(data['reference_document_ids'], list):
@@ -210,6 +232,9 @@ def configure_task():
         return resp
     text = request.get_data(as_text=True)
     data = json.loads(text)
+    agent_response = agent_request('edit', str(data['app_id']), data)
+    if agent_response is not None:
+        return agent_response
     adopt_seenical = data.pop('site_template', None) == 'seenical'
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
@@ -317,6 +342,9 @@ def run_task():
         return resp
     text = request.get_data(as_text=True)
     data = json.loads(text)
+    agent_response = agent_request('run', str(data['app_id']), data)
+    if agent_response is not None:
+        return agent_response
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
     result = lanying_grow_ai.run_task(
@@ -336,6 +364,9 @@ def set_task_schedule():
         return resp
     text = request.get_data(as_text=True)
     data = json.loads(text)
+    agent_response = agent_request('schedule', str(data['app_id']), data)
+    if agent_response is not None:
+        return agent_response
     app_id = str(data['app_id'])
     task_id = str(data['task_id'])
     schedule = str(data['schedule'])
@@ -376,6 +407,10 @@ def get_task_list():
     data = json.loads(text)
     app_id = str(data['app_id'])
     result = lanying_grow_ai.get_task_list(app_id)
+    from lanying_intake_library import enabled
+    if enabled(app_id) and result['result'] == 'ok':
+        result['data']['capabilities'] = dict(agent_task=1, task_prompt=1, session_notifications=1, title_action=1,
+                                              knowledge_files=1, im_collection=1, wechat_source_sync=1, product_git=1)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
