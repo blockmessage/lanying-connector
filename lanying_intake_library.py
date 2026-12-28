@@ -84,6 +84,43 @@ def describe(app, rows):
                                  session_notifications=1)}
 
 
+def accounts(app, ids, group=None):
+    import lanying_im_api as im
+    if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids) or len(ids) != len(set(ids)):
+        raise ValueError('invalid_knowledge_notifications')
+    result = []
+    for uid in ids:
+        info = library(app, uid)
+        user = info.get('notification_im_user_id')
+        if not user or user == info.get('collection_im_user_id'):
+            raise ValueError('notification_account_unavailable')
+        if group and str(user) not in im.filter_group_member_ids(app, group, [int(user)]):
+            im.admin_join_group_direct(app, group, [int(user)])
+            if str(user) not in im.filter_group_member_ids(app, group, [int(user)]):
+                raise ValueError('notification_account_not_in_group')
+        result.append(dict(embedding_uuid=uid, im_user_id=user))
+    return result
+
+
+def grants_for(app, group, ids, previous):
+    import lanying_im_api as im
+    accounts_now = accounts(app, ids, group)
+    floor = int(lanying_redis.get_redis_stack_connection().get('seenical:ready_seq:' + str(app)) or 0)
+    grants = {}
+    for account in accounts_now:
+        uid, sender = account['embedding_uuid'], str(account['im_user_id'])
+        old = previous.get(uid, {})
+        if old and (old['group'] != group or old['sender'] != sender):
+            raise ValueError('notification_account_changed')
+        grants[uid] = old or dict(after=floor, group=group, sender=sender)
+    removed = [int(g['sender']) for uid, g in previous.items() if uid not in grants and g['group'] == group]
+    if removed:
+        result = im.admin_kick_group_member(app, group, removed)
+        if not result or result.get('code') != 200:
+            raise ValueError('notification_removal_failed')
+    return grants
+
+
 def pending(app):
     return 'seenical:ready:' + str(app)
 

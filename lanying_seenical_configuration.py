@@ -14,8 +14,13 @@ WRITING_PREFERENCES_CONFLICT = 'Writing preferences changed. Reload and try agai
 def validate_configuration(value):
     strings = {'name': 255, 'prompt': 20000, 'sessionPrompt': 5000,
                'keywords': 50000, 'contentLanguage': 16}
+    if not isinstance(value, dict):
+        raise ValueError('Invalid conversation configuration fields')
+    value = dict(value)
+    notifications = value.pop('knowledgeNotifications', None)
+    strings['taskPrompt'] = 20000
     numbers = {'articleCount': (1, 1000), 'wordMin': (1, 1000000), 'wordMax': (1, 1000000)}
-    if not isinstance(value, dict) or set(value) - (strings.keys() | numbers.keys()):
+    if set(value) - (strings.keys() | numbers.keys()):
         raise ValueError('Invalid conversation configuration fields')
     for key, item in value.items():
         if key in strings and (not isinstance(item, str) or len(item) > strings[key]):
@@ -26,6 +31,8 @@ def validate_configuration(value):
         raise ValueError('Invalid conversation language')
     if value.get('wordMin', 1200) > value.get('wordMax', 2400):
         raise ValueError('Minimum word count exceeds maximum')
+    if notifications is not None:
+        value['knowledgeNotifications'] = notifications
     return value
 
 
@@ -42,7 +49,7 @@ def handle(app_id, actor, data, save=False):
             raise RuntimeError('Configuration storage is disabled')
         if save:
             if set(data) - {'seenical_session_id', 'configuration', 'initial_configuration',
-                            'create_only', 'expected_session_prompt'}:
+                            'create_only', 'expected_session_prompt', 'expected_knowledge_notifications'}:
                 raise ValueError('Invalid conversation configuration fields')
             create_only = data.get('create_only', False)
             if type(create_only) is not bool or (create_only and 'initial_configuration' in data):
@@ -53,8 +60,15 @@ def handle(app_id, actor, data, save=False):
                 raise ValueError('Conversation is unavailable')
             changes = data.get('configuration')
             initial = data.get('initial_configuration', {})
-            if not isinstance(changes, dict) or not changes or not isinstance(initial, dict):
+            if (not isinstance(changes, dict) or not changes or not isinstance(initial, dict)
+                    or '_grants' in initial or '_grants' in changes):
                 raise ValueError('Invalid conversation configuration fields')
+            import lanying_intake_library as intake
+            subscribed = 'knowledgeNotifications' in changes
+            if ('knowledgeNotifications' in initial or subscribed != ('expected_knowledge_notifications' in data)
+                    or (subscribed and (create_only or not intake.enabled(app_id)
+                                         or binding.get('conversation_type') != 'GROUPCHAT'))):
+                raise ValueError('Invalid knowledge subscription')
             expected_prompt = data.get('expected_session_prompt')
             if 'expected_session_prompt' in data and (
                     not isinstance(expected_prompt, str) or len(expected_prompt) > 5000
@@ -83,6 +97,7 @@ def handle(app_id, actor, data, save=False):
                         WHERE app_id=:app_id AND bound_im_user_id=:bound_im_user_id
                         AND seenical_session_id=:seenical_session_id FOR UPDATE'''), params).mappings().first()
                     configuration = json.loads(row['configuration'])
+                    configuration.pop('_grants', None)
                 logging.info('Seenical legacy configuration synchronized | app_id:%s | session_id:%s', app_id, session_id)
                 return {'result': 'ok', 'data': {'seenical_session_id': session_id, 'configuration': configuration}}
             with engine.begin() as conn:
@@ -94,16 +109,24 @@ def handle(app_id, actor, data, save=False):
                 current = json.loads(row['configuration']) if row else initial
                 if expected_prompt is not None and current.get('sessionPrompt', '') != expected_prompt:
                     raise ValueError(WRITING_PREFERENCES_CONFLICT)
+                grants = current.pop('_grants', {})
                 configuration = validate_configuration(dict(current, **changes))
-                params['configuration'] = json.dumps(configuration, ensure_ascii=False)
+                if subscribed:
+                    if data['expected_knowledge_notifications'] != current.get('knowledgeNotifications', []):
+                        raise ValueError('Knowledge subscriptions changed. Reload and try again.')
+                    grants = intake.grants_for(app_id, binding['conversation_id'], changes['knowledgeNotifications'], grants)
+                stored = dict(configuration, _grants=grants) if grants else configuration
+                params['configuration'] = json.dumps(stored, ensure_ascii=False)
                 insert = '''INSERT INTO seenical_conversation_configuration
                     (app_id, seenical_session_id, bound_im_user_id, configuration)
                     VALUES (:app_id, :seenical_session_id, :bound_im_user_id, :configuration)'''
                 try:
-                    if expected_prompt is None or row is not None:
+                    if (expected_prompt is None and not subscribed) or row is not None:
                         insert += ' ON DUPLICATE KEY UPDATE configuration=VALUES(configuration)'
                     conn.execute(text(insert), params)
                 except IntegrityError:
+                    if subscribed:
+                        raise ValueError('Knowledge subscriptions changed. Reload and try again.')
                     if expected_prompt is not None:
                         raise ValueError(WRITING_PREFERENCES_CONFLICT)
                     raise
@@ -136,6 +159,13 @@ def handle(app_id, actor, data, save=False):
             if valid:
                 values.append({'seenical_session_id': row['seenical_session_id'],
                                'configuration': json.loads(row['configuration'])})
+                config = values[-1]['configuration']
+                grants = config.pop('_grants', {})
+                if 'knowledgeNotifications' in config:
+                    # Preserve the saved identity even after deletion, so it can be removed.
+                    values[-1]['notification_accounts'] = [
+                        dict(embedding_uuid=uid, im_user_id=g['sender']) for uid, g in grants.items()
+                        if uid in config['knowledgeNotifications'] and g['group'] == binding.get('conversation_id')]
             else:
                 unavailable.append(row['seenical_session_id'])
         return {'result': 'ok', 'data': {'list': values, 'unavailable_session_ids': unavailable}}
