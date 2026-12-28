@@ -195,6 +195,12 @@ def seenical_materials_task(self, app_id):
         raise self.retry(exc=exc, countdown=15)
 
 
+@slow_queue.task
+def provision_product_raw(app_id):
+    import lanying_product_raw
+    lanying_product_raw.provision(app_id)
+
+
 @slow_queue.task(acks_late=True, reject_on_worker_lost=True)
 def seenical_workspace_sync_task(app_id, actor, authorized_at, workspace_id):
     import lanying_workspace_sync

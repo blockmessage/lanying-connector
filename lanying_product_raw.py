@@ -1,0 +1,178 @@
+"""A single opt-in managed workspace per product. Old skill grants are unchanged."""
+from collections import Counter, defaultdict, deque
+from datetime import datetime
+import hashlib
+import json
+import re
+import time
+
+from sqlalchemy import text
+import lanying_intake_library as intake
+import lanying_workspace_sync as sync
+from lanying_workspace_github import SyncError, blob_sha
+from lanying_wechat_archive import BEIJING
+
+GRANT = '{"product":true}'
+
+
+def creation_key(app):
+    return hashlib.sha256(('product-raw:' + str(app)).encode()).hexdigest()[:32]
+
+
+def product(app):
+    with sync.materials._engine().connect() as conn:
+        row = conn.execute(text('SELECT * FROM seenical_workspace WHERE app_id=:a AND creation_key=:k'),
+                           dict(a=str(app), k=creation_key(app))).mappings().first()
+    return dict(row) if row else None
+
+
+def provision(app):
+    from lanying_workspace_hosting import configure, available
+    if not intake.enabled(app) or not available():
+        raise SyncError('workspace_hosting_unavailable')
+    with sync.locked('configure:' + str(app)):
+        current = product(app)
+        if current and current['repository_id']:
+            return current
+        configure(app, {}, {'creation_key': creation_key(app)}, current)
+        return product(app)
+
+
+def active(row):
+    return bool(row and row.get('scopes_json') == GRANT and not row['paused'] and row['repository_id'])
+
+
+def activate(app, actor, data):
+    if data.get('confirmed') is not True or not intake.enabled(app):
+        raise SyncError('workspace_confirmation_required')
+    row = provision(app)
+    if not row['repository_id']:
+        raise SyncError('workspace_hosting_incomplete')
+    with sync.locked(row['workspace_id']):
+        sync.repository(row)
+        with sync.materials._engine().begin() as conn:
+            conn.execute(text('UPDATE seenical_workspace SET scopes_json=:scope, actor_json=:actor, paused=0 '
+                              'WHERE app_id=:a AND workspace_id=:w'),
+                         sync.params(app, row, scope=GRANT, actor=json.dumps(actor)))
+    sync.enqueue(app, actor, row['workspace_id'])
+    return sync.public_view(app, row['workspace_id'])
+
+
+def refresh(app, actor, row):
+    """Materialize all confirmed session partitions; library data is shared once."""
+    import lanying_agent_tools as tools
+    import lanying_embedding as emb
+    entries = tools.list_seenical_conversations(app, actor)
+    if entries.get('result') != 'ok':
+        raise SyncError('material_conversation_unavailable')
+    libraries = {str(item['embedding_uuid']): item for item in emb.list_embeddings(app)
+                 if item.get('type', 'text') == 'text' and item['embedding_name'] != sync.materials.INTERNAL_NAME}
+    agents, sessions = {}, []
+    for binding in entries['data']['list']:
+        sid = binding['seenical_session_id']
+        request = {'seenical_session_id': sid}
+        identity = sync.exports.identity(app, actor, request)
+        _, _, knowledge = sync.exports.scope(app, actor, request)
+        cid = binding['chatbot_id']
+        name = binding['conversation_name']
+        sessions.append(dict(chatbot_id=cid, seenical_session_id=sid, name=name,
+                             skill_id=identity['skill_id'], state='synced'))
+        agent = agents.setdefault(cid, dict(chatbot_id=cid, name=cid, accessible_session_ids=[],
+            knowledge_base_ids=sorted({str(k['embedding_uuid']) for k in knowledge} & libraries.keys())))
+        if sid.startswith('primary:'):
+            agent['name'] = name
+        agent['accessible_session_ids'].append(sid)
+    with sync.materials._engine().begin() as conn:
+        conn.execute(text('UPDATE seenical_workspace_partition SET active=0 WHERE app_id=:a AND workspace_id=:w'),
+                     sync.params(app, row))
+        for item in sessions:
+            conn.execute(text('INSERT INTO seenical_workspace_partition '
+                              '(app_id,workspace_id,skill_id,seenical_session_id,knowledge_base_ids) '
+                              "VALUES (:a,:w,:s,:sid,'[]') ON DUPLICATE KEY UPDATE active=1"),
+                         sync.params(app, row, s=item['skill_id'], sid=item['seenical_session_id']))
+    return dict(schema_version=1, workspace_id=row['workspace_id'], agents=list(agents.values()),
+                sessions=sessions, knowledge_bases=[dict(embedding_uuid=uid, name=item['embedding_name'],
+                state='synced', sources=[]) for uid, item in libraries.items()])
+
+
+def export(app, workspace, catalog, tree, changes):
+    import lanying_embedding as emb
+    import lanying_wechat_chatbot as wx
+    sources = wx.list_wechat_chatbots(app)
+    entries = {}
+    for kb in catalog['knowledge_bases']:
+        uid = kb['embedding_uuid']
+        info = intake.library(app, uid)
+        for source in sources:
+            if source.get('bind_type') == 'im_user' and source['im_user_id'] == info.get('collection_im_user_id'):
+                kb['sources'].append(dict(id=source['source_id'], type='wechat', name=source.get('note') or '微信',
+                    state='active' if source['auto_archive'] else 'manual', last_archived_at=source.get('last_archived_at')))
+        for doc_id in emb.get_embedding_doc_id_list(uid, 0, sync.exports.MAX_DOCUMENTS):
+            if len(entries) >= sync.exports.MAX_DOCUMENTS:
+                raise SyncError('material_export_too_large')
+            doc = emb.get_doc(uid, doc_id)
+            if not doc or not doc.get('object_name'):
+                raise SyncError('material_file_unavailable')
+            if doc.get('status') != 'finish' and not doc.get('file_revision'):
+                # A pending document isn't evidence that the prior copy was removed.
+                if doc.get('status') in ('wait', 'processing'):
+                    return [], True
+                raise SyncError('material_file_unavailable')
+            entries['knowledge_base', doc_id] = sync.exports.item('knowledge_base', uid, doc_id, doc, kb['name'])
+    states = []
+    versions = {}
+    size = 0
+    rows = sync.mapped_files(app, entries, dict(workspace, skill_id='product'))
+    paths = {'materials/' + r['path'] for r in rows}
+    if any(p.startswith('materials/knowledge-bases/') and v['type'] != 'tree' and p not in paths
+           for p, v in tree.items()):
+        raise SyncError('readonly_changed')
+    for row in rows:
+        path = 'materials/' + row['path']
+        remote = tree.get(path)
+        if remote and remote.get('mode') != '100644':
+            raise SyncError('github_regular_file_required')
+        entry = entries.get(('knowledge_base', row['doc_id']))
+        sha = content = None
+        fingerprint = ''
+        if entry:
+            info = sync.source(entry)
+            fingerprint = info['fingerprint']
+            if row['source_fingerprint'] == fingerprint and row['server_sha']:
+                sha = row['server_sha']
+            else:
+                size += info['size']
+                if size > sync.MAX_CYCLE_BYTES and states:
+                    return states, True
+                content = sync.read_source(info)
+                sha = blob_sha(content)
+            versions[path] = sha
+        remote_sha = remote['sha'] if remote else None
+        decision = sync.decision(row['base_sha'] or None, sha, remote_sha, read_only=True)
+        if decision == 'upload':
+            changes[path] = content if content is not None else sync.read_source(info)
+        elif decision == 'delete_remote':
+            changes[path] = None
+        elif decision != 'synced':
+            raise SyncError('readonly_changed')
+        if (row['base_sha'], row['source_fingerprint'], row['status']) != (sha or '', fingerprint, 'synced'):
+            states.append((row, sha or '', fingerprint))
+        if len(changes) >= sync.MAX_CYCLE_FILES:
+            return states, True
+    catalog['revision'] = blob_sha(sync._json([catalog, versions]).encode())
+    path = 'materials/catalog.json'
+    data = sync._json(catalog).encode()
+    if tree.get(path, {}).get('sha') != blob_sha(data):
+        changes[path] = data
+    return states, False
+
+
+def periodic(app):
+    # Butler re-checks the original administrator grant before every background sync.
+    row = product(app)
+    if active(row) and row['requested_generation'] == row['completed_generation']:
+        with sync.materials._engine().begin() as conn:
+            conn.execute(text('UPDATE seenical_workspace SET requested_generation=requested_generation+1 '
+                              'WHERE app_id=:a AND workspace_id=:w AND paused=0 AND '
+                              '(last_synced_at IS NULL OR last_synced_at < DATE_SUB(CURRENT_TIMESTAMP,INTERVAL 30 MINUTE)) '
+                              'AND requested_generation=completed_generation'), sync.params(app, row))

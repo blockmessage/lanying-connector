@@ -2250,7 +2250,17 @@ def save_app_config(app_id, key, value):
     if key.startswith("lanying_connector."):
         redis = lanying_redis.get_redis_stack_connection()
         name = get_app_config_key(app_id)
-        redis.hset(name, key, value)
+        created = redis.hset(name, key, value)
+        if created and key == 'lanying_connector.storage_limit':
+            from lanying_intake_library import enabled
+            if enabled(app_id):
+                try:
+                    if int(value) > 0:
+                        from lanying_tasks import provision_product_raw
+                        provision_product_raw.delay(str(app_id))
+                except Exception as error:
+                    # Keep the existing package activation result. Console can provision manually.
+                    logging.warning('Raw provisioning unavailable app=%s error=%s', app_id, type(error).__name__)
 
 def get_app_config_int(app_id, key):
     import lanying_stripe_entitlements

@@ -219,10 +219,10 @@ def scheduled_candidates(after=''):
         # Retain previously bound workspaces so unbind cleanup can still run.
         rows = conn.execute(text('SELECT app_id,workspace_id,actor_json FROM seenical_workspace w '
             "WHERE layout_version=2 AND repository_id<>'' AND paused=0 AND requested_generation>completed_generation "
-            'AND EXISTS (SELECT 1 FROM seenical_workspace_partition p '
-            'WHERE p.workspace_id=w.workspace_id AND p.app_id=w.app_id) '
+            'AND (scopes_json=:product OR EXISTS (SELECT 1 FROM seenical_workspace_partition p '
+            'WHERE p.workspace_id=w.workspace_id AND p.app_id=w.app_id)) '
             'AND next_check_at<=CURRENT_TIMESTAMP AND workspace_id>:after ORDER BY workspace_id LIMIT 100'),
-            {'after': str(after)}).mappings().all()
+            {'after': str(after), 'product': '{"product":true}'}).mappings().all()
         claimed = []
         for row in rows:
             changed = conn.execute(text('UPDATE seenical_workspace '
@@ -771,6 +771,12 @@ def run_workspace(app_id, actor, workspace):
         if any(p == root + 'materials' or p.startswith(root + 'materials/') for p in tree):
             raise SyncError('workspace_metadata_changed')
     config = workspace_config(app_id, workspace, repo, tree)
+    import lanying_product_raw as raw
+    catalog = None
+    if raw.active(workspace):
+        if not raw.intake.enabled(app_id):
+            raise SyncError('product_sync_disabled')
+        catalog = raw.refresh(app_id, actor, workspace)
     bindings = partitions(app_id, workspace)
     # Never accept index edits that could redirect a local Skill to another scope.
     current_index = (config.get('modules', {}).get('materials') or {}).get('partitions', {})
@@ -797,9 +803,14 @@ def run_workspace(app_id, actor, workspace):
     head, tree = repo.snapshot()
     config = workspace_config(app_id, workspace, repo, tree)
     config['modules']['materials'] = {'path': 'materials', 'partitions': allowed_index}
+    if catalog:
+        config['modules']['materials']['catalog'] = 'catalog.json'
     content = _json(config).encode()
     path = prefix(workspace) + 'seenical-workspace.json'
     changes = {}
+    states = []
+    if catalog and not errors and not pending:
+        states, pending = raw.export(app_id, workspace, catalog, tree, changes)
     if tree.get(path, {}).get('sha') != blob_sha(content):
         changes[path] = content
     if prefix(workspace) + 'README.md' not in tree:
@@ -810,6 +821,11 @@ def run_workspace(app_id, actor, workspace):
     if changes:
         repo.verify_private(workspace['repository_id'])
         repo.commit(head, changes)
+    for row, sha, fingerprint in states:
+        file_state(app_id, row, 'synced', base_sha=sha, server_sha=sha, remote_sha=sha,
+                   source_fingerprint=fingerprint, removed=int(not sha))
+    if catalog and not errors and not pending:
+        update(app_id, workspace, config_sha=blob_sha(content))
     states = [p['status'] for p in partitions(app_id, workspace) if p['active'] and not p['paused']]
     status = 'needs_attention' if errors or any(v != 'synced' for v in states) else 'synced'
     update(app_id, workspace, config_sha=blob_sha(content), status=status,
@@ -821,9 +837,24 @@ def run_workspace(app_id, actor, workspace):
 
 
 def operation(app_id, actor, name, data):
+    import lanying_product_raw as raw
+    if name == 'product':
+        return raw.activate(app_id, actor, data)
     if name == 'list':
         from lanying_workspace_hosting import available
-        return {'list': connections(app_id), 'managed_available': available()}
+        result = {'list': connections(app_id), 'managed_available': available()}
+        if raw.intake.enabled(app_id):
+            row = raw.product(app_id)
+            result['product_git'] = {'active': raw.active(row), 'workspace_id': row['workspace_id'] if row else ''}
+            if row:
+                for item in result['list']:
+                    if item['workspace_id'] == row['workspace_id']:
+                        item['binding_level'] = 'product'
+        return result
+    if name not in ('status', 'check', 'resolve', 'dispatch') and (data.get('workspace_id') or data.get('creation_key')):
+        if data.get('creation_key') == raw.creation_key(app_id) or (data.get('workspace_id') and
+                load(app_id, data['workspace_id']).get('creation_key') == raw.creation_key(app_id)):
+            raise SyncError('use_product_git_settings')
     if name == 'configure':
         return configure(app_id, actor, data)
     if name == 'bind':
