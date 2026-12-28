@@ -996,6 +996,21 @@ def extract_text_from_pptx(pptx_path):
 
     return all_texts
 
+ROW_TAG_PREFIX = 'custom_tag_'
+
+
+def spreadsheet_tag_names(path, ext):
+    """Only read headers. A row tag takes precedence over the document default."""
+    if ext == '.csv':
+        sheets = [pd.read_csv(path, nrows=0)]
+    elif ext in ('.xlsx', '.xls'):
+        sheets = pd.read_excel(path, sheet_name=None, nrows=0).values()
+    else:
+        return set()
+    return {name[len(ROW_TAG_PREFIX):] for sheet in sheets for name in sheet.columns
+            if isinstance(name, str) and name.startswith(ROW_TAG_PREFIX)}
+
+
 def process_csv(config, app_id, embedding_uuid, filename, origin_filename, doc_id):
     logging.info(f"start process_csv: embedding_uuid={embedding_uuid}, filename={filename}")
     df = pd.read_csv(filename)
@@ -1006,7 +1021,7 @@ def process_csv(config, app_id, embedding_uuid, filename, origin_filename, doc_i
     total_tokens = 0
     redis = lanying_redis.get_redis_stack_connection()
     columns = df.columns.to_list()
-    tag_prefix = 'custom_tag_'
+    tag_prefix = ROW_TAG_PREFIX
     has_custom_tag = any(s.startswith(tag_prefix) for s in columns)
     if 'question' in columns and 'answer' in columns:
         for i, row in df.iterrows():
@@ -1063,7 +1078,7 @@ def process_xlsx(config, app_id, embedding_uuid, filename, origin_filename, doc_
         logging.info(f"embeddings: size={size}, sheet_name={sheet_name}")
         redis = lanying_redis.get_redis_stack_connection()
         columns = df.columns.to_list()
-        tag_prefix = 'custom_tag_'
+        tag_prefix = ROW_TAG_PREFIX
         has_custom_tag = any(s.startswith(tag_prefix) for s in columns)
         if 'question' in columns and 'answer' in columns:
             for i, row in df.iterrows():
@@ -1969,49 +1984,69 @@ def get_doc_tags(app_id, embedding_name, doc_id):
 
 def set_doc_tags(app_id, embedding_name, doc_id, tags):
     embedding_name_info = get_embedding_name_info(app_id, embedding_name)
-    if embedding_name_info:
-        embedding_uuid = embedding_name_info['embedding_uuid']
-        embedding_uuid_info = get_embedding_uuid_info(embedding_uuid)
-        if embedding_uuid_info is None:
-            return {'result': 'error', 'message': 'embedding_name not exist'}
-        doc_info = get_doc(embedding_uuid, doc_id)
-        if doc_info:
-            update_doc_field(embedding_uuid, doc_id, "tags", json.dumps(tags, ensure_ascii=False))
-            update_doc_block_tags_internal(app_id, embedding_uuid, doc_id, tags, embedding_uuid_info)
-            return {'result': 'ok', 'data': {'success': True}}
-        else:
-            return {'result': 'error', 'message': 'doc_id not exist'}
-    else:
+    if not embedding_name_info:
+        return {'result': 'error', 'message': 'embedding_name not exist'}
+    embedding_uuid = embedding_name_info['embedding_uuid']
+    embedding_uuid_info = get_embedding_uuid_info(embedding_uuid)
+    if embedding_uuid_info is None:
         return {'result': 'error', 'message': 'embedding_name not exist'}
 
-def update_doc_block_tags_internal(app_id, embedding_uuid, doc_id, tags, embedding_uuid_info):
-    executor.submit(update_doc_block_tags_internal, app_id, embedding_uuid, doc_id, tags, embedding_uuid_info)
+    key = get_embedding_doc_info_key(embedding_uuid, doc_id)
+    conflict = {'result': 'error', 'message': 'File changed or unavailable. Refresh before updating.'}
+    try:
+        with lanying_redis.get_redis_stack_connection().pipeline() as pipe:
+            pipe.watch(key)
+            doc = redis_hgetall(pipe, key)
+            if 'filename' not in doc:
+                return {'result': 'error', 'message': 'doc_id not exist'}
+            revision = doc.get('file_revision')
+            if revision and doc.get('status') not in ('finish', 'error'):
+                return conflict
+            pipe.multi()
+            pipe.hset(key, 'tags', json.dumps(tags, ensure_ascii=False))
+            pipe.execute()
+    except WatchError:
+        # Never replay a legacy edit against a newer file or another writer's tags.
+        return conflict
+    update_doc_block_tags_internal(app_id, embedding_uuid, doc_id, tags, embedding_uuid_info,
+                                   revision=revision)
+    return {'result': 'ok', 'data': {'success': True}}
 
-def update_doc_block_tags_internal(app_id, embedding_uuid, doc_id, tags, embedding_uuid_info):
+def update_doc_block_tags_internal(app_id, embedding_uuid, doc_id, tags, embedding_uuid_info, *,
+                                   revision=None, row_tags=()):
     db_table_name = embedding_uuid_info.get('db_table_name', '')
     if len(embedding_uuid_info['tags']) == 0:
-        logging.info(f"update_doc_block_tags_internal skip for no tags | app_id:{app_id}, embedding_uuid:{embedding_uuid}, doc_id:{doc_id}, tags:{tags}")
         return
-    def update_fun():
-        with lanying_pgvector.connection() as conn:
-            cursor = conn.cursor()
-            update_query = f"Update {db_table_name} set tags = %s where doc_id = %s;"
-            cursor.execute(update_query, (Json(tags), doc_id))
-            conn.commit()
-            cursor.close()
+    values = {k: v for k, v in tags.items() if k not in row_tags}
+    if row_tags and not values:
+        return
+    assignment = "COALESCE(tags, '{}'::jsonb) || %s::jsonb" if row_tags else "%s"
+    update_query = f"UPDATE {db_table_name} SET tags = {assignment} WHERE doc_id = %s"
+
+    def current():
+        doc = get_doc(embedding_uuid, doc_id)
+        return doc and doc.get('file_revision') == revision and doc['tags'] == tags
+
     retry_time = 10
     for i in range(retry_time):
         try:
-            update_fun()
-            break
+            if i and not current():
+                return
+            with lanying_pgvector.connection() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(update_query, (Json(values), doc_id))
+                # UPDATE may have waited for another writer. Check before releasing its row locks.
+                if not current():
+                    conn.rollback()
+            return
         except Exception as e:
-            logging.exception(e)
-            if i == retry_time -1:
-                logging.info(f"update_doc_block_tags fail at last retry:{i}")
-                lanying_slack.async_send_grafana_message_with_filter(f"【GrowAI】更新doc tags 失败 | app_id:{app_id}, embedding_uuid:{embedding_uuid}, doc_id:{doc_id}, tags:{tags}", "update_doc_tags")
-                raise e
-            else:
-                logging.info(f"update_doc_block_tags fail, schedule retry:{i}")
+            logging.warning("Document tag update failed app=%s library=%s doc=%s attempt=%s error=%s",
+                            app_id, embedding_uuid, doc_id, i + 1, type(e).__name__)
+            if i == retry_time - 1:
+                lanying_slack.async_send_grafana_message_with_filter(
+                    f"【GrowAI】更新doc tags 失败 | app_id:{app_id}, embedding_uuid:{embedding_uuid}, doc_id:{doc_id}",
+                    "update_doc_tags")
+                raise
             time.sleep(2)
 
 def check_storage_size(app_id):
@@ -2077,7 +2112,7 @@ def generate_doc_id(embedding_uuid):
     doc_id_seq = redis.hincrby(key, "doc_id_seq", 1)
     return f"{embedding_uuid}-{doc_id_seq}"
 
-def get_embedding_file_list(app_id, embedding_name, page=1, page_size=20):
+def get_embedding_file_list(app_id, embedding_name, page=1, page_size=20, documents_only=False):
     """One paginated view of upload receipts and documents; old APIs stay unchanged."""
     if type(page) is not int or type(page_size) is not int or page < 1 or not 1 <= page_size <= 100:
         raise ValueError('invalid pagination')
@@ -2093,7 +2128,7 @@ def get_embedding_file_list(app_id, embedding_name, page=1, page_size=20):
     tasks = get_task_list(embedding_uuid)
     uploads = []
     for task in reversed(tasks):
-        if str(task.get('submission')) != '1' or task.get('status') in ('adding', 'add_finish'):
+        if documents_only or str(task.get('submission')) != '1' or task.get('status') in ('adding', 'add_finish'):
             continue
         uploads.append({
             'record_id': 'upload:' + task['task_id'], 'record_type': 'upload',
@@ -2123,6 +2158,10 @@ def get_embedding_file_list(app_id, embedding_name, page=1, page_size=20):
             doc['can_delete'] = doc.get('status') in ('finish', 'error')
             doc['can_edit'] = True
             doc['can_regenerate'] = doc['can_delete']
+            if doc.get('file_revision'):
+                doc.update(file_ready=True, file_revision=int(doc['file_revision']), ready_seq=int(doc['ready_seq']))
+                if doc.get('source_summary'):
+                    doc['source_summary'] = json.loads(doc['source_summary'])
             doc['create_time'] = doc.get('time')
             doc['updated_at'] = doc.get('update_time') or doc.get('time')
             rows.append(doc)

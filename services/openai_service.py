@@ -3122,6 +3122,8 @@ def multi_embedding_search(app_id, config, api_key_type, embedding_query_text, p
                 logging.info(f"choose embedding_name for doc_id: embedding_name:{embedding_name}, doc_id:{doc_id}")
         embedding_uuid = preset_embedding_info['embedding_uuid']
         embedding_uuid_info = lanying_embedding.get_embedding_uuid_info(embedding_uuid)
+        if embedding_uuid_info.get('vector_enabled') == '0':
+            continue  # Do not request or bill a query vector for a file-only library.
         vendor = embedding_uuid_info.get('vendor', 'openai')
         advised_model = embedding_uuid_info.get('model', '')
         model_config = lanying_vendor.get_embedding_model_config(app_id, vendor, advised_model)
@@ -4679,8 +4681,8 @@ def get_embedding_doc_info_list(app_id, embedding_name, start, end):
     return total, docs
 
 
-def list_embedding_files(app_id, embedding_name, page=1, page_size=20):
-    result = lanying_embedding.get_embedding_file_list(app_id, embedding_name, page, page_size)
+def list_embedding_files(app_id, embedding_name, page=1, page_size=20, documents_only=False):
+    result = lanying_embedding.get_embedding_file_list(app_id, embedding_name, page, page_size, documents_only)
     for item in result['list']:
         item['downloadable'] = item['record_type'] == 'document' and is_downloadable_embedding_doc(item)
     return result
@@ -4991,7 +4993,7 @@ def search_on_fulldoc_by_preset(msg, config, preset_name, doc_id, new_content):
 def search_by_preset(msg, config, preset_name, new_content):
     return {'result':'continue', 'command_ext':{'preset_name':preset_name, "new_content":new_content}}
 
-def add_doc_to_embedding(app_id, embedding_name, dname, url, type, limit, max_depth, filters, urls, generate_lanying_links, tags):
+def add_doc_to_embedding(app_id, embedding_name, dname, url, type, limit, max_depth, filters, urls, generate_lanying_links, tags, replacement=None):
     config = lanying_config.get_lanying_connector(app_id)
     if lanying_chatbot.is_chatbot_mode(app_id):
         user_id = lanying_chatbot.get_default_user_id(app_id)
@@ -5007,6 +5009,10 @@ def add_doc_to_embedding(app_id, embedding_name, dname, url, type, limit, max_de
             'generate_lanying_links': generate_lanying_links == True,
             'tags': tags
         }
+        if replacement:
+            if embedding_info['embedding_uuid'] != replacement['uid']:
+                return
+            opts['replacement'] = replacement
         if type == 'site':
             embedding_uuid = embedding_info['embedding_uuid']
             task_id = lanying_embedding.create_task(embedding_uuid, type, urls)

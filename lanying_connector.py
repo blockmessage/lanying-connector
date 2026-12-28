@@ -658,10 +658,22 @@ def create_embedding(service):
         vendor = data.get('vendor', 'openai')
         model = data.get('model', '')
         service_module = get_service_module(service)
+        import lanying_intake_library as intake
+        if intake.OPTIONS.intersection(data):
+            try:
+                intake.validate(app_id, data)
+            except ValueError as exc:
+                return app.make_response({'code': 400, 'message': str(exc)})
         result = service_module.create_embedding(app_id, embedding_name, max_block_size, algo, admin_user_ids, preset_name, overlapping_size, vendor, model)
         if result['result'] == 'error':
             resp = app.make_response({'code':400, 'message':result['message']})
         else:
+            if intake.enabled(app_id):
+                try:
+                    intake.configure(app_id, result["embedding_uuid"], data)
+                except Exception as exc:
+                    # Creation already succeeded. Missing accounts are repairable via configure.
+                    logging.warning('Knowledge provisioning incomplete app=%s error=%s', app_id, type(exc).__name__)
             resp = app.make_response({'code':200, 'data':result["embedding_uuid"]})
         return resp
     resp = app.make_response({'code':401, 'message':'bad authorization'})
@@ -675,7 +687,23 @@ def configure_embedding(service):
         text = request.get_data(as_text=True)
         data = json.loads(text)
         app_id = data['app_id']
-        embedding_name = data['embedding_name']
+        import lanying_intake_library as intake
+        options = {key: data.pop(key) for key in intake.OPTIONS.intersection(data)}
+        uid = data.pop('embedding_uuid', None)
+        embedding_name = data.get('embedding_name')
+        if options or uid:
+            try:
+                intake.validate(app_id, dict(data, **options))
+                uid = uid or (lanying_embedding.get_embedding_name_info(app_id, embedding_name) or {}).get('embedding_uuid')
+                actual = intake.library(app_id, uid)['embedding_name']
+                if embedding_name and embedding_name != actual:
+                    raise ValueError('knowledge_changed')
+                embedding_name = actual
+                if set(data) <= {'app_id', 'embedding_name'} and options:
+                    intake.configure(app_id, uid, options)
+                    return app.make_response({'code': 200, 'data': {'id': uid}})
+            except ValueError as exc:
+                return app.make_response({'code': 400, 'message': str(exc)})
         allowed = {
             'app_id', 'embedding_name', 'admin_user_ids', 'preset_name',
             'embedding_max_tokens', 'embedding_max_blocks', 'embedding_content',
@@ -711,6 +739,8 @@ def configure_embedding(service):
         if result['result'] == 'error':
             resp = app.make_response({'code':400, 'message':result['message']})
         else:
+            if options:
+                intake.configure(app_id, uid, options)
             resource = lanying_embedding.get_embedding_name_info(
                 app_id, new_embedding_name or embedding_name) or {}
             resp = app.make_response({'code':200, 'data': {
@@ -731,7 +761,9 @@ def list_embeddings(service):
         app_id = data['app_id']
         service_module = get_service_module(service)
         result = service_module.list_embeddings(app_id)
-        resp = app.make_response({'code':200, 'data':{'total':len(result), 'list':result}})
+        import lanying_intake_library as intake
+        resp = app.make_response({'code':200, 'data':{'total':len(result), 'list':result,
+                                                       **intake.describe(app_id, result)}})
         return resp
     resp = app.make_response({'code':401, 'message':'bad authorization'})
     return resp
@@ -763,7 +795,8 @@ def list_embedding_files(service):
         return app.make_response({'code': 400, 'message': 'missing library scope'}), 400
     try:
         result = get_service_module(service).list_embedding_files(
-            data['app_id'], data['embedding_name'], data.get('page', 1), data.get('page_size', 20))
+            data['app_id'], data['embedding_name'], data.get('page', 1), data.get('page_size', 20),
+            **({'documents_only': True} if data.get('documents_only') is True else {}))
     except ValueError:
         return app.make_response({'code': 400, 'message': 'invalid library or pagination'}), 400
     return app.make_response({'code': 200, 'data': result})
@@ -902,6 +935,17 @@ def add_doc_to_embedding(service):
             resp = app.make_response({'code':400, 'message':'tags must be string dict'})
             return resp
         generate_lanying_links = data.get('generate_lanying_links', False)
+        replacement = {}
+        if 'replace_doc_id' in data or 'expected_file_revision' in data or 'expected_tags' in data:
+            import lanying_intake_library as intake
+            uid = (lanying_embedding.get_embedding_name_info(app_id, embedding_name) or {}).get('embedding_uuid')
+            doc_id, revision = data.get('replace_doc_id'), data.get('expected_file_revision')
+            expected_tags = data.get('expected_tags')
+            if (type != 'file' or not data.get('file_url') or not uid
+                    or lanying_embedding.parse_file_ext(data.get('file_name') or '') not in lanying_embedding.allow_exts()
+                    or not intake.can_replace(app_id, uid, doc_id, revision, expected_tags, tags)):
+                return app.make_response({'code': 400, 'message': 'File changed or unavailable. Refresh before updating.'})
+            replacement = dict(replacement=dict(doc=doc_id, revision=revision, uid=uid, expected_tags=expected_tags))
         if type in ["file", "url", "site"]:
             limit = data.get('limit', -1)
             urls = data.get('urls', [])
@@ -920,9 +964,11 @@ def add_doc_to_embedding(service):
             else:
                 name = data.get('file_name','')
                 content = data.get('file_url','')
-            logging.info(f"add_doc_to_embedding | {data}, tags:{tags}")
+            logging.info("add_doc_to_embedding app=%s type=%s replacement=%s", app_id, type, bool(replacement))
             service_module = get_service_module(service)
-            task_id = service_module.add_doc_to_embedding(app_id, embedding_name, name, content, type, limit, max_depth, filters, urls, generate_lanying_links, tags)
+            task_id = service_module.add_doc_to_embedding(app_id, embedding_name, name, content, type, limit, max_depth, filters, urls, generate_lanying_links, tags, **replacement)
+            if replacement and not task_id:
+                return app.make_response({'code': 400, 'message': 'Could not submit file update'})
             if type == 'url' and data.get('return_task_id') is True:
                 if not task_id:
                     return app.make_response({'code': 400, 'message': 'Could not submit the webpage for indexing'})

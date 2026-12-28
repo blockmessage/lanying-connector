@@ -36,6 +36,12 @@ class FileListTest(unittest.TestCase):
     def get(self, page=1, size=6, app='app', name='knowledge'):
         return self.ns['get_embedding_file_list'](app, name, page, size)
 
+    def test_document_page_excludes_pending_receipts(self):
+        self.populate(3, 5)
+        page = self.ns['get_embedding_file_list']('app', 'knowledge', 2, 3, documents_only=True)
+        self.assertEqual((page['total'], len(page['list'])), (5, 2))
+        self.assertTrue(all(row['record_type'] == 'document' for row in page['list']))
+
     def test_all_pages_have_one_total_and_no_client_side_merge(self):
         for uploads in (0, 1, 6, 8, 13):
             for documents in (0, 1, 6, 15):

@@ -251,6 +251,52 @@ def add_embedding_file(trace_id, app_id, embedding_name, url, headers, origin_fi
         raise
 
 
+def reset_document_index(app_id, embedding_uuid, doc_id, doc_info, embedding_uuid_info):
+    redis = lanying_redis.get_redis_stack_connection()
+    lanying_embedding.update_doc_field(embedding_uuid, doc_id, "block_id_seq", 0)
+    for field in ('embedding_count', 'embedding_size', 'text_size', 'token_cnt', 'char_cnt'):
+        delta = -int(doc_info.get(field, '0'))
+        lanying_embedding.increase_embedding_uuid_field(redis, embedding_uuid, field, delta)
+        lanying_embedding.increase_embedding_doc_field(redis, embedding_uuid, doc_id, field, delta)
+    embedding_name = embedding_uuid_info["embedding_name"]
+    embedding_index = lanying_embedding.get_embedding_index(app_id, embedding_name)
+    if embedding_index:
+        logging.info(f"start clean old doc data | app_id={app_id}, doc_id:{doc_id}")
+        db_type = embedding_uuid_info.get('db_type', 'redis')
+        db_table_name = embedding_uuid_info.get('db_table_name', '')
+        delete_doc_data(app_id, embedding_name, doc_id, embedding_index, 0, db_type, db_table_name)
+        logging.info(f"finish clean old doc data | app_id={app_id}, doc_id:{doc_id}")
+
+
+def replace_document(trace_id, app, uid, replacement, path, filename, ext, task_id):
+    import lanying_intake_library as intake
+    doc = replacement['doc']
+    if (ext not in lanying_embedding.allow_exts() or not intake.can_replace(app, uid, doc, replacement['revision'])):
+        raise ValueError('file_changed')
+    obj = f'{embedding_doc_dir}/{app}/{uid}/{doc}-{uuid.uuid4().hex}{ext}'
+    if (lanying_file_storage.upload(obj, path)['result'] != 'ok'
+            or lanying_file_storage.stat_object(obj).get('content_length') != os.path.getsize(path)):
+        raise ValueError('replacement_upload_failed')
+    old = lanying_embedding.get_doc(uid, doc)
+    if not lanying_embedding.get_task(uid, task_id):
+        return
+    changed = intake.ready(app, uid, doc, filename, path, replacement=dict(replacement, object_name=obj))
+    if changed:
+        try:
+            info = lanying_embedding.get_embedding_uuid_info(uid)
+            reset_document_index(app, uid, doc, old, info)
+            if info.get('vector_enabled') == '0':
+                lanying_embedding.update_doc_field(uid, doc, 'status', 'finish')
+            else:
+                lanying_embedding.process_embedding_file(trace_id, app, uid, path, filename, doc, ext)
+        except Exception:
+            # The original is already committed. Re-indexing can be retried without a new version.
+            lanying_embedding.update_doc_field(uid, doc, 'status', 'error')
+            lanying_embedding.update_doc_field(uid, doc, 'reason', 'indexing_failed')
+            logging.warning('Replacement indexing failed app=%s doc=%s', app, doc)
+    lanying_embedding.update_task_field(uid, task_id, 'status', 'add_finish')
+
+
 def prepare_embedding_file(trace_id, app_id, embedding_name, url, headers, origin_filename,
                            openai_secret_key, type, limit, opts, pending_docs):
     storage_limit = lanying_embedding.get_app_config_int(app_id, "lanying_connector.storage_limit")
@@ -299,6 +345,12 @@ def prepare_embedding_file(trace_id, app_id, embedding_name, url, headers, origi
         download_result = lanying_file_storage.download_url(url, {} if type == 'url' else headers, temp_filename)
         if cancelled():
             return
+        if opts.get('replacement'):
+            if download_result['result'] != 'ok':
+                raise ValueError('replacement_download_failed')
+            return replace_document(trace_id, app_id, embedding_uuid,
+                                    dict(opts['replacement'], tags=opts.get('tags')),
+                                    temp_filename, origin_filename, ext, task_id)
         if download_result["result"] == "error":
             lanying_embedding.update_trace_field(trace_id, "status", "error")
             lanying_embedding.update_trace_field(trace_id, "message", "download embedding file error")
@@ -708,27 +760,15 @@ def process_embedding_file_internal(trace_id, app_id, embedding_uuid, object_nam
             return
         is_storage_size_increased = True
         if is_regenerate:
-            redis = lanying_redis.get_redis_stack_connection()
-            lanying_embedding.update_doc_field(embedding_uuid, doc_id, "block_id_seq", 0)
-            lanying_embedding.increase_embedding_uuid_field(redis, embedding_uuid, "embedding_count", -int(doc_info.get("embedding_count", "0")))
-            lanying_embedding.increase_embedding_doc_field(redis, embedding_uuid, doc_id, "embedding_count", -int(doc_info.get("embedding_count", "0")))
-            lanying_embedding.increase_embedding_uuid_field(redis, embedding_uuid, "embedding_size", -int(doc_info.get("embedding_size", "0")))
-            lanying_embedding.increase_embedding_doc_field(redis, embedding_uuid, doc_id, "embedding_size", -int(doc_info.get("embedding_size", "0")))
-            lanying_embedding.increase_embedding_uuid_field(redis, embedding_uuid, "text_size", -int(doc_info.get("text_size", "0")))
-            lanying_embedding.increase_embedding_doc_field(redis, embedding_uuid, doc_id, "text_size", -int(doc_info.get("text_size", "0")))
-            lanying_embedding.increase_embedding_uuid_field(redis, embedding_uuid, "token_cnt", -int(doc_info.get("token_cnt", "0")))
-            lanying_embedding.increase_embedding_doc_field(redis, embedding_uuid, doc_id, "token_cnt", -int(doc_info.get("token_cnt", "0")))
-            lanying_embedding.increase_embedding_uuid_field(redis, embedding_uuid, "char_cnt", -int(doc_info.get("char_cnt", "0")))
-            lanying_embedding.increase_embedding_doc_field(redis, embedding_uuid, doc_id, "char_cnt", -int(doc_info.get("char_cnt", "0")))
-            embedding_name = embedding_uuid_info["embedding_name"]
-            embedding_index = lanying_embedding.get_embedding_index(app_id, embedding_name)
-            if embedding_index:
-                logging.info(f"start clean old doc data | app_id={app_id}, doc_id:{doc_id}")
-                db_type = embedding_uuid_info.get('db_type', 'redis')
-                db_table_name = embedding_uuid_info.get('db_table_name', '')
-                delete_doc_data(app_id, embedding_name, doc_id, embedding_index, 0, db_type, db_table_name)
-                logging.info(f"finish clean old doc data | app_id={app_id}, doc_id:{doc_id}")
-        lanying_embedding.process_embedding_file(trace_id, app_id, embedding_uuid, temp_filename, origin_filename, doc_id, ext)
+            reset_document_index(app_id, embedding_uuid, doc_id, doc_info, embedding_uuid_info)
+        import lanying_intake_library as intake
+        if (intake.enabled(app_id) and not is_regenerate and embedding_name != '__seenical_session_materials__'
+                and (lanying_embedding.get_embedding_name_info(app_id, embedding_name) or {}).get('type', 'text') == 'text'):
+            intake.ready(app_id, embedding_uuid, doc_id, origin_filename, temp_filename)
+        if embedding_uuid_info.get('vector_enabled') == '0':
+            lanying_embedding.update_doc_field(embedding_uuid, doc_id, 'status', 'finish')
+        else:
+            lanying_embedding.process_embedding_file(trace_id, app_id, embedding_uuid, temp_filename, origin_filename, doc_id, ext)
         if doc_task_id:
             lanying_embedding.increase_task_field(embedding_uuid, doc_task_id, "processing_success_num", 1)
             maybe_task_finish(embedding_uuid, doc_task_id)
@@ -745,7 +785,8 @@ def process_embedding_file_internal(trace_id, app_id, embedding_uuid, object_nam
             pass
         lanying_embedding.update_doc_field(embedding_uuid, doc_id, "status", "error")
         lanying_embedding.update_doc_field(embedding_uuid, doc_id, "reason", reason)
-        if is_storage_size_increased:
+        if (is_storage_size_increased and not
+                (lanying_embedding.get_doc(embedding_uuid, doc_id) or {}).get('file_revision')):
             lanying_embedding.restore_storage_size(app_id, embedding_uuid, doc_id)
         if doc_task_id:
             lanying_embedding.increase_task_field(embedding_uuid, doc_task_id, "processing_fail_num", 1)
