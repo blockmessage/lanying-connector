@@ -2835,7 +2835,7 @@ class GrowAIPatchTest(unittest.TestCase):
                     batch['auto_upgrade_site_ids'] = ['7'] if source == 'seenical' else []
                 seenical = source == 'seenical'
                 grow.handle_schedule(schedule)
-                start.assert_called_with('app', 'task', adopt_seenical=seenical)
+                start.assert_called_with('app', 'task', adopt_seenical=seenical, scheduled=True)
                 self.assertEqual('ok', grow.do_run_task_internal('app', 'run', False)['result'])
                 job.apply_async.assert_called_with(args=['app', 'run'], kwargs={'auto_upgrade_site_id': '7'}, countdown=5)
             targets.return_value = [{'site_id': 8}]

@@ -938,6 +938,12 @@ def task_error(message):
     logging.error(message)
     raise Exception(message)
 
+@slow_queue.task(expires=300)
+def retry_title_schedule(schedule_info, revision):
+    import lanying_grow_ai
+    lanying_grow_ai.handle_schedule(schedule_info, retry_revision=revision)
+
+
 @slow_queue.task
 def lanying_schedule_task():
     lanying_schedule.run_all_schedules()

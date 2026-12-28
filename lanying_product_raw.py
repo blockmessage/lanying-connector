@@ -176,3 +176,137 @@ def periodic(app):
                               'WHERE app_id=:a AND workspace_id=:w AND paused=0 AND '
                               '(last_synced_at IS NULL OR last_synced_at < DATE_SUB(CURRENT_TIMESTAMP,INTERVAL 30 MINUTE)) '
                               'AND requested_generation=completed_generation'), sync.params(app, row))
+
+
+
+def pool_files(tree, tid):
+    if not str(tid).isdigit():
+        raise SyncError('invalid_title_pool')
+    pattern = re.compile(r'titles/%s/\d{4}-\d{2}-\d{2}\.txt' % tid)
+    return {p: tree[p]['sha'] for p in sorted(tree) if pattern.fullmatch(p)}
+
+
+def _title_update(groups, keywords, today):
+    """Keep the first available original date for each occurrence of a title."""
+    if any(p > today for p in groups):
+        raise SyncError('invalid_title_date')
+    dates = defaultdict(deque)
+    for path, lines in groups.items():
+        for title in lines:
+            dates[title].append(path)
+    buckets = {path: [] for path in groups or [today]}
+    for title in keywords:
+        path = dates[title].popleft() if dates[title] else today
+        buckets.setdefault(path, []).append(title)
+    custom_order = keywords != [title for lines in buckets.values() for title in lines]
+    changes = {p: ''.join(t + '\n' for t in lines).encode()
+               for p, lines in buckets.items() if lines != groups.get(p)}
+    return changes, custom_order
+
+
+def reconcile_pool(app, plan, repo, head, tree):
+    """Compare the last synchronized keywords and Git blob IDs, never a model output."""
+    import lanying_grow_ai as grow
+    import lanying_redis
+    tid = plan['task_id']
+    keywords = grow.parse_keywords(plan.get('keywords', ''))
+    if not keywords and plan.get('file_list') and not plan.get('git_pool'):
+        return head
+    files = pool_files(tree, tid)
+    digest = blob_sha(sync._json(keywords).encode())
+    base = json.loads(plan.get('git_pool', '{}'))
+    before = base.get('files', {})
+    if before == files and base.get('digest') == digest:
+        return head
+
+    def read(entry):
+        return grow.parse_keywords(repo.read(entry).decode('utf-8-sig'))
+
+    groups = {p: read(tree[p]) for p in files}
+    remote = [line for lines in groups.values() for line in lines]
+    fields = {}
+    custom_order = False
+    if keywords != remote or (not files and not base):
+        if before != files and digest == base.get('digest'):
+            if not files:
+                raise SyncError('title_pool_conflict')
+            if base.get('custom_order'):
+                # A cross-day Console order cannot be encoded by sorted date files.
+                remaining = Counter(remote)
+                ordered = []
+                for title in keywords + remote:
+                    if remaining[title]:
+                        ordered.append(title)
+                        remaining[title] -= 1
+                custom_order = ordered != remote
+                remote = ordered
+            fields.update(keywords='\n'.join(remote), revision=plan['revision'] + 1, update_time=int(time.time()))
+            if plan['title_reuse'] == 'off':
+                language = grow.resolve_article_language(plan)
+                fields[grow.article_cursor_field(language, plan['article_language_scoped'])] = 0
+            digest = blob_sha(sync._json(remote).encode())
+        else:
+            today = 'titles/{}/{}.txt'.format(tid, datetime.now(BEIJING).date())
+            if before != files:
+                # A commit may have succeeded before the response was lost. Replay
+                # the same projection from old blobs, without another Git write.
+                if (not base or before.keys() - files.keys() or Counter(remote) != Counter(keywords)
+                        or max(files) > today):
+                    raise SyncError('title_pool_conflict')
+                groups = {p: groups[p] if files[p] == sha else read(dict(type='blob', mode='100644', sha=sha))
+                          for p, sha in before.items()}
+                today = max(files)
+            changes, custom_order = _title_update(groups, keywords, today)
+            expected = {**before, **{p: blob_sha(content) for p, content in changes.items()}}
+            if before != files:
+                if expected != files:
+                    raise SyncError('title_pool_conflict')
+            elif changes:
+                head = repo.commit(head, changes)
+                files = expected
+    fields['git_pool'] = sync._json(dict(files=files, digest=digest, custom_order=custom_order))
+    db = lanying_redis.get_redis_connection()
+    key = grow.get_task_key(app, tid)
+    with db.pipeline() as pipe:
+        pipe.watch(key)
+        if (not pipe.exists(key) or int(pipe.hget(key, 'revision') or 0) != plan['revision']
+                or lanying_redis.redis_hget(pipe, key, 'git_pool') != plan.get('git_pool')):
+            raise SyncError('reload_task')
+        pipe.multi()
+        pipe.hset(key, mapping=fields)
+        pipe.execute()
+    return head
+
+
+def sync_pools(app, repo):
+    import lanying_grow_ai as grow
+    head, tree = repo.snapshot()
+    for tid in grow.get_task_id_list(app):
+        plan = grow.get_task(app, tid)
+        if plan and plan.get('schedule_template') == 'seenical' and plan.get('task_kind') != 'agent_task':
+            head = reconcile_pool(app, plan, repo, head, tree)
+
+
+def current_pool(app, plan, editing=False, *, running=False):
+    """Only enrolled writing plans use Git for title edits and before runs."""
+    if not plan.get('git_pool') or not intake.enabled(app):
+        return True
+    try:
+        row = product(app)
+        if not active(row):
+            return False
+        with sync.locked(row['workspace_id']):
+            repo = sync.repository(row)
+            reconcile_pool(app, plan, repo, *repo.snapshot())
+            if editing:
+                import lanying_grow_ai as grow
+                latest = grow.get_task(app, plan['task_id'])
+                return bool(latest and latest['revision'] == plan['revision'])
+        return True
+    except Exception as error:
+        import logging
+        logging.warning('Title synchronization failed app=%s task=%s error=%s',
+                        app, plan['task_id'], type(error).__name__)
+        if running and str(error) in ('workspace_busy', 'github_unavailable', 'github_changed', 'reload_task'):
+            return None
+        return False

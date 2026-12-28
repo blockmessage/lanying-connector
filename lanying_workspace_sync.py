@@ -826,6 +826,7 @@ def run_workspace(app_id, actor, workspace):
                    source_fingerprint=fingerprint, removed=int(not sha))
     if catalog and not errors and not pending:
         update(app_id, workspace, config_sha=blob_sha(content))
+        raw.sync_pools(app_id, repo)
     states = [p['status'] for p in partitions(app_id, workspace) if p['active'] and not p['paused']]
     status = 'needs_attention' if errors or any(v != 'synced' for v in states) else 'synced'
     update(app_id, workspace, config_sha=blob_sha(content), status=status,

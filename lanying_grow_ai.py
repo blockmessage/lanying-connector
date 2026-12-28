@@ -197,7 +197,7 @@ class SiteSetting:
             'collaborator': self.collaborator
         }
 
-def handle_schedule(schedule_info):
+def handle_schedule(schedule_info, retry_revision=None):
     logging.info(f"grow_ai handle_schedule start | {schedule_info}")
     module = schedule_info['module']
     args = schedule_info['args']
@@ -214,7 +214,26 @@ def handle_schedule(schedule_info):
             if schedule == 'on':
                 if loop_violation(app_id, task_info, task_id):
                     return
-                run_task(app_id, task_id, adopt_seenical=task_info.get('schedule_template') == 'seenical')
+                if retry_revision is not None and task_info['revision'] != retry_revision:
+                    return
+                seenical = task_info.get('schedule_template') == 'seenical'
+                result = run_task(app_id, task_id, adopt_seenical=seenical, scheduled=True)
+                if not task_info.get('git_pool') or not result or result.get('result') != 'error':
+                    return
+                message = result.get('message')
+                if message == TITLE_POOL_BUSY and retry_revision is None:
+                    from lanying_tasks import retry_title_schedule
+                    try:
+                        retry_title_schedule.apply_async(args=[schedule_info, task_info['revision']], countdown=60)
+                        return
+                    except Exception:
+                        logging.warning('Title retry unavailable app=%s task=%s', app_id, task_id)
+                if message in (TITLE_POOL_BUSY, TITLE_POOL_CONFLICT):
+                    try:
+                        set_task_schedule(app_id, task_id, 'off', message, adopt_seenical=seenical,
+                                          expected_revision=task_info['revision'])
+                    except WatchError:
+                        logging.info('Title pause skipped after concurrent edit app=%s task=%s', app_id, task_id)
             else:
                 logging.info(f"not run task for no schedule: app_id:{app_id}, task_id:{task_id}")
 
@@ -614,6 +633,10 @@ def _configure_task_guarded(app_id, task_id, task_setting, *, adopt_seenical=Fal
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if task_info.get('git_pool') and task_setting.keywords != task_info.get('keywords'):
+        from lanying_product_raw import current_pool
+        if not current_pool(app_id, task_info, editing=True):
+            return {'result': 'error', 'message': TITLE_POOL_CONFLICT}
     error = loop_violation(app_id, vars(task_setting))
     if error:
         return {'result': 'error', 'message': error}
@@ -731,6 +754,7 @@ LEGACY_WRITING_PROMPT = re.compile(
     r'(?:^|\n\n)自定义提示词（(?:由完整历史会话整理，优先遵循|兼容旧数据)）：\n')
 WRITING_PREFERENCES_CONFLICT = 'Writing preferences changed. Reload and try again.'
 TITLE_POOL_CONFLICT = 'Loop title pool changed. Reload and try again.'
+TITLE_POOL_BUSY = 'Loop title synchronization unavailable. Retry later.'
 PUBLICATION_CONFLICT = 'Loop publishing settings changed. Reload and try again.'
 
 
@@ -891,6 +915,12 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
     if normalized_result['result'] == 'error':
         return normalized_result
     normalized = normalized_result['data']
+    if 'keywords' in normalized and task_info.get('git_pool') and normalized['keywords'] != task_info.get('keywords'):
+        from lanying_product_raw import current_pool
+        if not current_pool(app_id, task_info, editing=True):
+            return {'result': 'error', 'message': TITLE_POOL_CONFLICT}
+        if expected_keywords is None:
+            expected_keywords = task_info.get('keywords', '')
     if 'loop_model' in normalized and not valid_loop_model(app_id, normalized['loop_model'], saved=task_info.get('loop_model')):
         return {'result': 'error', 'message': 'Invalid LOOP model'}
     # Hosted cards approve a particular task snapshot. Legacy expected_revision
@@ -1039,6 +1069,9 @@ def patch_task(app_id, task_id, changes, expected_revision=None, request_id='',
             0
         )
 
+    if task_info.get('git_pool') and new_task_info['keywords'] != task_info.get('keywords'):
+        from lanying_workspace_events import materials_changed
+        materials_changed(app_id)
     cadence_changed = any(new_task_info.get(field) != task_info.get(field)
                           for field in {'cycle_type', 'cycle_interval'}.intersection(normalized))
     if cadence_changed:
@@ -1215,6 +1248,8 @@ def get_task_list(app_id):
             continue
         task_info = get_task(app_id, task_id)
         if task_info:
+            if task_info.pop('git_pool', None):
+                task_info['git_titles'] = True
             if len(task_info['site_id_list']) > 0:
                 site_id = task_info['site_id_list'][0]
                 site = get_site(app_id, site_id)
@@ -1682,11 +1717,22 @@ def pause_empty_title_pool(app_id, task_id, task):
 
 @conversation_deletion.guarded('task')
 def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run_revision=None,
-             expected_reference_document_ids=None):
+             expected_reference_document_ids=None, scheduled=False):
     logging.info(f"run task start | app_id:{app_id}, task_id:{task_id}")
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
+    if task_info.get('git_pool'):
+        from lanying_product_raw import current_pool
+        synced = current_pool(app_id, task_info, running=True)
+        if not synced:
+            return {'result': 'error', 'message': TITLE_POOL_BUSY if synced is None else TITLE_POOL_CONFLICT}
+        task_info = get_task(app_id, task_id)
+        if not task_info:
+            return {'result': 'error', 'message': 'task_id not exist'}
+    # Git synchronization can outlast a pause. A manual run is still allowed.
+    if scheduled and task_info.get('schedule') != 'on':
+        return {'result': 'error', 'message': 'Schedule paused'}
     # The session may change after approval without advancing the plan revision.
     # Compare the same input used for the run snapshot. [] means no materials were approved.
     if ((expected_run_revision is not None and task_info.get('revision', 0) != expected_run_revision)
