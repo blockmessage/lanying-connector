@@ -698,6 +698,20 @@ def process_embedding_file_internal(trace_id, app_id, embedding_uuid, object_nam
             lanying_embedding.increase_task_field(embedding_uuid, submission_task_id, 'processing_skip_num', 1)
             maybe_task_finish(embedding_uuid, submission_task_id)
         return
+    if not is_regenerate and doc_info.get('source_kind') == 'im':
+        # Queue acknowledgement may be lost. Only one worker may charge and index this document.
+        db = lanying_redis.get_redis_stack_connection()
+        key = lanying_embedding.get_embedding_doc_info_key(embedding_uuid, doc_id)
+        with db.pipeline() as pipe:
+            pipe.watch(key)
+            if pipe.hget(key, 'status') != b'wait' or pipe.hexists(key, 'file_revision'):
+                return
+            pipe.multi()
+            pipe.hset(key, 'status', 'processing')
+            try:
+                pipe.execute()
+            except WatchError:
+                return
     is_storage_size_increased = False
     doc_task_id = None
     site_page = not is_regenerate and doc_info.get('type') == 'site' and 'task_id' in doc_info

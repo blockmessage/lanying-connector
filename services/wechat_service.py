@@ -52,10 +52,10 @@ def service_post_messages(token):
     text = request.get_data(as_text=True)
     message = json.loads(text)
     if token == wechat_chatbot_message_token:
-        logging.info(f"receive wechat message:{message}")
+        logging.info("WeChat callback received type=%s", message.get('messageType'))
         executor.submit(handle_service_post_messages, message)
     else:
-        logging.info(f"receive invalid wechat message:{message}")
+        logging.warning("Unauthenticated WeChat callback")
     resp = make_response({'code':200, 'data':{'success': True}})
     return resp
 
@@ -66,7 +66,9 @@ def handle_service_post_messages(message):
         message_type = message.get('messageType', '')
         data = message.get('data', {})
         parse_res = parse_wechat_message(message_type, data)
-        logging.info(f"parse_res:{parse_res}")
+        import lanying_intake_wechat as intake_wechat
+        if parse_res.get('result') == 'ok' and intake_wechat.receive(wc_id, data, parse_res):
+            return
         if parse_res['result'] == 'ok':
             if parse_res['type'] == 'CHAT':
                 handle_wechat_chat_message(wc_id, account, data, parse_res)
@@ -210,7 +212,15 @@ def create_wechat_chatbot():
     non_friend_chat_mode = str(data['non_friend_chat_mode'])
     note = str(data.get('note',''))
     router_sub_user_ids = _normalize_str_list(data.get('router_sub_user_ids',[]))
-    result = lanying_wechat_chatbot.create_wechat_chatbot(app_id, w_id, bind_type, bind_id, msg_types, non_friend_chat_mode, note, router_sub_user_ids)
+    options = {}
+    if bind_type == 'im_user':
+        from lanying_intake_wechat import settings
+        try:
+            options['collection'] = settings(app_id, data)
+            bind_id = options['collection']['im_user_id']
+        except ValueError as exc:
+            return make_response({'code': 400, 'message': str(exc)})
+    result = lanying_wechat_chatbot.create_wechat_chatbot(app_id, w_id, bind_type, bind_id, msg_types, non_friend_chat_mode, note, router_sub_user_ids, **options)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -288,6 +298,29 @@ def configure_wechat_chatbot():
     app_id = str(data['app_id'])
     wechat_chatbot_id = str(data.get('wechat_chatbot_id',''))
     w_id = str(data.get('w_id',''))
+    current = lanying_wechat_chatbot.get_wechat_chatbot(app_id, wechat_chatbot_id) or {}
+    if current.get('bind_type') == 'im_user' or data.get('bind_type') == 'im_user':
+        from lanying_intake_wechat import settings
+        try:
+            if not current:
+                raise ValueError('unknown_source')
+            update = settings(app_id, data, current)
+            if w_id:
+                login = lanying_wechat_chatbot.get_wid_info(app_id, w_id) or {}
+                if json.loads(login.get('result', '{}')).get('wcId') != current['wc_id']:
+                    raise ValueError('wechat_account_changed')
+                result = lanying_wechat_chatbot.configure_wechat_chatbot(
+                    app_id, wechat_chatbot_id, w_id, 'im_user', update['im_user_id'],
+                    current['msg_types'], current['non_friend_chat_mode'], current['note'], [])
+                if result['result'] != 'ok':
+                    raise ValueError('wechat_reconnect_failed')
+            if 'note' in data:
+                update['note'] = str(data['note'])
+            redis = lanying_redis.get_redis_connection()
+            redis.hset(lanying_wechat_chatbot.get_chatbot_key(app_id, wechat_chatbot_id), mapping=update)
+            return make_response({'code': 200, 'data': {'success': True}})
+        except ValueError as exc:
+            return make_response({'code': 400, 'message': str(exc)})
     bind_type = str(data.get('bind_type', 'chatbot'))
     bind_id = None
     if bind_type == 'chatbot':

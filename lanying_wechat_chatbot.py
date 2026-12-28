@@ -208,6 +208,9 @@ def get_login_info(app_id, w_id):
         set_wid_info_field(app_id, w_id, "result", wid_info_result)
         wechat_chatbot_id = wid_info['wechat_chatbot_id']
         if wechat_chatbot_id != '':
+            # An inbox reconnect must confirm the same account via configure first.
+            if (get_wechat_chatbot(app_id, wechat_chatbot_id) or {}).get('bind_type') == 'im_user':
+                return {'result': 'ok', 'data': {'wc_id': wc_id, 'w_account': w_account}}
             update_wechat_chatbot_field(app_id, wechat_chatbot_id, "w_id", w_id)
             update_wechat_chatbot_field(app_id, wechat_chatbot_id, "wc_id", wc_id)
             update_wechat_chatbot_field(app_id, wechat_chatbot_id, "w_account", w_account)
@@ -223,7 +226,7 @@ def get_login_info(app_id, w_id):
         logging.info(f"wechat chatbot login timeout or failed | wid_info:{wid_info}, result:{result}")
         return {'result': 'error', 'message': result['message']}
 
-def create_wechat_chatbot(app_id, w_id, bind_type, bind_id, msg_types, non_friend_chat_mode, note, router_sub_user_ids):
+def create_wechat_chatbot(app_id, w_id, bind_type, bind_id, msg_types, non_friend_chat_mode, note, router_sub_user_ids, collection=None):
     now = int(time.time())
     wid_info = get_wid_info(app_id, w_id)
     if wid_info is None:
@@ -252,6 +255,8 @@ def create_wechat_chatbot(app_id, w_id, bind_type, bind_id, msg_types, non_frien
         if openclaw_info['wechat_chatbot_id'] != '':
             return {'result': 'error', 'message': 'openclaw id is already bind'}
         openclaw_id = bind_id
+    elif bind_type == 'im_user' and bind_id:
+        pass
     else:
         return {
             'result': 'error',
@@ -260,6 +265,9 @@ def create_wechat_chatbot(app_id, w_id, bind_type, bind_id, msg_types, non_frien
     wid_info_result = json.loads(wid_info['result'])
     wc_id = wid_info_result.get("wcId", '')
     w_account = wid_info_result.get("wAccount", '')
+    if bind_type == 'im_user' and (not collection or not wc_id or any(
+            s.get('wc_id') == wc_id for s in list_wechat_chatbots(app_id))):
+        return {'result': 'error', 'message': 'invalid or duplicate WeChat source'}
     wechat_chatbot_id = generate_chatbot_id()
     redis = lanying_redis.get_redis_connection()
     redis.hmset(get_chatbot_key(app_id, wechat_chatbot_id), _normalize_redis_hash_fields({
@@ -268,6 +276,7 @@ def create_wechat_chatbot(app_id, w_id, bind_type, bind_id, msg_types, non_frien
         "openclaw_id": openclaw_id,
         "wechat_chatbot_id": wechat_chatbot_id,
         "create_time": now,
+        **(collection or {}),
         "app_id": app_id,
         "msg_types": json.dumps(msg_types, ensure_ascii=False),
         "non_friend_chat_mode": non_friend_chat_mode,
@@ -309,6 +318,10 @@ def delete_wechat_chatbot(app_id, wechat_chatbot_id):
         openclaw_info = lanying_openclaw.get_node(app_id, openclaw_id)
         if openclaw_info:
             lanying_openclaw.update_node_field(app_id, openclaw_id, "wechat_chatbot_id", '')
+    elif wechat_chatbot['bind_type'] == 'im_user':
+        from lanying_wechat_archive import source_id
+        inbox = 'seenical:inbox:' + source_id(app_id, wechat_chatbot_id)
+        redis.delete(inbox, inbox + ':done')
     redis.lrem(get_chatbot_ids_key(app_id), 1, wechat_chatbot_id)
     redis.delete(get_chatbot_key(app_id, wechat_chatbot_id))
     return {'result':'ok', 'data':{'success': True}}
@@ -339,6 +352,8 @@ def configure_wechat_chatbot(app_id, wechat_chatbot_id, w_id, bind_type, bind_id
         if openclaw_info is None:
             return {'result': 'error', 'message': 'bad bind openclaw id'}
         openclaw_id = bind_id
+    elif bind_type == 'im_user' and bind_id:
+        pass
     else:
         return {
             'result': 'error',
@@ -401,6 +416,15 @@ def list_wechat_chatbots(app_id):
             for key,value in info.items():
                 if key in ["bind_type", "openclaw_id", "chatbot_id", "wechat_chatbot_id", "non_friend_chat_mode", "note", "wc_id", "w_account", "status", "create_time", "msg_types", "soft_status", "router_sub_user_ids"]:
                     dto[key] = value
+            if info['bind_type'] == 'im_user':
+                from lanying_wechat_archive import source_id
+                dto.update(source_id=source_id(app_id, wechat_chatbot_id),
+                           auto_archive=info.get('auto_archive') == '1')
+                for field in ('im_user_id', 'merge_period', 'sync_status', 'last_checked_at',
+                              'last_archived_at', 'last_error', 'deduct_failed'):
+                    if field in info:
+                        value = info[field]
+                        dto[field] = int(value) if field.endswith('_at') and value.isdigit() else value
             dtos.append(dto)
     return dtos
 
