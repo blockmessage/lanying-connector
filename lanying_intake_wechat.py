@@ -1,5 +1,6 @@
-"""Receive text from library-owned bindings only. Archive in the existing slow queue."""
+"""Forward verified WeChat inbox messages. Only library bindings feed the archive."""
 import io
+import secrets
 import json
 import logging
 import time
@@ -28,56 +29,287 @@ def settings(app, data, old=None):
             or period not in ('hour', 'day', 'month') or data.get('bind_type', 'im_user') != 'im_user'
             or (old and (old['bind_type'] != 'im_user' or uid != old['im_user_id']))):
         raise ValueError('invalid_collection_binding')
+    if old and ('ensure_user' in data or data.get('router_sub_user_ids')):
+        raise ValueError('invalid_collection_binding')
+    if old and not old.get('embedding_uuid'):
+        if any(k in data for k in ('merge_period', 'auto_archive', 'archive_chats')):
+            raise ValueError('not_a_library_binding')
+        return dict(im_user_id=uid)
+    if 'archive_chats' in data:
+        if not old or data.get('w_id') or 'expected_archive_chats' not in data or (
+                data['expected_archive_chats'] != json.loads(old.get('archive_chats', '"all"'))):
+            raise ValueError('invalid_chat_scope')
+        chats = data['archive_chats']
+        if chats != 'all' and (not isinstance(chats, list) or not chats
+                or not all(isinstance(c, str) for c in chats)
+                or not set(chats) <= set(conversations(app, old))):
+            raise ValueError('invalid_chat_scope')
+    elif not old and 'ensure_user' in data:
+        raise ValueError('invalid_collection_binding')
     for item in emb.list_embeddings(app):
         if item.get('type', 'text') != 'text':
             continue
         key = item['embedding_uuid']
         if intake.library(app, key).get('collection_im_user_id') == uid:
-            return dict(embedding_uuid=key, im_user_id=uid, merge_period=period,
-                        auto_archive=int(auto), period_since=int(time.time()) if not old or
-                        old['merge_period'] != period else old['period_since'])
+            update = dict(im_user_id=uid)
+            if not old:
+                update['embedding_uuid'] = key
+            if not old or 'auto_archive' in data:
+                update['auto_archive'] = int(auto)
+            if not old or ('merge_period' in data and old['merge_period'] != period):
+                update.update(merge_period=period, period_since=int(time.time()))
+            if 'archive_chats' in data:
+                update['archive_chats'] = json.dumps(chats)
+            return update
     raise ValueError('unknown_collection_account')
 
 
-def receive(wc_id, data, parsed):
+def create(app, data, msg_types, mode, note):
+    from lanying_workspace_sync import locked
+    import lanying_im_api as im
+    wid = data['w_id']
+    if not intake.enabled(app) or data.get('router_sub_user_ids'):
+        raise ValueError('invalid_collection_binding')
+    # Only the winning create returns success to Butler, which charges on success.
+    with locked('wechat-im:' + app):
+        login = wx.get_wid_info(app, wid) or {}
+        wc = json.loads(login.get('result', '{}')).get('wcId')
+        if (not wc or login.get('status') != 'wait' or login.get('wechat_chatbot_id') != ''
+                or any(s.get('wc_id') == wc for s in wx.list_wechat_chatbots(app))):
+            raise ValueError('invalid_or_duplicate_wechat')
+        if data.get('ensure_user') is True:
+            if any(k in data for k in ('im_user_id', 'auto_archive', 'merge_period', 'archive_chats')):
+                raise ValueError('invalid_collection_binding')
+            db = lanying_redis.get_redis_connection()
+            key = 'seenical:wechat-user:' + archive.source_id(app, wc)
+            name = 'wx' + secrets.token_hex(12)
+            first = db.set(key, name, nx=True)
+            if not first:
+                name = db.get(key).decode()
+            uid = None if first else im.registered_user(app, name)
+            if not uid:
+                registered = im.register(app, name, secrets.token_urlsafe(24))
+                uid = (registered.get('data') or {}).get('user_id') if registered.get('code') == 200 else None
+            if not str(uid).isdigit() or int(uid) < 1:
+                raise ValueError('wechat_registration_failed')
+            options = dict(im_user_id=str(uid))
+        else:
+            options = settings(app, data)
+        return wx.create_wechat_chatbot(app, wid, 'im_user', options['im_user_id'], msg_types,
+                                        mode, note, [], collection=options)
+
+
+def conversations(app, row):
+    db = lanying_redis.get_redis_connection()
+    key = 'seenical:inbox:' + archive.source_id(app, row['wechat_chatbot_id'])
+    return lanying_redis.redis_hgetall(db, key + ':chats')
+
+
+def forward(app, row, msg):
+    import lanying_im_api as im
+    import lanying_config
+    from services.wechat_service import get_or_register_user
+    from lanying_workspace_sync import locked
+    sender = get_or_register_user(app, msg['source_id'] + '-' + msg['author'])
+    if not sender:
+        raise im.IntakeRejected('wechat_sender_unavailable')
+    receiver = int(row['im_user_id'])
+    group = msg['conversation'].startswith('group-')
+    target = receiver
+    if group:
+        # Existing chatbot group mappings may contain other recipients.
+        key = 'seenical:wx-group:' + msg['conversation']
+        db = lanying_redis.get_redis_connection()
+        target = db.get(key)
+        if not target:
+            with locked(key, wait_seconds=5):
+                target = db.get(key)
+                if not target:
+                    name = 'WeChat ' + msg['conversation'][-8:]
+                    created = im.create_group(app, receiver, name, user_list=[int(sender)])
+                    target = (created.get('data') or {}).get('group_id')
+                    if not target:
+                        raise im.IntakeRejected('wechat_group_unavailable')
+                    db.set(key, target)
+        target = int(target)
+        members = im.filter_group_member_ids(app, target, [int(sender), receiver])
+        if str(receiver) not in members:
+            raise im.IntakeRejected('wechat_recipient_unavailable')
+        if str(sender) not in members:
+            if im.admin_join_group_direct(app, target, [int(sender)]).get('code') != 200:
+                raise im.IntakeRejected('wechat_sender_unavailable')
+    config = lanying_config.get_lanying_connector(app)
+    uid = row.get('embedding_uuid')
+    if uid and intake.library(app, uid).get('collection_im_user_id') != row['im_user_id']:
+        raise im.IntakeRejected('binding_changed')
+    # Recheck the binding after all remote lookups, immediately before sending.
+    latest = wx.get_wechat_chatbot(app, row['wechat_chatbot_id']) or {}
+    if (not valid(app, latest) or any(latest.get(k) != row.get(k)
+            for k in ('w_id', 'im_user_id', 'embedding_uuid', 'archive_chats'))):
+        raise im.IntakeRejected('binding_changed')
+    extra = {'ext': {'ai': {'channel': 'wechat'}, 'source_id': msg['source_id'], 'ref': msg['ref']}}
+    return im.send_intake_message(config, app, int(sender), target,
+                                  2 if group else 1, 0, msg['content'], extra)
+
+
+def receive(wc_id, data, parsed, submit=None):
     if not intake.apps() or not data.get('wId'):
         return False
     link = wx.get_global_wid_info(data['wId']) or {}
     app, bid = link.get('app_id'), link.get('wechat_chatbot_id')
-    if not bid or not intake.enabled(app):
+    if not bid:
         return False
     row = wx.get_wechat_chatbot(app, bid) or {}
     if row.get('bind_type') != 'im_user':
         return False
-    if not valid(app, row) or row['w_id'] != data['wId'] or row['wc_id'] != wc_id:
+    if (not valid(app, row) or row['w_id'] != data['wId'] or row['wc_id'] != wc_id
+            or data.get('self') or parsed.get('type') not in ('CHAT', 'GROUPCHAT')):
         return True
-    msg = archive.receipt(app, bid, data, parsed, int(time.time()), row['merge_period'],
-                          int(row['period_since']))
-    if msg:
-        db = lanying_redis.get_redis_connection()
-        inbox = 'seenical:inbox:' + msg['source_id']
-        with db.pipeline() as pipe:
-            pipe.watch(inbox + ':done')
-            if not pipe.hexists(inbox + ':done', msg['ref']):
-                pipe.multi()
-                pipe.hsetnx(inbox, msg['ref'], json.dumps(msg))
-                try:
-                    pipe.execute()
-                except WatchError:
-                    if not db.hexists(inbox + ':done', msg['ref']):
-                        db.hsetnx(inbox, msg['ref'], json.dumps(msg))
+    uid = row.get('embedding_uuid')
+    if uid and intake.library(app, uid).get('collection_im_user_id') != row['im_user_id']:
+        return True
+    unsupported = parsed.get('content_type') != 'TEXT'
+    msg = archive.receipt(app, bid, data, dict(parsed, content_type='TEXT', content='-') if unsupported else parsed,
+                          int(time.time()), row.get('merge_period', 'day'), int(row.get('period_since', 0)))
+    if not msg:
+        return True
+    db = lanying_redis.get_redis_connection()
+    inbox = 'seenical:inbox:' + msg['source_id']
+    chat, ref = msg['conversation'], msg['ref']
+    key = wx.get_chatbot_key(app, bid)
+    pending = json.dumps(dict(message=msg, receiver=row['im_user_id'], library=uid, queued_at=int(time.time())))
+
+    def stage(pipe):
+        if pipe.hexists(inbox + ':sending', ref):
+            return False
+        if lanying_redis.redis_hget(pipe, key, 'im_user_id') != row['im_user_id']:
+            return False
+        selection = json.loads(pipe.hget(key, 'archive_chats') or '"all"')
+        ignored = selection != 'all' and chat not in selection
+        seen = pipe.hexists(inbox + ':done', ref) or pipe.hexists(inbox, ref)
+        pipe.multi()
+        if uid:
+            label = data.get('groupName') if chat.startswith('group-') else data.get('nickName')
+            pipe.hset(inbox + ':chats', chat, str(label or '')[:80])
+        if seen:
+            return False
+        if ignored or unsupported:
+            if uid:
+                pipe.hset(inbox + ':done', ref, 'excluded' if ignored else 'unsupported')
+                if not ignored:
+                    pipe.hincrby(key, 'unsupported_count', 1)
+            return False
+        pipe.hset(inbox + ':sending', ref, pending)
+        return True
+
+    # Only Redis changes are retried on a concurrent unbind or duplicate callback.
+    if not db.transaction(stage, key, inbox + ':sending', inbox + ':done', inbox, value_from_callable=True):
+        return True
+    if submit:
+        try:
+            submit(deliver_receipt, app, row, msg)
+        except Exception as error:
+            report_receipt(app, bid, inbox, ref, type(error).__name__)
+    else:
+        deliver_receipt(app, row, msg)
     return True
+
+
+def report_receipt(app, bid, inbox, ref, reason):
+    db = lanying_redis.get_redis_connection()
+    key = wx.get_chatbot_key(app, bid)
+    sending = inbox + ':sending'
+
+    def mark(pipe):
+        pending = json.loads(pipe.hget(sending, ref) or 'null')
+        if not pending or pending.get('reported') or not pipe.exists(key):
+            return False
+        pending['reported'] = True
+        pipe.multi()
+        pipe.hset(sending, ref, json.dumps(pending))
+        pipe.hset(key, 'inbox_issue', '1')
+        return True
+
+    if db.transaction(mark, key, sending, value_from_callable=True):
+        logging.warning('WeChat IM delivery unresolved app=%s binding=%s ref=%s error=%s',
+                        app, bid, ref, reason)
+
+
+def deliver_receipt(app, row, msg, verified_mid=None):
+    db = lanying_redis.get_redis_connection()
+    inbox = 'seenical:inbox:' + msg['source_id']
+    bid, ref = row['wechat_chatbot_id'], msg['ref']
+    key = wx.get_chatbot_key(app, bid)
+    sending = inbox + ':sending'
+    selection = json.loads(row.get('archive_chats', '"all"'))
+    excluded = selection != 'all' and msg['conversation'] not in selection
+    if not excluded:
+        try:
+            msg['im_message_id'] = str(verified_mid) if verified_mid else forward(app, row, msg)
+        except Exception as error:
+            report_receipt(app, bid, inbox, ref, type(error).__name__)
+            if verified_mid is not None:
+                # A manual resend also needs a fresh IM check before another attempt.
+                raise ValueError('receipt_unconfirmed') from None
+            return
+
+    def finish(pipe):
+        if not pipe.hexists(sending, ref) or not pipe.exists(key):
+            return
+        last = pipe.hlen(sending) == 1
+        current = json.loads(pipe.hget(key, 'archive_chats') or '"all"')
+        pipe.multi()
+        if excluded or (current != 'all' and msg['conversation'] not in current):
+            pipe.hset(inbox + ':done', ref, 'excluded')
+        elif row.get('embedding_uuid'):
+            pipe.hsetnx(inbox, ref, json.dumps(msg))
+        else:
+            pipe.hset(inbox + ':done', ref, 1)
+        pipe.hdel(sending, ref)
+        if last:
+            pipe.hdel(key, 'inbox_issue')
+
+    db.transaction(finish, key, sending)
+
+
+def reconcile_receipt(app, bid, ref, *, verified_mid):
+    """Operator only, after the initial worker has stopped. Zero means verified absent."""
+    from lanying_workspace_sync import locked
+    if type(verified_mid) is not int or verified_mid < 0:
+        raise ValueError('invalid_receipt')
+    source = archive.source_id(app, bid)
+    inbox = 'seenical:inbox:' + source
+    with locked(source + ':' + ref):
+        db = lanying_redis.get_redis_connection()
+        pending = json.loads(db.hget(inbox + ':sending', ref) or 'null')
+        if not pending:
+            return
+        row = wx.get_wechat_chatbot(app, bid) or {}
+        uid = row.get('embedding_uuid')
+        if (not valid(app, row) or pending['receiver'] != row['im_user_id'] or pending['library'] != uid
+                or (uid and intake.library(app, uid).get('collection_im_user_id') != row['im_user_id'])):
+            raise ValueError('binding_changed')
+        msg = pending['message']
+        deliver_receipt(app, row, msg, verified_mid)
 
 
 def request_sync(app, uid, change):
     for row in wx.list_wechat_chatbots(app):
         if row.get('source_id') == change['source_id']:
             bid = row['wechat_chatbot_id']
-            stored = wx.get_wechat_chatbot(app, bid)
-            if valid(app, stored) and stored['embedding_uuid'] == uid:
-                db = lanying_redis.get_redis_connection()
-                db.hset(wx.get_chatbot_key(app, bid), mapping={'sync_status': 'pending',
-                                                              'sync_request': change['request_id']})
+            key = wx.get_chatbot_key(app, bid)
+            db = lanying_redis.get_redis_connection()
+            with db.pipeline() as pipe:
+                pipe.watch(key)
+                stored = wx.get_wechat_chatbot(app, bid)
+                if not stored or not valid(app, stored) or stored.get('embedding_uuid') != uid:
+                    break
+                pipe.multi()
+                pipe.hset(key, mapping={'sync_status': 'pending', 'sync_request': change['request_id']})
+                try:
+                    pipe.execute()
+                except WatchError:
+                    raise ValueError('wechat_binding_changed') from None
                 return
     raise ValueError('wechat_source_unavailable')
 
@@ -137,9 +369,18 @@ def flush(app):
         key = wx.get_chatbot_key(app, bid)
         db = lanying_redis.get_redis_connection()
         try:
+            inbox = 'seenical:inbox:' + item['source_id']
+            now = int(time.time())
+            # Receipt reporting already watches the binding. Idle scans must not block unbind.
+            for ref, raw in db.hscan_iter(inbox + ':sending'):
+                pending = json.loads(raw)
+                if not pending.get('reported') and now - pending.get('queued_at', 0) >= 300:
+                    report_receipt(app, bid, inbox, ref.decode(), 'unconfirmed')
+            if not item.get('auto_archive') and not any(db.hmget(key, 'sync_request', 'archive_refs')):
+                continue
             with locked('collection:' + item['source_id']):
                 row = wx.get_wechat_chatbot(app, bid)
-                if not row or not valid(app, row):
+                if not row or not row.get('embedding_uuid') or not valid(app, row):
                     continue
                 manual = row.get('sync_request')
                 if not manual and not row.get('archive_refs') and row.get('auto_archive') != '1':
@@ -147,10 +388,8 @@ def flush(app):
                 uid = row['embedding_uuid']
                 if intake.library(app, uid).get('collection_im_user_id') != row['im_user_id']:
                     continue
-                inbox = 'seenical:inbox:' + item['source_id']
                 groups = defaultdict(list)
                 refs = json.loads(row.get('archive_refs', '[]'))
-                now = int(time.time())
                 for raw in (db.hmget(inbox, refs) if refs else db.hvals(inbox)):
                     msg = json.loads(raw)
                     if refs or manual or msg['end'] <= now or msg['start'] < int(row['period_since']):
@@ -178,7 +417,8 @@ def flush(app):
                     pipe.hdel(key, 'archive_refs', 'archive_request', 'last_error')
                     if not follow_up:
                         pipe.hdel(key, 'sync_request')
-                    pipe.hset(key, mapping={'last_checked_at': now, 'sync_status': 'pending' if follow_up else 'synced',
+                    status = 'pending' if follow_up else 'synced'
+                    pipe.hset(key, mapping={'last_checked_at': now, 'sync_status': status,
                                             **({'last_archived_at': now} if groups else {})})
                     pipe.execute()
         except Exception as error:

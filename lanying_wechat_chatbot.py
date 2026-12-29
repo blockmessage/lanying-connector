@@ -303,6 +303,20 @@ def delete_wechat_chatbot(app_id, wechat_chatbot_id):
     wechat_chatbot = get_wechat_chatbot(app_id, wechat_chatbot_id)
     if wechat_chatbot is None:
         return {'result':'error', 'message': 'wechat_chatbot not exist'}
+    if wechat_chatbot['bind_type'] == 'im_user' and wechat_chatbot.get('embedding_uuid'):
+        from lanying_wechat_archive import source_id
+        from lanying_workspace_sync import locked, SyncError
+        try:
+            with locked('collection:' + source_id(app_id, wechat_chatbot_id)):
+                return _delete_wechat_chatbot(app_id, wechat_chatbot_id, wechat_chatbot)
+        except SyncError as error:
+            if str(error) != 'workspace_busy':
+                raise
+            return {'result': 'error', 'message': 'wechat_archive_busy'}
+    return _delete_wechat_chatbot(app_id, wechat_chatbot_id, wechat_chatbot)
+
+
+def _delete_wechat_chatbot(app_id, wechat_chatbot_id, wechat_chatbot):
     try:
         maybe_kick_wechat_chatbot(app_id, wechat_chatbot)
     except Exception as e:
@@ -318,12 +332,13 @@ def delete_wechat_chatbot(app_id, wechat_chatbot_id):
         openclaw_info = lanying_openclaw.get_node(app_id, openclaw_id)
         if openclaw_info:
             lanying_openclaw.update_node_field(app_id, openclaw_id, "wechat_chatbot_id", '')
-    elif wechat_chatbot['bind_type'] == 'im_user':
+    keys = [get_chatbot_key(app_id, wechat_chatbot_id)]
+    if wechat_chatbot['bind_type'] == 'im_user':
         from lanying_wechat_archive import source_id
         inbox = 'seenical:inbox:' + source_id(app_id, wechat_chatbot_id)
-        redis.delete(inbox, inbox + ':done')
+        keys.extend([inbox, inbox + ':done', inbox + ':sending', inbox + ':chats'])
     redis.lrem(get_chatbot_ids_key(app_id), 1, wechat_chatbot_id)
-    redis.delete(get_chatbot_key(app_id, wechat_chatbot_id))
+    redis.delete(*keys)
     return {'result':'ok', 'data':{'success': True}}
 
 def configure_wechat_chatbot(app_id, wechat_chatbot_id, w_id, bind_type, bind_id, msg_types, non_friend_chat_mode, note, router_sub_user_ids):
@@ -370,7 +385,7 @@ def configure_wechat_chatbot(app_id, wechat_chatbot_id, w_id, bind_type, bind_id
             "chatbot_id": chatbot_id,
             "msg_types": json.dumps(msg_types, ensure_ascii=False),
             "non_friend_chat_mode": non_friend_chat_mode,
-            "note": note,
+            **({} if bind_type == 'im_user' else {"note": note}),
             "wc_id": wc_id,
             "w_id": w_id,
             "w_account": w_account,
@@ -404,7 +419,7 @@ def configure_wechat_chatbot(app_id, wechat_chatbot_id, w_id, bind_type, bind_id
     logging.info(f"wechat chatbot configure success: app_id:{app_id}, w_id:{w_id}, bind_type: {bind_type}, chatbot_id:{chatbot_id}, openclaw_id: {openclaw_id}, wechat_chatbot_id:{wechat_chatbot_id}")
     return {'result':'ok', 'data':{'success': True}}
 
-def list_wechat_chatbots(app_id):
+def list_wechat_chatbots(app_id, include_chats=False):
     list_key = get_chatbot_ids_key(app_id)
     redis = lanying_redis.get_redis_connection()
     wechat_chatbot_ids = lanying_redis.redis_lrange(redis, list_key, 0, -1)
@@ -420,6 +435,13 @@ def list_wechat_chatbots(app_id):
                 from lanying_wechat_archive import source_id
                 dto.update(source_id=source_id(app_id, wechat_chatbot_id),
                            auto_archive=info.get('auto_archive') == '1')
+                if info.get('inbox_issue'):
+                    dto['inbox_issue'] = True
+                if include_chats and info.get('embedding_uuid'):
+                    from lanying_intake_wechat import conversations
+                    dto.update(available_chats=conversations(app_id, info),
+                               archive_chats=json.loads(info.get('archive_chats', '"all"')),
+                               unsupported_count=int(info.get('unsupported_count', 0)))
                 for field in ('im_user_id', 'merge_period', 'sync_status', 'last_checked_at',
                               'last_archived_at', 'last_error', 'deduct_failed'):
                     if field in info:

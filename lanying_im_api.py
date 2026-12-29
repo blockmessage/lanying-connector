@@ -63,8 +63,18 @@ def register(app_id, username, password):
                                 headers={'app_id': app_id},
                                 json=body)
     result = response.json()
-    logging.info(f"register, app_id={app_id} username={username}, result:{result}")
+    logging.info("IM registration app=%s code=%s", app_id, result.get("code"))
     return result
+
+def registered_user(app_id, username):
+    """Recover only a previously reserved random registration name."""
+    config = lanying_config.get_lanying_connector(app_id)
+    result = requests.get(lanying_config.get_lanying_api_endpoint(app_id) + '/roster/name',
+                          headers={'app_id': str(app_id), 'access-token': config['lanying_admin_token']},
+                          params={'username': username}, timeout=10).json()
+    if result.get('code') == 200:
+        return (result.get('data') or {}).get('user_id')
+
 
 def create_group(app_id, owner_user_id, name, group_type=0, user_list=None):
     config = lanying_config.get_lanying_connector(app_id)
@@ -684,7 +694,7 @@ def build_send_message_body(from_user_id, to_user_id, type, content_type, conten
         'related_mid': related_mid,
     }
 
-def post_send_message(config, app_id, from_user_id, to_user_id, type, content_type, content, extra = {}):
+def post_send_message(config, app_id, from_user_id, to_user_id, type, content_type, content, extra = {}, timeout=None):
     attachment = extra.get('attachment', {})
     msg_config = extra.get('msg_config', {})
     adminToken = config['lanying_admin_token']
@@ -705,7 +715,25 @@ def post_send_message(config, app_id, from_user_id, to_user_id, type, content_ty
         apiEndpoint + '/message/send',
         headers={'app_id': app_id, 'access-token': adminToken},
         json=build_send_message_body(from_user_id, to_user_id, type, content_type, content, dict(extra, attachment=attachment, msg_config=msg_config)),
+        timeout=timeout,
     )
+
+class IntakeRejected(ValueError):
+    """An explicit refusal is safe to retry. Timeouts and missing receipts are not."""
+
+
+def send_intake_message(config, app, sender, target, kind, content_type, content, extra):
+    if not config or not config.get('lanying_admin_token'):
+        raise IntakeRejected('im_unavailable')
+    response = post_send_message(config, app, sender, target, kind, content_type, content, extra, timeout=(3, 10))
+    result = response.json()
+    if result.get('msg_ids') and result['msg_ids'][0]:
+        return str(result['msg_ids'][0])
+    if response.status_code in (400, 401, 403, 422) or (response.status_code == 200 and
+            isinstance(result.get('code'), int) and result['code'] not in (0, 200)):
+        raise IntakeRejected('delivery_rejected')
+    raise ValueError('delivery_unknown')
+
 
 def send_message_sync(config, app_id, from_user_id, to_user_id, type, content_type, content, extra = {}):
     adminToken = config['lanying_admin_token']

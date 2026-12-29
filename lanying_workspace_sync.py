@@ -43,11 +43,11 @@ def _cipher():
 
 
 @contextlib.contextmanager
-def locked(app_id):
+def locked(app_id, wait_seconds=0):
     # Only one dedicated connection is held, never an open SQL transaction.
     key = 'seenical_workspace:' + hashlib.sha256(str(app_id).encode()).hexdigest()[:40]
     with materials._engine().connect() as conn:
-        if conn.execute(text('SELECT GET_LOCK(:k,0)'), {'k': key}).scalar() != 1:
+        if conn.execute(text('SELECT GET_LOCK(:k,:wait)'), {'k': key, 'wait': wait_seconds}).scalar() != 1:
             raise SyncError('workspace_busy')
         try:
             yield
