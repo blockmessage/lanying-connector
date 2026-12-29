@@ -1460,6 +1460,8 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow, 'get_preview_github_context', return_value=context), \
                 mock.patch.object(grow, 'get_site', return_value=dict(site, site_languages_pending_deletions=['zh-hans'])), \
                 mock.patch.object(grow, 'get_task_run', return_value={'task_id': 'task'}), \
+                mock.patch.object(grow.conversation_deletion, 'check_run', grow.get_task_run), \
+                mock.patch.object(grow, 'get_task', return_value=task()), \
                 mock.patch.object(grow, 'update_preview_field'), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
                 mock.patch.object(grow, 'requests', github):

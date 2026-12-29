@@ -551,7 +551,7 @@ def sync_pools(app, repo):
     head, tree = repo.snapshot()
     for tid in grow.get_task_id_list(app):
         plan = grow.get_task(app, tid)
-        if plan and plan.get('schedule_template') == 'seenical' and plan.get('task_kind') != 'agent_task':
+        if plan and plan.get('schedule_template') == 'seenical' and not grow.reserved_plan(plan):
             head = reconcile_pool(app, plan, repo, head, tree)
 
 

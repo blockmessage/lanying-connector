@@ -2515,7 +2515,7 @@ class Flow(unittest.TestCase):
         from services import grow_ai_service as service
         server = Flask(__name__)
         self.stub('services.grow_ai_service.check_access_token_valid', True)
-        self.stub('lanying_grow_ai.get_task_list').side_effect = lambda app: dict(result='ok', data={})
+        self.stub('lanying_grow_ai.get_task_list').side_effect = lambda app: dict(result='ok', data={"list": []})
         def features(app):
             with server.test_request_context(json=dict(app_id=app)):
                 return service.get_task_list().get_json()['data'].get('capabilities', {})
@@ -2543,3 +2543,183 @@ class Flow(unittest.TestCase):
         self.db.hset(key,'schedule','off')
         self.assertFalse(loops.sessions.on_message(dict(msg,msgId=123,config='{"mentionList":[66]}')))
         queued.assert_called_once()
+
+    def switch_fixture(self):
+        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
+        self.stub('lanying_seenical_deletion.operation_lock').side_effect = lambda *a: contextlib.nullcontext(True)
+        self.stub('lanying_seenical_deletion.deleting_task_ids', set())
+        self.stub('lanying_intake_loops.bound', dict(seenical_session_id='room', conversation_id='88'))
+        self.stub('lanying_intake_sessions.check_members')
+        key = grow.get_task_key('app', '7')
+        self.db.hset(key, mapping=dict(name='Original', prompt='Write', cycle_interval=86400,
+                                      article_cursor=5, auto_deploy='off'))
+        self.db.rpush(grow.get_task_list_key('app'), '7')
+        return key, dict(task_id='7', site_template='seenical', expected_revision=2, switch_kind='agent_task',
+                         seenical_session_id='room', group_id='88', prompt='Summarize')
+
+    def test_switch_restores_both_modes_and_preserves_history(self):
+        key, data = self.switch_fixture()
+        self.db.rpush(grow.get_task_run_list_key('app', '7'), 'old')
+        self.db.hset(grow.get_task_run_key('app', 'old'), 'status', 'success')
+        self.assertEqual(loops.api('edit','app',data)['revision'], 3)
+        plan = grow.get_task_list('app')['data']['list'][0]
+        self.assertNotIn('inactive_config', plan)
+        self.assertEqual((plan['task_kind'],plan['task_prompt'],plan['schedule']), ('agent_task','Summarize','off'))
+        with self.assertRaises(ValueError):
+            loops.api('edit','app',data)
+        self.db.hset(key, mapping=dict(prompt='Updated', task_prompt='Updated'))
+        loops.api('edit','app',dict(data, switch_kind='writing',expected_revision=3))
+        plan = grow.get_task('app','7')
+        self.assertEqual((plan['prompt'],plan['keywords'],plan['article_cursor'],plan['schedule']),
+                         ('Write','existing',5,'off'))
+        loops.api('edit','app',dict(data, expected_revision=4))
+        self.assertEqual(grow.get_task('app','7')['task_prompt'],'Updated')
+        self.assertEqual(grow.get_task_run_id_list('app','7'),['old'])
+
+    def test_restore_empty_writing_topic(self):
+        key, switch = self.switch_fixture()
+        self.db.hset(key, 'prompt', '')
+        with self.assertRaisesRegex(ValueError, 'invalid_prompt'):
+            loops.api('edit', 'app', dict(switch, prompt=' '))
+        loops.api('edit', 'app', switch)
+        restore = dict(switch, switch_kind='writing', expected_revision=3)
+        restore.pop('prompt')
+        loops.api('edit', 'app', restore)
+        plan = grow.get_task('app', '7')
+        self.assertEqual((plan['prompt'], plan['keywords'], plan['schedule']), ('', 'existing', 'off'))
+
+    def test_publication_excludes_kind_switch(self):
+        _, switch = self.switch_fixture()
+        held = set()
+
+        @contextlib.contextmanager
+        def lock(*identity):
+            if identity in held:
+                yield False
+                return
+            held.add(identity)
+            try:
+                yield True
+            finally:
+                held.remove(identity)
+
+        grow.conversation_deletion.operation_lock.side_effect = lock
+        self.db.rpush(grow.get_task_run_list_key('app', '7'), 'old')
+        self.db.hset(grow.get_task_run_key('app', 'old'), mapping=dict(
+            task_id='7', task_run_id='old', create_time=1, status='success', preview_id='draft'))
+        self.stub('lanying_grow_ai.get_preview', dict(status='ready', task_run_id='old', site_id='site',
+                  base_commit_sha='base', preview_commit_sha='head', branch_name='draft'))
+        site = {}
+        self.stub('lanying_grow_ai.get_preview_github_context',
+                  dict(result='ok', site=site, repository='org/site', headers={}, api_url='https://test.invalid'))
+        self.stub('lanying_grow_ai.update_preview_field')
+        self.stub('lanying_grow_ai.update_site_field')
+        self.stub('lanying_grow_ai.track_preview_publication')
+
+        def attempt_switch(*args, **kwargs):
+            with self.assertRaisesRegex(ValueError, 'task_busy'):
+                loops.api('edit', 'app', switch)
+            return MagicMock(status_code=201 if site.get('commit_type') == 'pull_request' else 200,
+                             **{'json.return_value': {'number': 5}})
+
+        with patch.object(self.db, 'lock', side_effect=lambda *a, **kw: contextlib.nullcontext()), \
+                patch.object(grow, 'requests') as github:
+            github.patch.side_effect = github.post.side_effect = attempt_switch
+            github.get.side_effect = [MagicMock(status_code=200, **{'json.return_value': {'object': {'sha': sha}}})
+                                      for sha in ('base', 'head') * 3]
+            with lock('app', 'task', '7'):
+                self.assertEqual(grow.preview_publish('app', 'draft')['message'], grow.TASK_WRITE_BUSY)
+                github.patch.assert_not_called()
+                github.post.assert_not_called()
+            for mode in ('branch', 'pull_request'):
+                site['commit_type'] = mode
+                self.assertEqual(grow.preview_publish('app', 'draft')['result'], 'ok')
+            github.patch.assert_called_once()
+            github.post.assert_called_once()
+        self.assertEqual(loops.api('edit', 'app', switch)['revision'], 3)
+
+    def test_switch_blocks_old_preview_and_retry_even_after_switch_back(self):
+        key, switch = self.switch_fixture()
+        self.stub('lanying_grow_ai._task_run_notification_route', {})
+        self.stub('lanying_seenical_materials.set_references', [])
+        queue = self.stub('lanying_tasks.grow_ai_run_task.apply_async')
+        self.db.hset(key, mapping=dict(article_count=1, image_count=0, word_count_min=100, word_count_max=500))
+        self.assertEqual(grow.run_task('app', '7')['result'], 'ok')
+        rid = queue.call_args.kwargs['args'][1]
+        run = grow.get_task_run('app', rid)
+        self.assertEqual((run['task_kind'], run['task_revision']), ('writing', '2'))
+        run_key = grow.get_task_run_key('app', rid)
+        self.db.hset(run_key, mapping=dict(status='error', zip_file='batch.zip'))
+        queue.reset_mock()
+        loops.api('edit', 'app', switch)
+        self.stub('lanying_grow_ai.get_preview', dict(status='ready', task_run_id=rid,
+                  base_commit_sha='base', preview_commit_sha='head', branch_name='draft'))
+        self.stub('lanying_grow_ai.get_preview_github_context',
+                  dict(result='ok', site={}, repository='org/site', headers={}, api_url='https://test.invalid'))
+        self.stub('lanying_grow_ai.update_preview_field')
+        self.assertEqual(grow.task_run_preview('app', rid)['result'], 'error')
+        replies = [MagicMock(status_code=200) for _ in range(2)]
+        for resp, sha in zip(replies, ('base', 'head')):
+            resp.json.return_value = {'object': {'sha': sha}}
+        with patch.object(self.db, 'lock', return_value=contextlib.nullcontext()), patch.object(grow, 'requests') as github:
+            github.get.side_effect = replies
+            self.assertEqual(grow.preview_publish('app', 'draft')['message'], 'Writing LOOP unavailable.')
+            github.patch.assert_not_called()
+            github.post.assert_not_called()
+        loops.api('edit', 'app', dict(switch, switch_kind='writing', expected_revision=3))
+        self.assertIn('type changed', grow.task_run_retry('app', rid)['message'])
+        queue.assert_not_called()
+        # A run from the current writing period can retry after ordinary edits.
+        self.db.hset(run_key, 'task_revision', 4)
+        self.db.hincrby(key, 'revision', 1)
+        self.assertEqual(grow.task_run_retry('app', rid)['result'], 'ok')
+        queue.assert_called_once()
+        queue.reset_mock()
+        self.db.hset(run_key, 'status', 'error')
+        # Runs from before the feature do not have a recorded revision.
+        self.db.hdel(run_key, 'task_revision', 'task_kind')
+        self.assertEqual(grow.task_run_retry('app', rid)['result'], 'ok')
+        queue.assert_called_once()
+
+    def test_old_writing_timer_does_not_start_agent_task(self):
+        key, data = self.switch_fixture()
+        loops.api('edit', 'app', data)
+        self.db.hset(key, 'schedule', 'on')
+        with patch.object(grow, 'is_deduct_failed', return_value=False), patch.object(grow, 'run_task') as run:
+            grow.handle_schedule(dict(module='lanying_grow_ai', args=dict(app_id='app', task_id='7')))
+            run.assert_not_called()
+
+    def test_switch_requires_paused_idle_matching_group_and_test_app(self):
+        key, data = self.switch_fixture()
+        for bad in [dict(group_id='other'), dict(title_action={}), dict(expected_revision=1)]:
+            with self.assertRaises(ValueError):
+                loops.api('edit','app',dict(data,**bad))
+        with patch.dict(os.environ,SEENICAL_COLLAB_TEST_APP='other'), self.assertRaises(ValueError):
+            loops.api('edit','app',data)
+        self.db.hset(key,mapping=dict(cycle_type='cycle',schedule='on'))
+        with self.assertRaises(ValueError):
+            loops.api('edit','app',data)
+        self.db.hset(key,'schedule','off')
+        self.db.rpush(grow.get_task_run_list_key('app','7'),'active')
+        for status, deploy in [('running','wait'), ('success','pending')]:
+            self.db.hset(grow.get_task_run_key('app','active'),mapping=dict(status=status,deploy_status=deploy))
+            with self.assertRaises(ValueError):
+                loops.api('edit','app',data)
+        self.assertEqual(grow.get_task('app','7')['revision'],2)
+
+    def test_explicit_legacy_migration_or_read_only(self):
+        key, data = self.switch_fixture()
+        config = dict(input=dict(kind='knowledge_delta'),trigger=dict(kind='manual'),
+                      delivery=dict(mode='notify',session_id='room'))
+        marker = dict(version=1, seenical_session_id='room',task_config=config)
+        self.db.hset(key, mapping=dict(keywords='',schedule_template='growai',
+            deploy=json.dumps(dict(type='none',seenical_task=marker))))
+        with self.assertRaises(ValueError):
+            loops.api('edit','app',dict(data,migrate_legacy=True))
+        self.assertIn('seenical_task',grow.get_task('app','7')['deploy'])
+        config['input']['kind']='message'
+        self.db.hset(key,'deploy',json.dumps(dict(type='none',seenical_task=marker)))
+        loops.api('edit','app',dict(data,migrate_legacy=True))
+        plan = grow.get_task('app','7')
+        self.assertEqual(plan['task_config'],config)
+        self.assertEqual((plan['schedule'],plan['task_prompt'],plan['deploy']),('off','Write',dict(type='none')))

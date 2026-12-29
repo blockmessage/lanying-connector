@@ -113,7 +113,7 @@ def get_service_usage():
 def agent_request(op, app_id, data):
     from lanying_intake_library import enabled
     import lanying_redis
-    agent = data.get('task_kind') == 'agent_task' or 'title_action' in data
+    agent = data.get('task_kind') == 'agent_task' or 'title_action' in data or 'switch_kind' in data
     if not agent and op != 'create' and enabled(app_id):
         db = lanying_redis.get_redis_connection()
         key = lanying_grow_ai.get_task_key(app_id, str(data['task_id']))
@@ -422,6 +422,9 @@ def get_task_list():
                                               writing_event=1, writing_library_only=1)
         from lanying_intake_library import collaboration
         if collaboration(app_id):
+            from lanying_intake_switch import compatible
+            for row in result['data']['list']:
+                row['can_switch_kind'] = compatible(row)
             result['data']['capabilities'].update(default_action=1, session_collection=1, task_checklist=1, task_delivery_mentions=1,
                                                   writing_library_only=0)
     if result['result'] == 'error':

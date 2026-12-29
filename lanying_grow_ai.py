@@ -6,7 +6,7 @@ import lanying_loop_ontology as ontology
 from lanying_openai_compat import inherited_loop_model
 import logging
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from html.parser import HTMLParser
 import time
 import lanying_chatbot
@@ -209,7 +209,7 @@ def handle_schedule(schedule_info, retry_revision=None):
             logging.info(f"handle_schedule skip deduct failed app_id:{app_id}task_id:{task_id}")
             return
         task_info = get_task(app_id, task_id)
-        if task_info:
+        if task_info and not reserved_plan(task_info):
             schedule = task_info['schedule']
             if schedule == 'on':
                 if loop_violation(app_id, task_info, task_id):
@@ -250,6 +250,10 @@ def _write_task_fields(redis, task_key, fields, expected_revision=None):
         return pipe.execute()[-1]
 
 
+def reserved_plan(task):
+    return task.get('task_kind') == 'agent_task' or 'seenical_task' in (task.get('deploy') or {})
+
+
 def writing_event(task):
     return task.get('task_kind') != 'agent_task' and bool((task.get('task_config') or {}).get('trigger'))
 
@@ -259,7 +263,7 @@ def set_task_schedule(app_id, task_id, schedule, message='manual', *, adopt_seen
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
-    if task_info.get('task_kind') == 'agent_task':
+    if task_info.get('task_kind') == 'agent_task' or (schedule == 'on' and reserved_plan(task_info)):
         return {'result': 'error', 'message': 'Use the Agent task entry point'}
     if schedule not in ['on', 'off']:
         return {'result': 'error', 'message': 'schedule has an invalid value'}
@@ -1289,6 +1293,9 @@ def get_task_list(app_id):
             continue
         task_info = get_task(app_id, task_id)
         if task_info:
+            if task_info.pop('inactive_config', None):
+                task_info['has_inactive_config'] = True
+            task_info.pop('kind_revision', None)
             task_info.pop('checklist_run_id', None)
             if task_info.pop('git_pool', None):
                 task_info['git_titles'] = True
@@ -1764,7 +1771,7 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
     task_info = get_task(app_id, task_id)
     if task_info is None:
         return {'result': 'error', 'message': 'task_id not exist'}
-    if task_info.get('task_kind') == 'agent_task':
+    if reserved_plan(task_info):
         return {'result': 'error', 'message': 'Use the Agent task entry point'}
     if writing_event(task_info) != bool(writing_change):
         return {'result': 'error', 'message': 'This LOOP requires a knowledge notification.'}
@@ -1777,7 +1784,7 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
         if not task_info:
             return {'result': 'error', 'message': 'task_id not exist'}
     # Git synchronization can outlast a pause. A manual run is still allowed.
-    if scheduled and task_info.get('schedule') != 'on':
+    if reserved_plan(task_info) or (scheduled and task_info.get('schedule') != 'on'):
         return {'result': 'error', 'message': 'Schedule paused'}
     # The session may change after approval without advancing the plan revision.
     # Compare the same input used for the run snapshot. [] means no materials were approved.
@@ -1813,6 +1820,10 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
         if site:
             material_snapshot['ontology_source'] = {'target': ontology_target(site, task_info)}
         notification_fields = _task_run_notification_route(app_id, task_info)
+        if task_info.get('schedule_template') == 'seenical':
+            from lanying_intake_library import collaboration
+            if collaboration(app_id):
+                notification_fields.update(task_kind='writing', task_revision=task_info['revision'])
         auto_publish_site_ids = []
         if task_info.get('auto_deploy') == 'on':
             auto_publish_site_ids = [str(site_id) for site_id in task_info.get('site_id_list', [])]
@@ -2220,7 +2231,7 @@ def do_run_task_internal(app_id, task_run_id, has_retry_times):
         return {'result': 'error', 'message': 'task_run not exist'}
     task_id = task_run['task_id']
     current_task = get_task(app_id, task_id)
-    if current_task is None:
+    if current_task is None or reserved_plan(current_task):
         return {'result': 'error', 'message': 'task not exist'}
     snapshot = json.loads(task_run.get('material_input_snapshot', '{}'))
     task = {**current_task, **snapshot}
@@ -2660,6 +2671,8 @@ def deploy_task_run(app_id, task_run_id, adopt_seenical=False):
     if 'zip_file' not in task_run:
         return {'result': 'error', 'message': 'zip file not exist'}
     task = get_task(app_id, task_run['task_id'])
+    if task and reserved_plan(task):
+        return {'result': 'error', 'message': 'Restore the writing LOOP first.'}
     sites = get_task_site_list(task) if task else []
     deploy_args = [app_id, task_run_id, True] if adopt_seenical else [app_id, task_run_id]
     if sites:
@@ -2889,8 +2902,8 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         return {'result': 'error', 'message': 'zip file not exist', 'retry': False}
     task_id = task_run['task_id']
     task = get_task(app_id, task_id)
-    if task is None:
-        return {'result': 'error', 'message': 'task not exist', 'retry': False}
+    if task is None or reserved_plan(task):
+        return {'result': 'error', 'message': 'Writing LOOP unavailable.', 'retry': False}
     if task_run.get('publication_site_id') and not preview_branch:
         target = get_site(app_id, task_run['publication_site_id'])
         site_list = [target] if target else []
@@ -3486,8 +3499,8 @@ def task_run_preview(app_id, task_run_id, adopt_seenical=False):
     if task_run is None or 'zip_file' not in task_run:
         return {'result': 'error', 'message': 'task_run status cannot preview'}
     task = get_task(app_id, task_run['task_id'])
-    if task is None:
-        return {'result': 'error', 'message': 'task not exist'}
+    if task is None or reserved_plan(task):
+        return {'result': 'error', 'message': 'Writing LOOP unavailable.'}
     sites = get_task_site_list(task)
     if not sites:
         return {'result': 'error', 'message': 'no site to preview'}
@@ -3615,6 +3628,11 @@ def dispatch_preview_workflow(preview):
     return {'result': 'error', 'message': 'preview workflow dispatch failed'}
 
 
+def preview_uses_writing_loop(app_id, run):
+    task = get_task(app_id, run['task_id'])
+    return bool(task and not reserved_plan(task))
+
+
 @conversation_deletion.guarded('preview')
 def preview_retry(app_id, preview_id):
     preview = get_preview(app_id, preview_id)
@@ -3623,6 +3641,9 @@ def preview_retry(app_id, preview_id):
     redis = lanying_redis.get_redis_connection()
     lock_key = f"lanying-connector-grow-ai-preview-site-lock:{app_id}:{preview['site_id']}"
     with redis.lock(lock_key, timeout=120):
+        run = conversation_deletion.check_run(app_id, preview['task_run_id'])
+        if not preview_uses_writing_loop(app_id, run):
+            return {'result': 'error', 'message': 'Writing LOOP unavailable.'}
         site = get_site(app_id, preview['site_id'])
         if site is None:
             return {'result': 'error', 'message': 'site not found'}
@@ -3757,7 +3778,7 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
     base_branch = site.get('github_base_branch', 'master')
     redis = lanying_redis.get_redis_connection()
     lock_key = site_repository_lock_key(context['repository'])
-    with redis.lock(lock_key, timeout=1200, lock_class=SiteRepositoryLock):
+    with redis.lock(lock_key, timeout=1200, lock_class=SiteRepositoryLock), ExitStack() as guards:
         base_response = requests.get(f"{context['api_url']}/git/refs/heads/{base_branch}", headers=context['headers'])
         branch_response = requests.get(f"{context['api_url']}/git/refs/heads/{preview['branch_name']}", headers=context['headers'])
         if base_response.status_code != 200 or branch_response.status_code != 200:
@@ -3776,11 +3797,15 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
             return {'result': 'error', 'message': 'base branch changed'}
         if branch_response.json()['object']['sha'] != preview.get('preview_commit_sha'):
             return {'result': 'error', 'message': 'preview branch changed'}
-        conversation_deletion.check_run(app_id, preview['task_run_id'])
+        from lanying_intake_library import collaboration
+        run = conversation_deletion.check_run(app_id, preview['task_run_id'])
+        # Serialize the final kind check and GitHub write with same-ID LOOP switches.
+        if collaboration(app_id) and not guards.enter_context(
+                conversation_deletion.operation_lock(app_id, 'task', run['task_id'])):
+            return {'result': 'error', 'message': TASK_WRITE_BUSY}
+        if not preview_uses_writing_loop(app_id, run):
+            return {'result': 'error', 'message': 'Writing LOOP unavailable.'}
         if is_standard_hosted_site(site):
-            run = get_task_run(app_id, preview['task_run_id'])
-            if not run:
-                return {'result': 'error', 'message': 'task_run not exist'}
             try:
                 checked_publication_site(app_id, site, run)
             except ValueError as error:
@@ -3797,7 +3822,6 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
             if response.status_code != 201:
                 return {'result': 'error', 'message': 'github fail to commit PR'}
             pr = response.json()
-            run = get_task_run(app_id, preview['task_run_id'])
             redis.set(pull_request_task_key(app_id, context['repository'], pr['number']), run['task_id'])
             update_preview_field(app_id, preview_id, 'status', 'pr_open')
             update_preview_field(app_id, preview_id, 'pr_url', pr.get('html_url', ''))
@@ -4228,6 +4252,13 @@ def task_run_retry(app_id, task_run_id):
     elif ('keywords' in snapshot and 'file_list' in snapshot
             and not has_title_source(snapshot['keywords'], snapshot['file_list'])):
         return {'result': 'error', 'message': 'This batch has no titles. Check the current titles and start a new run.'}
+    if not change:
+        plan = get_task(app_id, task_run['task_id'])
+    if not plan or reserved_plan(plan):
+        return {'result': 'error', 'message': 'Restore the writing LOOP first.'}
+    # A normal pause or edit preserves snapshot retry. Switching away and back does not.
+    if 'task_revision' in task_run and int(task_run['task_revision']) < int(plan.get('kind_revision', 0)):
+        return {'result': 'error', 'message': 'LOOP type changed. Review the current settings and start a new run.'}
     # Prevent a cleanup worker from mistaking newly reacquired references for
     # those of the previous terminal attempt.
     dispatch_id = uuid.uuid4().hex

@@ -340,13 +340,18 @@ def update(app, plan, data, fields):
 def api(op, app, data):
     if not library.enabled(app):
         raise ValueError('agent_tasks_disabled')
+    if 'switch_kind' in data:
+        if op != 'edit':
+            raise ValueError('invalid_switch')
+        from lanying_intake_switch import switch
+        return switch(app, str(data['task_id']), data)
     if op == 'create':
         return save(app, data)
     plan = grow.get_task(app, str(data['task_id']))
     if not plan:
         raise ValueError('unknown_task')
     if 'title_action' in data:
-        if op != 'edit':
+        if op != 'edit' or plan.get('task_kind') == 'agent_task':
             raise ValueError('invalid_action')
         return decide(app, plan, data)
     if plan.get('task_kind') != 'agent_task':

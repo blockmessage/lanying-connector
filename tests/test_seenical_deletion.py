@@ -354,6 +354,8 @@ class PreviewDeletionRegressionTest(unittest.TestCase):
                    clear_status='', preview_commit_sha='new-commit')
         self.grow.get_preview = lambda app, pid: dict(self.preview if pid == 'preview' else new)
         self.site.update(active_preview_id='', pending_preview_id='new-preview')
+        self.grow.conversation_deletion.check_run = self.grow.get_task_run
+        self.grow.get_task = lambda app, tid: {'task_id': tid}
         self.assertEqual(self.grow.preview_retry('a', 'new-preview')['message'], 'preview clear in progress')
         self.grow.consume_preview_callback = lambda code: {
             'type': 'deploy_check', 'app_id': 'a', 'preview_id': 'new-preview'}
