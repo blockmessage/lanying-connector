@@ -4117,6 +4117,13 @@ def task_run_retry(app_id, task_run_id):
     task_run = get_task_run(app_id, task_run_id)
     if task_run is None:
         return {'result': 'error', 'message': 'task_run not exist'}
+    if task_run.get('task_kind') == 'agent_task':
+        import lanying_intake_loops
+        try:
+            return lanying_intake_loops.retry(app_id, task_run_id)
+        except Exception as exc:
+            logging.warning('Agent retry unavailable app=%s run=%s error=%s', app_id, task_run_id, type(exc).__name__)
+            return {'result': 'error', 'message': 'Check the task and delivery history before retrying.'}
     if task_run['status'] != 'error':
         return {'result': 'error', 'message': 'task_run status cannot retry'}
     import lanying_seenical_materials as materials
@@ -4726,7 +4733,14 @@ def get_task_run_list(app_id, task_id):
             if task_run_info.get('task_kind') == 'agent_task':
                 task_run_info['files'] = json.loads(task_run_info.get('files', '[]'))
                 task_run_info['input_count'] = int(task_run_info.get('input_count', 0))
-                for private in ('material_input_snapshot', 'proposal', 'decision', 'user_id'):
+                from lanying_intake_loops import can_retry
+                task_run_info['retryable'] = bool(task and can_retry(task_run_info)
+                    and str(task['revision']) == task_run_info.get('task_revision'))
+                if task_run_info.get('effective_model'):
+                    task_run_info['effective_model'] = json.loads(task_run_info['effective_model'])
+                task_run_info['delivery'] = {'session_id': task_run_info.get('delivery_session_id', ''),
+                                             'message_id': task_run_info.get('message_id', '')}
+                for private in ('material_input_snapshot', 'proposal', 'decision', 'user_id', 'agent_input'):
                     task_run_info.pop(private, None)
             task_run_list.append(task_run_info)
     return {

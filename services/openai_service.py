@@ -1539,6 +1539,7 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
         msg = dict(msg, content='\n'.join(
             part['text'] if part['type'] == 'text' else IMAGE_UNREAD_TEXT
             for part in card_parts))
+    agent_run = None
     if is_chatbot_mode:
         chatbot = config.get('chatbot')
         if chatbot:
@@ -1548,7 +1549,9 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
                 run_id = materials.message_ext(msg).get('seenical_task_run_id')
                 if run_id:
                     # Only the server-side batch snapshot may select a LOOP model.
-                    _, snapshot = materials.verified_run_inputs(msg, chatbot, run_id)
+                    verified, snapshot = materials.verified_run_inputs(msg, chatbot, run_id)
+                    if verified and verified.get('task_kind') == 'agent_task':
+                        agent_run = run_id
                     choice = snapshot.get('loop_model')
                     if choice:
                         # A node can be attached after the batch was queued. It cannot honor a pinned model.
@@ -1562,6 +1565,11 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
         config, app_id, preset, is_chatbot_mode, chatbot, command_ext,
         fromUserId, toUserId)
     if preset_resolution.model_config:
+        if agent_run:
+            model = dict(vendor=preset_resolution.vendor, model=preset_resolution.model_config.get('model')
+                         or (preset_resolution.preset or {}).get('model'), source='loop' if choice else 'agent')
+            lanying_redis.get_redis_connection().hsetnx(lanying_grow_ai.get_task_run_key(app_id, agent_run),
+                                                      'effective_model', json.dumps(model))
         return handle_chat_message_with_config(
             config, preset_resolution.model_config, preset_resolution.vendor,
             msg, preset_resolution.preset, preset_resolution.lc_ext,

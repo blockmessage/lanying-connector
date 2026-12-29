@@ -365,9 +365,13 @@ def delete_embedding(app_id, embedding_name):
             doc_id_list = get_embedding_doc_id_list(embedding_uuid, 0, -1)
             if len(doc_id_list) == 0:
                 redis = lanying_redis.get_redis_stack_connection()
-                redis.lrem(get_embedding_names_key(app_id), 1, embedding_name)
-                redis.delete(get_embedding_uuid_key(embedding_uuid))
-                redis.delete(get_embedding_name_key(app_id, embedding_name))
+                with redis.pipeline() as pipe:
+                    pipe.lrem(get_embedding_names_key(app_id), 1, embedding_name)
+                    pipe.delete(get_embedding_uuid_key(embedding_uuid), get_embedding_name_key(app_id, embedding_name))
+                    sender = embedding_uuid_info.get('notification_im_user_id')
+                    if sender:
+                        pipe.sadd('seenical:disable:' + str(app_id), json.dumps([str(embedding_uuid), str(sender)]))
+                    pipe.execute()
                 from lanying_workspace_events import materials_changed
                 materials_changed(app_id)
                 return True

@@ -92,9 +92,14 @@ class Flow(unittest.TestCase):
             lambda app, task: {tid: src, '7': dst}[task])
         self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings', [src])
         engine = self.stub('lanying_intake_loops.storage.get_engine', MagicMock()).return_value
-        engine.connect.return_value.__enter__.return_value.execute.return_value.scalar.return_value = json.dumps(
-            dict(knowledgeNotifications=['11'], _grants={'11': dict(after=0, group='88', sender='22')}))
-        self.members = self.stub('lanying_im_api.filter_group_member_ids', ['22'])
+        self.config = engine.connect.return_value.__enter__.return_value.execute.return_value.scalar
+        self.config.return_value = json.dumps(dict(knowledgeNotifications=['11'],
+            _grants={'11': dict(after=0, group='88', sender='22', joined=1234)}))
+        self.stub('lanying_seenical_configuration.locked_configuration').side_effect = (
+            lambda *_: dict(configuration=self.config.return_value))
+        self.members = self.stub('lanying_im_api.group_member_join_time', 1234)
+        self.stub('lanying_chatbot.get_chatbot', dict(name='Paige'))
+        self.mounts = self.stub('lanying_config.get_service_config', dict(embeddings={'Paige': ['11']}))
         send = self.stub('lanying_intake_loops.send', '123')
         queued = self.stub('lanying_tasks.seenical_agent_run.delay')
         loops.api('schedule', 'app', dict(task_id=tid, schedule='on', expected_revision=0))
@@ -104,7 +109,7 @@ class Flow(unittest.TestCase):
             for _ in range(2):
                 lib.ready('app', '11', '11-1', 'source.md', f.name)
         self.assertEqual(self.db.hlen(lib.pending('app')), 1)
-        self.stub('lanying_workspace_sync.source', {})
+        self.source = self.stub('lanying_workspace_sync.source', dict(object=emb.get_doc('11', '11-1')['object_name']))
         self.reader = self.stub('lanying_workspace_sync.read_source', data)
         answer = json.dumps(dict(summary='Review', references=['11-1'], titles=['existing', 'new']))
         model = self.stub('lanying_grow_ai.request_to_ai', dict(result='ok',
@@ -485,10 +490,300 @@ class Flow(unittest.TestCase):
                                   archive_chats='all', expected_archive_chats=chats)['code'], 200)
             self.assertEqual(post('list_wechat_chatbots')['data']['list'][0]['archive_chats'], 'all')
 
+    def test_provision_notifier_recovers_lost_registration(self):
+        key = emb.get_embedding_uuid_key('11')
+        self.db.hdel(key, 'notification_im_user_id')
+        register = self.stub('lanying_im_api.register')
+        register.side_effect = TimeoutError
+        lookup = self.stub('lanying_im_api.registered_user', 44)
+        auth = self.stub('lanying_im_api.set_auth_mode', dict(code=200))
+        stranger = self.stub('lanying_im_api.set_user_stranger_chat', dict(code=200))
+        opts = {'notification_account': {'ensure_user': True}}
+        with self.assertRaises(TimeoutError):
+            lib.configure('app', '11', opts)
+        self.assertFalse(self.db.hexists(key, 'notification_im_user_id'))
+        for _ in range(2):
+            lib.configure('app', '11', opts)
+        register.assert_called_once()
+        lookup.assert_called_once_with('app', register.call_args.args[1])
+        auth.assert_called_once_with('app', 44, 3)
+        stranger.assert_called_once_with('app', 44, 2)
+        self.assertEqual(self.db.hget(key, 'notification_im_user_id'), b'44')
+        self.assertEqual(self.db.hget(key, 'collection_im_user_id'), b'33')
+
+    def test_agent_retry_retains_result_and_never_enters_writing_queue(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        args = queued.call_args.args
+        run_id = args[1]
+        send.side_effect = loops.im.IntakeRejected()
+        loops.execute(*args)
+        run = grow.get_task_run('app', run_id)
+        history = grow.get_task_run_list('app', run['task_id'])['data']['list'][0]
+        self.assertTrue(history['retryable'])
+        self.assertNotIn('agent_input', history)
+        self.assertNotIn('proposal', history)
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'ok')
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'error')
+        send.side_effect = None
+        for _ in range(2):
+            loops.execute(*queued.call_args.args)
+        model.assert_called_once()
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(queued.call_count, 2)
+        run = grow.get_task_run('app', run_id)
+        self.assertEqual(run['delivery_status'], 'sent')
+        self.assertEqual(run['text_message_quota_usage'], 0.5)
+        self.assertNotIn('agent_input', run)
+
+    def test_unknown_agent_delivery_cannot_regenerate(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        send.side_effect = TimeoutError
+        loops.execute(*queued.call_args.args)
+        run_id = queued.call_args.args[1]
+        self.assertEqual(grow.get_task_run('app', run_id)['delivery_status'], 'unknown')
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'error')
+        model.assert_called_once()
+        queued.assert_called_once()
+
+        loops.retry('app', run_id, verified_mid=321)
+        run = grow.get_task_run('app', run_id)
+        self.assertEqual((run['status'], run['message_id']), ('finish', '321'))
+        self.assertNotIn('agent_input', run)
+        queued.assert_called_once()
+        model.assert_called_once()
+
+    def test_unknown_proposal_confirmed_missing_redelivers_without_rebilling(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        send.side_effect = TimeoutError
+        loops.execute(*queued.call_args.args)
+        rid = queued.call_args.args[1]
+        self.mounts.return_value = {'embeddings': {}}
+        with self.assertRaisesRegex(ValueError, 'library_access_removed'):
+            loops.retry('app', rid, verified_mid=0)
+        self.mounts.return_value = {'embeddings': {'Paige': ['11']}}
+        loops.retry('app', rid, verified_mid=0)
+        with self.assertRaises(ValueError):
+            loops.retry('app', rid, verified_mid=0)
+        send.side_effect = None
+        loops.execute(*queued.call_args.args)
+        self.assertEqual(grow.get_task_run('app', rid)['delivery_status'], 'sent')
+        self.assertEqual(send.call_count, 3)
+        model.assert_called_once()
+
+    def test_notification_arriving_at_scan_is_processed_once(self):
+        queued, send, _ = self.prepare_notification()
+        key = lib.pending('app')
+        event = self.db.hgetall(key)
+        self.db.delete(key)
+        scan = self.db.hscan_iter
+
+        def arrive(name, **kwargs):
+            if name == key:
+                self.db.hset(key, mapping=event)
+            return scan(name, **kwargs)
+
+        with patch.object(self.db, 'hscan_iter', side_effect=arrive):
+            loops.dispatch('app')
+        loops.dispatch('app')
+        send.assert_called_once()
+        queued.assert_called_once()
+        self.assertFalse(self.db.exists(key))
+
+    def test_unmounted_library_only_notifies(self):
+        queued, send, model = self.prepare_notification()
+        self.mounts.return_value = {'embeddings': {'Other': ['11']}}
+        loops.dispatch('app')
+        send.assert_called_once()
+        queued.assert_not_called()
+        self.source.assert_not_called()
+        model.assert_not_called()
+
+    def test_unmount_after_enqueue_prevents_download(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        self.mounts.return_value = {'embeddings': {}}
+        loops.execute(*queued.call_args.args)
+        self.source.assert_not_called()
+        self.reader.assert_not_called()
+        model.assert_not_called()
+
+    def test_interrupted_config_watch_cannot_grant_access_from_cached_mount(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        with patch('lanying_config._watch_lost') as watch:
+            watch.is_set.return_value = True
+            loops.execute(*queued.call_args.args)
+        self.source.assert_not_called()
+        self.reader.assert_not_called()
+        model.assert_not_called()
+        send.assert_called_once()
+
+    def test_revoke_during_stat_prevents_body_read(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        def revoke(*args):
+            self.config.return_value = '{}'
+            return self.source.return_value
+        self.source.side_effect = revoke
+        loops.execute(*queued.call_args.args)
+        self.source.assert_called_once()
+        self.reader.assert_not_called()
+        model.assert_not_called()
+
+    def check_revoke_during_mount(self, stage):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        def revoke(*args):
+            if {'read': self.source.called, 'generate': self.reader.called, 'deliver': model.called}[stage]:
+                self.config.return_value = '{}'
+            return self.mounts.return_value
+        self.mounts.side_effect = revoke
+        loops.execute(*queued.call_args.args)
+        self.assertEqual(self.config.return_value, '{}')
+        self.assertEqual(self.reader.call_count, int(stage != 'read'))
+        self.assertEqual(model.call_count, int(stage == 'deliver'))
+        send.assert_called_once()  # Original notification only.
+
+    def test_revoke_during_mount_prevents_body_read(self):
+        self.check_revoke_during_mount('read')
+
+    def test_revoke_during_mount_prevents_generation(self):
+        self.check_revoke_during_mount('generate')
+
+    def test_revoke_during_mount_prevents_delivery(self):
+        self.check_revoke_during_mount('deliver')
+
+    def test_revoke_during_im_config_lookup_stops_proposal(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        def revoke(*args):
+            self.config.return_value = '{}'
+            return {'lanying_admin_token': 'stub'}
+        with patch.object(loops.lanying_config, 'get_lanying_connector', side_effect=revoke):
+            loops.execute(*queued.call_args.args)
+        model.assert_called_once()
+        send.assert_called_once()
+        self.assertEqual(grow.get_task_run('app', queued.call_args.args[1])['status'], 'error')
+
+    def test_proposal_and_retry_lock_source_grant_not_destination(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        args = queued.call_args.args
+        send.side_effect = loops.im.IntakeRejected()
+        loops.execute(*args)
+        send.side_effect = None
+        loops.retry('app', args[1])
+        with patch('lanying_seenical_configuration.locked_configuration', return_value=None) as locked:
+            loops.execute(*queued.call_args.args)
+        locked.assert_called_once()
+        self.assertEqual(locked.call_args.args[1]['seenical_session_id'], 'triage')
+        self.assertEqual(send.call_count, 2)
+        model.assert_called_once()
+        self.assertEqual(grow.get_task_run('app', args[1])['status'], 'error')
+
+    def test_pause_during_target_check_prevents_generation(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        tid = grow.get_task_run('app', queued.call_args.args[1])['task_id']
+        original = loops.group
+        def pause(app, binding, task=None):
+            if self.reader.called and binding['conversation_id'] == '89':
+                plan = grow.get_task(app, tid)
+                loops.api('schedule', app, dict(task_id=tid, schedule='off', expected_revision=plan['revision']))
+            return original(app, binding, task)
+        with patch.object(loops, 'group', side_effect=pause):
+            loops.execute(*queued.call_args.args)
+        self.assertEqual(grow.get_task('app', tid)['schedule'], 'off')
+        model.assert_not_called()
+        send.assert_called_once()
+
+    def test_revoke_during_target_check_prevents_generation(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        original = loops.group
+        def revoke(app, binding, task=None):
+            if self.reader.called and binding['conversation_id'] == '89':
+                self.config.return_value = '{}'
+            return original(app, binding, task)
+        with patch.object(loops, 'group', side_effect=revoke):
+            loops.execute(*queued.call_args.args)
+        self.reader.assert_called_once()
+        model.assert_not_called()
+        send.assert_called_once()
+
+    def test_revoke_during_target_check_prevents_delivery_and_retry(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        args = queued.call_args.args
+        original = loops.group
+        def revoke(app, binding, task=None):
+            if model.called and binding['conversation_id'] == '89':
+                self.config.return_value = '{}'
+            return original(app, binding, task)
+        with patch.object(loops, 'group', side_effect=revoke):
+            loops.execute(*args)
+        with self.assertRaisesRegex(ValueError, 'subscription_removed'):
+            loops.retry('app', args[1])
+        send.assert_called_once()
+        model.assert_called_once()
+
+    def test_unmount_during_stat_prevents_body_read(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        def unmount(*args):
+            self.mounts.return_value = {'embeddings': {}}
+            return self.source.return_value
+        self.source.side_effect = unmount
+        loops.execute(*queued.call_args.args)
+        self.source.assert_called_once()
+        self.reader.assert_not_called()
+        model.assert_not_called()
+
+    def test_unmount_during_read_prevents_generation(self):
+        queued, send, model = self.prepare_notification()
+        loops.dispatch('app')
+        def unmount(*args):
+            self.mounts.return_value = {'embeddings': {}}
+            return self.reader.return_value
+        self.reader.side_effect = unmount
+        loops.execute(*queued.call_args.args)
+        self.reader.assert_called_once()
+        model.assert_not_called()
+
+    def test_revoke_during_preflight_cancels_notification(self):
+        queued, send, model = self.prepare_notification()
+        original = loops.verify_file
+        def revoke(*args):
+            self.config.return_value = '{}'
+            return original(*args)
+        with patch.object(loops, 'verify_file', side_effect=revoke):
+            loops.dispatch('app')
+        send.assert_not_called()
+        queued.assert_not_called()
+
+    def test_rejoin_does_not_restore_pending_or_new_notifications(self):
+        queued, send, model = self.prepare_notification()
+        self.members.return_value = None
+        loops.dispatch('app')
+        self.members.return_value = 4321
+        with self.assertRaisesRegex(ValueError, 'missing_notifier'):
+            loops.reconcile_delivery('app', 1, 'triage', verified_mid=0)
+        grants = json.loads(self.config.return_value)['_grants']
+        with patch.object(loops.im, 'group_member_join_time', side_effect=TimeoutError):
+            retained = lib.grants_for('app', '88', ['11'], {**grants, '12': dict(sender='23')})
+        self.assertEqual(retained, grants)
+        self.assertEqual(retained['11']['joined'], 1234)
+        self.assertEqual(lib.grants_for('app', '88', ['11'], {})['11']['joined'], 4321)
+        send.assert_not_called()
+        queued.assert_not_called()
+
     def test_notifier_removed_before_read(self):
         queued, send, model = self.prepare_notification()
         loops.dispatch('app')
-        self.members.return_value = []
+        self.members.return_value = None
         loops.execute(*queued.call_args.args)
         self.reader.assert_not_called()
         model.assert_not_called()
@@ -498,7 +793,7 @@ class Flow(unittest.TestCase):
         queued, send, model = self.prepare_notification()
         loops.dispatch('app')
         def revoke(*args):
-            self.members.return_value = []
+            self.members.return_value = None
             return self.reader.return_value
         self.reader.side_effect = revoke
         loops.execute(*queued.call_args.args)
@@ -511,7 +806,7 @@ class Flow(unittest.TestCase):
         queued, send, model = self.prepare_notification()
         loops.dispatch('app')
         def revoke(*args):
-            self.members.return_value = []
+            self.members.return_value = None
             return model.return_value
         model.side_effect = revoke
         loops.execute(*queued.call_args.args)
@@ -642,8 +937,26 @@ class Flow(unittest.TestCase):
             loops.api('create', 'other', {})
 
 
+    def test_membership_lookup_rejects_errors_and_requires_join_time(self):
+        self.stub('lanying_config.get_lanying_api_endpoint', 'https://example.invalid')
+        post = self.stub('lanying_im_api.requests.post', MagicMock(status_code=200))
+        response = post.return_value
+        response.json.return_value = dict(code=200, data=[dict(user_id=22, join_time=1234)])
+        self.assertEqual(loops.im.group_member_join_time('app', '88', '22'), 1234)
+        self.assertEqual(post.call_args.kwargs['json'], dict(group_id=88, user_list=[22]))
+        self.assertEqual(post.call_args.args[0], 'https://example.invalid/group/members/info')
+        for rows in ([dict(user_id=22)], [dict(user_id=23, join_time=1234)]):
+            response.json.return_value = dict(code=200, data=rows)
+            with self.assertRaises(ValueError):
+                loops.im.group_member_join_time('app', '88', '22')
+        join = self.stub('lanying_im_api.admin_join_group_direct')
+        post.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            lib.grants_for('app', '88', ['11'], {})
+        join.assert_not_called()
+
     def test_subscription_floor_revoke_and_rejoin(self):
-        self.stub('lanying_im_api.filter_group_member_ids', ['22'])
+        self.stub('lanying_im_api.group_member_join_time', 1234)
         kick = self.stub('lanying_im_api.admin_kick_group_member', {'code': 200})
         engine = self.stub('lanying_intake_loops.storage.get_engine', MagicMock()).return_value
         read = engine.connect.return_value.__enter__.return_value.execute.return_value.scalar
@@ -658,15 +971,46 @@ class Flow(unittest.TestCase):
         self.db.set('seenical:ready_seq:app', 9)
         self.assertEqual(lib.grants_for('app', '88', ['11'], granted), granted)
         self.assertEqual(lib.grants_for('app', '88', [], granted), {})
+        kick.assert_not_called()
+        engine.begin.return_value.__enter__.return_value.execute.return_value.mappings.return_value.first.return_value = None
+        lib.revoke('app', 'triage', '77', granted, {})
         kick.assert_called_once_with('app', '88', [22])
         fresh = lib.grants_for('app', '88', ['11'], {})
         self.assertEqual(fresh['11']['after'], 9)
+
+    def test_rejoin_before_cleanup_keeps_account_and_deleted_library_disables_notifier(self):
+        kick = self.stub('lanying_im_api.admin_kick_group_member', {'code': 200})
+        disable = self.stub('lanying_im_api.disable_notification_user')
+        self.stub('lanying_im_api.filter_group_member_ids', ['22'])
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings', [dict(
+            app_id='app', bound_im_user_id='77', seenical_session_id='triage')])
+        engine = self.stub('lanying_intake_loops.storage.get_engine', MagicMock()).return_value
+        grants = {'11': dict(after=0, sender='22', group='88')}
+        config = json.dumps(dict(_grants=grants))
+        first = engine.begin.return_value.__enter__.return_value.execute.return_value.mappings.return_value.first
+        first.side_effect = [TimeoutError(), {'configuration': config}]
+        lib.revoke('app', 'triage', '77', grants, {})
+        self.assertEqual(self.db.scard('seenical:leave:app'), 1)
+        lib.cleanup_accounts('app')
+        kick.assert_not_called()
+        self.assertEqual(self.db.scard('seenical:leave:app'), 0)
+        engine.connect.return_value.__enter__.return_value.execute.return_value.scalar.return_value = config
+        self.assertTrue(emb.delete_embedding('app', 'kb'))
+        lib.cleanup_accounts('app')
+        kick.assert_called_once_with('app', '88', [22])
+        disable.assert_called_once_with('app', '22')
+        self.assertFalse(self.db.scard('seenical:disable:app'))
 
     def test_im_timeout_preserves_recipient_without_reposting(self):
         session = dict(app_id='app', conversation_type='GROUPCHAT', status='ACTIVE', conversation_id='88',
                        bound_im_user_id='77', chatbot_id='bot', seenical_session_id='triage')
         self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings', [session])
-        self.stub('lanying_intake_loops.subscription', True)
+        config = dict(knowledgeNotifications=['11'], _grants={'11': dict(
+            group='88', sender='22', joined=1234, after=0)})
+        self.stub('lanying_im_api.group_member_join_time', 1234)
+        self.stub('lanying_intake_loops.session_config', config)
+        self.stub('lanying_seenical_configuration.locked_configuration', dict(configuration=json.dumps(config)))
+        self.stub('lanying_agent_tools_storage.get_engine', MagicMock())
         self.stub('lanying_agent_tools._validate_seenical_conversation', {'result': 'ok'})
         self.stub('lanying_im_api.filter_group_member_ids', ['22'])
         send = self.stub('lanying_intake_loops.send')

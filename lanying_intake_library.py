@@ -47,9 +47,51 @@ def validate(app, data):
             raise ValueError('invalid_source_sync')
 
 
-def configure(app, uid, data):
+def ensure_account(app, uid, field):
     import lanying_embedding as emb
     import lanying_im_api as im
+    from lanying_workspace_sync import locked
+    with locked(f'intake-account:{app}:{uid}'):
+        info = library(app, uid)
+        if info.get(field):
+            return
+        db = lanying_redis.get_redis_stack_connection()
+        key = emb.get_embedding_uuid_key(uid)
+        intent = field + '_registration'
+        # Keep the same private, random name across a lost IM response. No password is stored.
+        name = info.get(intent)
+        user = None
+        if name:
+            user = im.registered_user(app, name)
+        else:
+            name = 'kb' + secrets.token_hex(12)
+            db.hset(key, intent, name)
+        if not user:
+            result = im.register(app, name, secrets.token_urlsafe(24))
+            if result.get('code') == 200:
+                user = (result.get('data') or {}).get('user_id')
+        if not str(user).isdigit() or int(user) <= 0:
+            raise ValueError('knowledge_account_unavailable')
+        owner = f'{uid}:{field}'
+        registry = 'seenical:im-owners:' + str(app)
+        if not db.hsetnx(registry, str(user), owner) and db.hget(registry, str(user)) != owner.encode():
+            raise ValueError('knowledge_account_conflict')
+        if field == 'notification_im_user_id':
+            if (im.set_auth_mode(app, int(user), 3).get('code') != 200 or
+                    im.set_user_stranger_chat(app, int(user), 2).get('code') != 200):
+                raise ValueError('notification_privacy_failed')
+        with db.pipeline() as pipe:
+            pipe.watch(key)
+            if pipe.hget(key, intent) != name.encode():
+                raise ValueError('knowledge_unavailable')
+            pipe.multi()
+            pipe.hset(key, field, str(user))
+            pipe.hdel(key, intent)
+            pipe.execute()
+
+
+def configure(app, uid, data):
+    import lanying_embedding as emb
     validate(app, data)
     info = library(app, uid)
     if 'vector_enabled' in data:
@@ -57,12 +99,7 @@ def configure(app, uid, data):
     for option, field in [('im_collection', 'collection_im_user_id'),
                           ('notification_account', 'notification_im_user_id')]:
         if option in data and not info.get(field):
-            result = im.register(app, 'kb' + secrets.token_hex(9), secrets.token_urlsafe(24))
-            user = (result.get('data') or {}).get('user_id')
-            if result.get('code') != 200 or not user:
-                raise ValueError('knowledge_account_unavailable')
-            db = lanying_redis.get_redis_stack_connection()
-            db.hsetnx(emb.get_embedding_uuid_key(uid), field, str(user))
+            ensure_account(app, uid, field)
     if 'source_change' in data:
         import lanying_intake_wechat as wx
         wx.request_sync(app, uid, data['source_change'])
@@ -84,41 +121,84 @@ def describe(app, rows):
                                  session_notifications=1)}
 
 
-def accounts(app, ids, group=None):
+def grants_for(app, group, ids, previous):
     import lanying_im_api as im
     if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids) or len(ids) != len(set(ids)):
         raise ValueError('invalid_knowledge_notifications')
-    result = []
+    # Revocation must not depend on unrelated IM accounts still being in the group.
+    # Preserve their original join times so a later rejoin cannot restore access.
+    grants = {uid: previous[uid] for uid in ids if uid in previous}
+    if len(grants) == len(ids):
+        return grants
     for uid in ids:
+        if uid in grants:
+            continue
         info = library(app, uid)
-        user = info.get('notification_im_user_id')
-        if not user or user == info.get('collection_im_user_id'):
+        sender = info.get('notification_im_user_id')
+        if not sender or sender == info.get('collection_im_user_id'):
             raise ValueError('notification_account_unavailable')
-        if group and str(user) not in im.filter_group_member_ids(app, group, [int(user)]):
-            im.admin_join_group_direct(app, group, [int(user)])
-            if str(user) not in im.filter_group_member_ids(app, group, [int(user)]):
+        joined = im.group_member_join_time(app, group, sender)
+        if not joined:
+            im.admin_join_group_direct(app, group, [int(sender)])
+            joined = im.group_member_join_time(app, group, sender)
+            if not joined:
                 raise ValueError('notification_account_not_in_group')
-        result.append(dict(embedding_uuid=uid, im_user_id=user))
-    return result
-
-
-def grants_for(app, group, ids, previous):
-    import lanying_im_api as im
-    accounts_now = accounts(app, ids, group)
+        grants[uid] = dict(group=group, sender=sender, joined=joined)
     floor = int(lanying_redis.get_redis_stack_connection().get('seenical:ready_seq:' + str(app)) or 0)
-    grants = {}
-    for account in accounts_now:
-        uid, sender = account['embedding_uuid'], str(account['im_user_id'])
-        old = previous.get(uid, {})
-        if old and (old['group'] != group or old['sender'] != sender):
-            raise ValueError('notification_account_changed')
-        grants[uid] = old or dict(after=floor, group=group, sender=sender)
-    removed = [int(g['sender']) for uid, g in previous.items() if uid not in grants and g['group'] == group]
-    if removed:
-        result = im.admin_kick_group_member(app, group, removed)
-        if not result or result.get('code') != 200:
-            raise ValueError('notification_removal_failed')
+    for uid in grants.keys() - previous.keys():
+        grants[uid]['after'] = floor
     return grants
+
+
+def leave(app, group, sender):
+    import lanying_im_api as im
+    result = im.admin_kick_group_member(app, group, [int(sender)])
+    if not result or result.get('code') != 200:
+        raise ValueError('notification_removal_failed')
+
+
+def cleanup_accounts(app):
+    """Authorization is already gone. Retry IM cleanup only, never re-enable a grant."""
+    from lanying_seenical_configuration import locked_configuration
+    from lanying_intake_loops import session_config
+    import lanying_agent_tools_storage as storage
+    import lanying_im_api as im
+    db = lanying_redis.get_redis_stack_connection()
+    key = 'seenical:leave:' + str(app)
+    for entry in db.smembers(key):
+        sid, actor, group, sender = json.loads(entry)
+        try:
+            with storage.get_engine().begin() as conn:
+                # A later subscription to the same account must win over a deferred removal.
+                params = dict(app_id=str(app), bound_im_user_id=actor, seenical_session_id=sid)
+                row = locked_configuration(conn, params)
+                grants = json.loads(row['configuration']).get('_grants', {}) if row else {}
+                if not any(g['group'] == group and g['sender'] == sender for g in grants.values()):
+                    leave(app, group, sender)
+                db.srem(key, entry)
+        except Exception as exc:
+            logging.warning('Notification leave pending app=%s group=%s error=%s', app, group, type(exc).__name__)
+    key = 'seenical:disable:' + str(app)
+    for entry in db.smembers(key):
+        uid, sender = json.loads(entry)
+        try:
+            for session in storage.list_seenical_conversation_bindings(app):
+                grant = session_config(session).get('_grants', {}).get(uid)
+                if grant and grant['sender'] == sender:
+                    group = grant['group']
+                    if sender in im.filter_group_member_ids(app, group, [int(sender)]):
+                        leave(app, group, sender)
+            im.disable_notification_user(app, sender)
+            db.srem(key, entry)
+        except Exception as exc:
+            logging.warning('Notification disable pending app=%s library=%s error=%s', app, uid, type(exc).__name__)
+
+
+def revoke(app, sid, actor, previous, grants):
+    removed = [json.dumps([sid, actor, g['group'], g['sender']]) for uid, g in previous.items() if uid not in grants]
+    if removed:
+        lanying_redis.get_redis_stack_connection().sadd('seenical:leave:' + str(app), *removed)
+        cleanup_accounts(app)
 
 
 def pending(app):
@@ -229,7 +309,7 @@ def tick():
         from lanying_intake_wechat import flush
         from lanying_intake_loops import dispatch
         from lanying_product_raw import periodic
-        for fn in (flush, dispatch, periodic):
+        for fn in (cleanup_accounts, flush, dispatch, periodic):
             try:
                 fn(app)
             except Exception as error:

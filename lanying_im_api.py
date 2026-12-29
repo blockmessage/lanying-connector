@@ -76,6 +76,15 @@ def registered_user(app_id, username):
         return (result.get('data') or {}).get('user_id')
 
 
+def disable_notification_user(app_id, user_id):
+    config = lanying_config.get_lanying_connector(app_id)
+    result = requests.put(lanying_config.get_lanying_api_endpoint(app_id) + '/user/disable',
+                          headers={'app_id': str(app_id), 'access-token': config['lanying_admin_token']},
+                          json={'list': [int(user_id)]}, timeout=10).json()
+    if result.get('code') != 200:
+        raise ValueError('notification_disable_failed')
+
+
 def create_group(app_id, owner_user_id, name, group_type=0, user_list=None):
     config = lanying_config.get_lanying_connector(app_id)
     if config:
@@ -466,6 +475,25 @@ def destroy_seenical_group(app_id, group_id):
         logging.warning('Seenical group cleanup rejected | app_id:%s group_id:%s code:%s', app_id, group_id, code)
     # GROUP_NOT_EXIST is safe on retries after a lost successful response.
     return code in (200, 20001)
+
+
+def group_member_join_time(app_id, group_id, user_id):
+    """Distinguish a new membership from an unchanged UID. Lookup failures are not absence."""
+    config = lanying_config.get_lanying_connector(app_id)
+    response = requests.post(
+        lanying_config.get_lanying_api_endpoint(app_id) + '/group/members/info',
+        headers={'app_id': app_id, 'access-token': config['lanying_admin_token'], 'group_id': str(group_id)},
+        json={'group_id': int(group_id), 'user_list': [int(user_id)]}, timeout=(3, 5))
+    result = response.json()
+    rows = result.get('data')
+    if response.status_code != 200 or result.get('code') != 200 or not isinstance(rows, list):
+        raise ValueError('membership_unavailable')
+    if not rows:
+        return None
+    joined = rows[0].get('join_time')
+    if len(rows) != 1 or str(rows[0].get('user_id')) != str(user_id) or type(joined) is not int or joined <= 0:
+        raise ValueError('membership_unavailable')
+    return joined
 
 
 def filter_group_member_ids(app_id, group_id, user_id_list):

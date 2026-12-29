@@ -36,6 +36,12 @@ def validate_configuration(value):
     return value
 
 
+def locked_configuration(conn, params):
+    return conn.execute(text('''SELECT configuration FROM seenical_conversation_configuration
+        WHERE app_id=:app_id AND bound_im_user_id=:bound_im_user_id
+        AND seenical_session_id=:seenical_session_id FOR UPDATE'''), params).mappings().first()
+
+
 def handle(app_id, actor, data, save=False):
     import lanying_agent_tools as tools
     try:
@@ -93,17 +99,13 @@ def handle(app_id, actor, data, save=False):
                         (app_id, seenical_session_id, bound_im_user_id, configuration)
                         VALUES (:app_id, :seenical_session_id, :bound_im_user_id, :configuration)
                         ON DUPLICATE KEY UPDATE configuration=configuration'''), params)
-                    row = conn.execute(text('''SELECT configuration FROM seenical_conversation_configuration
-                        WHERE app_id=:app_id AND bound_im_user_id=:bound_im_user_id
-                        AND seenical_session_id=:seenical_session_id FOR UPDATE'''), params).mappings().first()
+                    row = locked_configuration(conn, params)
                     configuration = json.loads(row['configuration'])
                     configuration.pop('_grants', None)
                 logging.info('Seenical legacy configuration synchronized | app_id:%s | session_id:%s', app_id, session_id)
                 return {'result': 'ok', 'data': {'seenical_session_id': session_id, 'configuration': configuration}}
             with engine.begin() as conn:
-                row = conn.execute(text('''SELECT configuration FROM seenical_conversation_configuration
-                    WHERE app_id=:app_id AND bound_im_user_id=:bound_im_user_id
-                    AND seenical_session_id=:seenical_session_id FOR UPDATE'''), params).mappings().first()
+                row = locked_configuration(conn, params)
                 # Initial values are only used for the first save. Compare the
                 # previous preference before applying any fields in this update.
                 current = json.loads(row['configuration']) if row else initial
@@ -114,6 +116,7 @@ def handle(app_id, actor, data, save=False):
                 if subscribed:
                     if data['expected_knowledge_notifications'] != current.get('knowledgeNotifications', []):
                         raise ValueError('Knowledge subscriptions changed. Reload and try again.')
+                    previous_grants = grants
                     grants = intake.grants_for(app_id, binding['conversation_id'], changes['knowledgeNotifications'], grants)
                 stored = dict(configuration, _grants=grants) if grants else configuration
                 params['configuration'] = json.dumps(stored, ensure_ascii=False)
@@ -130,6 +133,8 @@ def handle(app_id, actor, data, save=False):
                     if expected_prompt is not None:
                         raise ValueError(WRITING_PREFERENCES_CONFLICT)
                     raise
+            if subscribed:
+                intake.revoke(app_id, session_id, params['bound_im_user_id'], previous_grants, grants)
             return {'result': 'ok', 'data': {'seenical_session_id': session_id, 'configuration': configuration}}
         session_id = data.get('seenical_session_id')
         if set(data) - {'seenical_session_id'} or (session_id is not None and not isinstance(session_id, str)):

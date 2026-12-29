@@ -670,6 +670,8 @@ def create_embedding(service):
         else:
             if intake.enabled(app_id):
                 try:
+                    if embedding_name != '__seenical_session_materials__':
+                        data.setdefault('notification_account', {'ensure_user': True})
                     intake.configure(app_id, result["embedding_uuid"], data)
                 except Exception as exc:
                     # Creation already succeeded. Missing accounts are repairable via configure.
