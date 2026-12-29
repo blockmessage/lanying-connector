@@ -16,7 +16,7 @@ import lanying_wechat_chatbot as wx
 
 
 def valid(app, row):
-    return (intake.enabled(app) and row.get('bind_type') == 'im_user'
+    return (row.get('bind_type') == 'im_user'
             and row.get('deduct_failed', 'no') == 'no'
             and row.get('soft_status') == 'enabled' and row.get('status') == 'online')
 
@@ -25,7 +25,7 @@ def settings(app, data, old=None):
     uid = str(data.get('im_user_id') or (old or {}).get('im_user_id', ''))
     period = data.get('merge_period', (old or {}).get('merge_period', 'day'))
     auto = data.get('auto_archive', (old or {}).get('auto_archive') == '1')
-    if (not intake.enabled(app) or not uid.isdigit() or type(auto) is not bool
+    if (not uid.isdigit() or type(auto) is not bool
             or period not in ('hour', 'day', 'month') or data.get('bind_type', 'im_user') != 'im_user'
             or (old and (old['bind_type'] != 'im_user' or uid != old['im_user_id']))):
         raise ValueError('invalid_collection_binding')
@@ -68,7 +68,7 @@ def create(app, data, msg_types, mode, note):
     from lanying_workspace_sync import locked
     import lanying_im_api as im
     wid = data['w_id']
-    if not intake.enabled(app) or data.get('router_sub_user_ids'):
+    if data.get('router_sub_user_ids'):
         raise ValueError('invalid_collection_binding')
     # Only the winning create returns success to Butler, which charges on success.
     with locked('wechat-im:' + app):
@@ -95,6 +95,7 @@ def create(app, data, msg_types, mode, note):
             options = dict(im_user_id=str(uid))
         else:
             options = settings(app, data)
+        intake.track(app)
         return wx.create_wechat_chatbot(app, wid, 'im_user', options['im_user_id'], msg_types,
                                         mode, note, [], collection=options)
 
@@ -153,7 +154,7 @@ def forward(app, row, msg):
 
 
 def receive(wc_id, data, parsed, submit=None):
-    if not intake.apps() or not data.get('wId'):
+    if not data.get('wId'):
         return False
     link = wx.get_global_wid_info(data['wId']) or {}
     app, bid = link.get('app_id'), link.get('wechat_chatbot_id')
@@ -309,6 +310,7 @@ def request_sync(app, uid, change):
                 stored = wx.get_wechat_chatbot(app, bid)
                 if not stored or not valid(app, stored) or stored.get('embedding_uuid') != uid:
                     break
+                intake.track(app)
                 pipe.multi()
                 pipe.hset(key, mapping={'sync_status': 'pending', 'sync_request': change['request_id']})
                 try:

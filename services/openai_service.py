@@ -1409,14 +1409,12 @@ def handle_chat_message(config, msg, chatbot_user_id=None, skip_openclaw_sync=Fa
             maybe_add_history(config, msg)
             return ''
         if not skip_group_shared_steps and not no_reentry and msg.get('ctype') in ('TEXT', 'FILE'):
-            from lanying_intake_library import collaboration
-            if collaboration(app_id):
-                try:
-                    from lanying_intake_sessions import on_message
-                    if on_message(msg):
-                        return ''
-                except Exception as error:
-                    logging.warning('Session rule unavailable app=%s type=%s', app_id, type(error).__name__)
+            try:
+                from lanying_intake_sessions import on_message
+                if on_message(msg):
+                    return ''
+            except Exception as error:
+                logging.warning('Session rule unavailable app=%s type=%s', app_id, type(error).__name__)
         group_mention_all = False
         if msg_type == 'GROUPCHAT' and chatbot_user_id is None and not no_reentry:
             group_route = route_group_chatbot_message(config, msg)

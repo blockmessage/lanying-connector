@@ -241,8 +241,7 @@ class HostingTest(unittest.TestCase):
                 members[1]['role_name'] = 'write'
             return {}
         repo.call.side_effect = github
-        with mock.patch.dict(os.environ, SEENICAL_INTAKE_APPS='a,b', SEENICAL_COLLAB_TEST_APP='a'), \
-             mock.patch.object(sync,'load',return_value=row), mock.patch.object(hosting,'public_view',return_value={}), \
+        with mock.patch.object(sync,'load',return_value=row), mock.patch.object(hosting,'public_view',return_value={}), \
              mock.patch.object(hosting,'managed_repository',return_value=repo):
             with self.assertRaises(SyncError):
                 sync.operation('b',{},'status',args)

@@ -106,7 +106,7 @@ def handle(app_id, actor, data, save=False):
             if DEFAULT_ACTION.intersection(initial):
                 raise ValueError('Invalid initial default action')
             if DEFAULT_ACTION.intersection(changes):
-                if create_only or not intake.collaboration(app_id):
+                if create_only:
                     raise ValueError('Default action unavailable')
                 check_default(app_id, binding, changes, by_id)
             if COLLECTION.intersection(initial):
@@ -116,13 +116,12 @@ def handle(app_id, actor, data, save=False):
                 raise ValueError('Reload the collection settings.')
             if collecting:
                 from lanying_intake_sessions import validate_collection
-                if create_only or not intake.collaboration(app_id):
+                if create_only:
                     raise ValueError('Collection unavailable')
                 validate_collection(app_id, binding, changes)
             subscribed = 'knowledgeNotifications' in changes
             if ('knowledgeNotifications' in initial or subscribed != ('expected_knowledge_notifications' in data)
-                    or (subscribed and (create_only or not intake.enabled(app_id)
-                                         or binding.get('conversation_type') != 'GROUPCHAT'))):
+                    or (subscribed and (create_only or binding.get('conversation_type') != 'GROUPCHAT'))):
                 raise ValueError('Invalid knowledge subscription')
             expected_prompt = data.get('expected_session_prompt')
             if 'expected_session_prompt' in data and (

@@ -694,8 +694,7 @@ class MaterialReferencesTest(unittest.TestCase):
     def test_collection_fanout_uses_each_target_message_once(self):
         msg = dict(appId='a', ctype='FILE', type='GROUPCHAT', msgId='101',
                    attachment=dict(dName='brief.md', fLen=10, url='https://api.maximtop.com/file'))
-        with mock.patch.dict('os.environ', SEENICAL_INTAKE_APPS='a', SEENICAL_COLLAB_TEST_APP='a'), \
-                mock.patch.dict('sys.modules', {'lanying_embedding': types.SimpleNamespace(allow_exts=lambda: ['.md'])}), \
+        with mock.patch.dict('sys.modules', {'lanying_embedding': types.SimpleNamespace(allow_exts=lambda: ['.md'])}), \
                 mock.patch('lanying_intake_sessions.collect_target') as target, \
                 mock.patch('lanying_intake_sessions.remember_upload') as record, \
                 mock.patch.object(m, 'validate_source'), mock.patch.object(m, 'validate_attachment_identity'):

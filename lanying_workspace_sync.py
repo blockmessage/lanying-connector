@@ -241,7 +241,7 @@ def check_product_partition(app_id, workspace):
         return False
     current = load(app_id, workspace['workspace_id'])
     binding = next((p for p in partitions(app_id, current) if p['skill_id'] == workspace['skill_id']), None)
-    if (not raw.intake.collaboration(app_id) or not raw.active(current)
+    if (not raw.active(current)
             or current['repository_type'] != 'managed' or not binding or not binding['active']
             or not raw.selected(raw.scope_view(current)['sync_scope'], 'sessions', binding['seenical_session_id'])):
         raise SyncError('workspace_scope_unavailable')
@@ -359,7 +359,7 @@ def read_source(info):
 def large_product(workspace):
     import lanying_product_raw as raw
     app = workspace.get('app_id')
-    return bool(app and raw.intake.collaboration(app) and workspace.get('creation_key') == raw.creation_key(app))
+    return bool(app and workspace.get('creation_key') == raw.creation_key(app))
 
 
 def repository(workspace):
@@ -807,8 +807,6 @@ def run_workspace(app_id, actor, workspace):
     import lanying_product_raw as raw
     catalog = None
     if raw.active(workspace):
-        if not raw.intake.enabled(app_id) or (workspace['scopes_json'] != raw.GRANT and not raw.intake.collaboration(app_id)):
-            raise SyncError('product_sync_disabled')
         catalog = raw.refresh(app_id, actor, workspace)
     bindings = partitions(app_id, workspace)
     # Never accept index edits that could redirect a local Skill to another scope.
@@ -819,7 +817,7 @@ def run_workspace(app_id, actor, workspace):
     head, tree = ensure_workflow(repo, workspace, head, tree)
     pending, errors = False, []
     retained = False
-    if catalog and raw.intake.collaboration(app_id):
+    if catalog:
         retained, pending = raw.restrict_checkout(app_id, workspace, repo, tree, head, bindings, catalog)
         allowed_index = {p['skill_id']: allowed_index[p['skill_id']] for p in bindings if p['active']}
     for binding in bindings:
@@ -883,23 +881,20 @@ def operation(app_id, actor, name, data):
     if name == 'list':
         from lanying_workspace_hosting import available
         result = {'list': connections(app_id), 'managed_available': available()}
-        if raw.intake.enabled(app_id):
-            row = raw.product(app_id)
-            result['product_git'] = {'active': raw.active(row), 'workspace_id': row['workspace_id'] if row else ''}
-            if raw.intake.collaboration(app_id):
-                result['product_git']['manage_members'] = True
-                result['product_git'].update(raw.scope_view(row))
-            if row:
-                for item in result['list']:
-                    if item['workspace_id'] == row['workspace_id']:
-                        item['binding_level'] = 'product'
+        row = raw.product(app_id)
+        result['product_git'] = dict(active=raw.active(row), workspace_id=row['workspace_id'] if row else '',
+                                     manage_members=True, **raw.scope_view(row))
+        if row:
+            for item in result['list']:
+                if item['workspace_id'] == row['workspace_id']:
+                    item['binding_level'] = 'product'
         return result
     membership = name == 'revoke' or (name == 'status' and data.get('include_members') is True)
     if name == 'invite' and data.get('workspace_id'):
         membership = 'permission' in data
     if membership:
         from lanying_workspace_hosting import product_members
-        if not raw.intake.collaboration(app_id) or data.get('skill_id'):
+        if data.get('skill_id'):
             raise SyncError('workspace_scope_unavailable')
         row = load(app_id, data.get('workspace_id'))
         if (row.get('creation_key') != raw.creation_key(app_id) or not raw.active(row)

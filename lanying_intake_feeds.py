@@ -93,6 +93,8 @@ def configure(app, uid, change, site=None):
     db = lanying_redis.get_redis_stack_connection()
     name = key(app, uid)
     op, sid = change['op'], change.get('source_id')
+    if op in ('create', 'update', 'sync'):
+        intake.track(app)
     now = int(time.time())
     if op == 'create':
         rid = request_id(change)
@@ -315,7 +317,7 @@ def check(app, uid, sid):
     with sync.locked(prefix):
         source = json.loads(db.hget(name, sid) or 'null')
         now = int(time.time())
-        if not source or not intake.enabled(app) or not due(source, now):
+        if not source or not due(source, now):
             return
         intake.library(app, uid)
         source.pop('_checking_at', None)

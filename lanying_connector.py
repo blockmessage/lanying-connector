@@ -313,7 +313,7 @@ def saveConfig():
             lanying_config.save_config(appId, key, value)
             if key in (lanying_config.AI_ASSIST_AUTH, lanying_config.MESSAGE_PLAN_ENABLED):
                 return app.make_response('success')
-            lanying_embedding.save_app_config(appId, key, value)
+            lanying_embedding.save_app_config(appId, key, value, provision_raw=data.get('provision_raw') is True)
             maybeSyncConfig(appId, key, value, accessToken, data.get('sync_all', False))
             resp = app.make_response('success')
             return resp
@@ -670,10 +670,8 @@ def create_embedding(service):
         if result['result'] == 'error':
             resp = app.make_response({'code':400, 'message':result['message']})
         else:
-            if intake.enabled(app_id):
+            if intake.OPTIONS.intersection(data):
                 try:
-                    if embedding_name != '__seenical_session_materials__':
-                        data.setdefault('notification_account', {'ensure_user': True})
                     intake.configure(app_id, result["embedding_uuid"], data)
                 except Exception as exc:
                     # Creation already succeeded. Missing accounts are repairable via configure.

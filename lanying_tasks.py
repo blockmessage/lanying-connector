@@ -802,7 +802,7 @@ def process_embedding_file_internal(trace_id, app_id, embedding_uuid, object_nam
         if is_regenerate:
             reset_document_index(app_id, embedding_uuid, doc_id, doc_info, embedding_uuid_info)
         import lanying_intake_library as intake
-        if (intake.enabled(app_id) and not is_regenerate and embedding_name != '__seenical_session_materials__'
+        if (not is_regenerate and embedding_name != '__seenical_session_materials__'
                 and (lanying_embedding.get_embedding_name_info(app_id, embedding_name) or {}).get('type', 'text') == 'text'):
             intake.ready(app_id, embedding_uuid, doc_id, origin_filename, temp_filename)
         if embedding_uuid_info.get('vector_enabled') == '0':

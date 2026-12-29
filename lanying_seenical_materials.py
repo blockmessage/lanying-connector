@@ -333,9 +333,6 @@ def ingest_message(msg):
         if not conversation:
             raise MaterialError('material_conversation_unavailable')
     else:
-        from lanying_intake_library import collaboration
-        if not collaboration(msg.get('appId')):
-            return False
         from lanying_intake_sessions import collect_target
         try:
             conversation = collect_target(msg)

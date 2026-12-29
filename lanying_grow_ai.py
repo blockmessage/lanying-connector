@@ -1821,9 +1821,7 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
             material_snapshot['ontology_source'] = {'target': ontology_target(site, task_info)}
         notification_fields = _task_run_notification_route(app_id, task_info)
         if task_info.get('schedule_template') == 'seenical':
-            from lanying_intake_library import collaboration
-            if collaboration(app_id):
-                notification_fields.update(task_kind='writing', task_revision=task_info['revision'])
+            notification_fields.update(task_kind='writing', task_revision=task_info.get('revision', 0))
         auto_publish_site_ids = []
         if task_info.get('auto_deploy') == 'on':
             auto_publish_site_ids = [str(site_id) for site_id in task_info.get('site_id_list', [])]
@@ -3797,10 +3795,9 @@ def preview_publish(app_id, preview_id, *, adopt_seenical=False):
             return {'result': 'error', 'message': 'base branch changed'}
         if branch_response.json()['object']['sha'] != preview.get('preview_commit_sha'):
             return {'result': 'error', 'message': 'preview branch changed'}
-        from lanying_intake_library import collaboration
         run = conversation_deletion.check_run(app_id, preview['task_run_id'])
         # Serialize the final kind check and GitHub write with same-ID LOOP switches.
-        if collaboration(app_id) and not guards.enter_context(
+        if not guards.enter_context(
                 conversation_deletion.operation_lock(app_id, 'task', run['task_id'])):
             return {'result': 'error', 'message': TASK_WRITE_BUSY}
         if not preview_uses_writing_loop(app_id, run):

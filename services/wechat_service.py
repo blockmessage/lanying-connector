@@ -54,8 +54,7 @@ def service_post_messages(token):
     message = json.loads(text)
     if token == wechat_chatbot_message_token:
         logging.info("WeChat callback received type=%s", message.get('messageType'))
-        import lanying_intake_library as intake
-        if intake.apps() and (message.get('data') or {}).get('wId'):
+        if (message.get('data') or {}).get('wId'):
             handle_service_post_messages(message, submit=executor.submit)
         else:
             executor.submit(handle_service_post_messages, message)
@@ -248,10 +247,8 @@ def list_wechat_chatbots():
     text = request.get_data(as_text=True)
     data = json.loads(text)
     app_id = str(data['app_id'])
-    from lanying_intake_library import enabled
-    result = {'list': lanying_wechat_chatbot.list_wechat_chatbots(app_id, include_chats=enabled(app_id))}
-    if enabled(app_id):
-        result['capabilities'] = {'im_collection': 1}
+    result = {'list': lanying_wechat_chatbot.list_wechat_chatbots(app_id, include_chats=True),
+              'capabilities': {'im_collection': 1}}
     return make_response({'code': 200, 'data': result})
 
 @bp.route("/service/wechat/change_status", methods=["POST"])

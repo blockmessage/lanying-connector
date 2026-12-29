@@ -347,6 +347,7 @@ class GrowAIPreviewTest(unittest.TestCase):
                 else:
                     self.assertNotIn('loop_model', fields)
 
+    @patch.object(lanying_grow_ai.lanying_redis, 'redis_hget', lambda *args: None)
     def test_immediate_run_forwards_empty_material_selection(self):
         payload = {'app_id': 'app', 'task_id': 'task', 'site_template': 'seenical',
                    'expected_run_revision': 0, 'expected_reference_document_ids': []}
@@ -357,6 +358,7 @@ class GrowAIPreviewTest(unittest.TestCase):
             run.assert_called_once_with('app', 'task', adopt_seenical=True, expected_run_revision=0,
                                         expected_reference_document_ids=[])
 
+    @patch.object(lanying_grow_ai.lanying_redis, 'redis_hget', lambda *args: None)
     def test_approved_card_version_is_not_a_task_setting(self):
         payload = {'app_id': 'app', 'task_id': 'task', 'site_template': 'seenical',
                    'cycle_type': 'cycle', 'expected_plan_revision': 0}
@@ -367,6 +369,7 @@ class GrowAIPreviewTest(unittest.TestCase):
             save.assert_called_once_with('app', 'task', {'cycle_type': 'cycle'},
                                          adopt_seenical=True, expected_plan_revision=0)
 
+    @patch.object(lanying_grow_ai.lanying_redis, 'redis_hget', lambda *args: None)
     def test_configure_title_guard_is_not_a_task_setting(self):
         app = Flask(__name__)
         payload = {'app_id': 'app', 'task_id': 'task', 'keywords': 'A', 'expected_keywords': '',
@@ -385,6 +388,7 @@ class GrowAIPreviewTest(unittest.TestCase):
         self.assertEqual(400, response.get_json()['code'])
         self.assertEqual(lanying_grow_ai.TITLE_POOL_CONFLICT, response.get_json()['message'])
 
+    @patch.object(lanying_grow_ai.lanying_redis, 'redis_hget', lambda *args: None)
     def test_partial_configure_only_forwards_present_fields(self):
         app = Flask(__name__)
         payload = {

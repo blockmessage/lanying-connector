@@ -9,23 +9,17 @@ import time
 import lanying_redis
 
 
-def apps():
-    return {s.strip() for s in os.getenv('SEENICAL_INTAKE_APPS', '').split(',') if s.strip()}
+PRODUCTS = 'seenical:intake:products'
 
 
-def enabled(app):
-    return str(app) in apps()
-
-
-def collaboration(app):
-    # A separate, single test product. Enabling ingestion alone must not collect chats.
-    test_app = os.getenv('SEENICAL_COLLAB_TEST_APP', '').strip()
-    return bool(test_app and str(app) == test_app and enabled(app))
+def track(app):
+    """Index products with background work. Membership never grants access."""
+    lanying_redis.get_redis_stack_connection().sadd(PRODUCTS, str(app))
 
 
 def library(app, uid):
     import lanying_embedding as emb
-    info = emb.get_app_embedding_uuid_info(str(app), str(uid)) if enabled(app) else None
+    info = emb.get_app_embedding_uuid_info(str(app), str(uid))
     if not info or str(info.get('app_id')) != str(app):
         raise ValueError('knowledge_unavailable')
     row = emb.get_embedding_name_info(app, info['embedding_name'])
@@ -38,11 +32,11 @@ OPTIONS = {'im_collection', 'notification_account', 'vector_enabled', 'source_ch
 
 
 def validate(app, data):
-    if not enabled(app):
-        raise ValueError('knowledge_intake_disabled')
+    if not app:
+        raise ValueError('knowledge_unavailable')
     for option in ('im_collection', 'notification_account'):
         if option == 'im_collection' and isinstance(data.get(option), dict) and 'enabled' in data[option]:
-            if (not collaboration(app) or set(data[option]) != {'enabled'}
+            if (set(data[option]) != {'enabled'}
                     or type(data[option]['enabled']) is not bool
                     or set(data) - {'app_id', 'embedding_uuid', 'embedding_name', option}):
                 raise ValueError('invalid_collection_setting')
@@ -135,17 +129,9 @@ def configure(app, uid, data):
 
 
 def describe(app, rows):
-    if not enabled(app):
-        return {}
-    capabilities = dict(knowledge_files=1, im_collection=1, wechat_source_sync=1,
+    capabilities = dict(knowledge_files=1, im_collection=1, collection_control=1, wechat_source_sync=1,
                         session_notifications=1, rss_source=1, github_source=1, website_source=1)
-    inboxes = {}
-    if collaboration(app):
-        import lanying_wechat_chatbot as wx
-        capabilities['collection_control'] = 1
-        for source in wx.list_wechat_chatbots(app):
-            if source.get('bind_type') == 'im_user' and source.get('im_user_id'):
-                inboxes.setdefault(source['im_user_id'], []).append(source)
+    inboxes = None
     for row in rows:
         if row.get('type', 'text') != 'text':
             continue
@@ -157,28 +143,32 @@ def describe(app, rows):
             row['notification_im_user_id'] = info['notification_im_user_id']
         if info.get('collection_im_user_id'):
             row['im_collection'] = {'im_user_id': info['collection_im_user_id']}
-            if capabilities.get('collection_control'):
-                from lanying_intake_feeds import key
-                uid = info['collection_im_user_id']
-                enabled_now = collecting(info)
-                row['im_collection']['enabled'] = enabled_now
-                feeds = [s for s in row['subscriptions'] if s['kind'] != 'website']
-                chats = inboxes.get(uid, [])
-                prefix = key(app, row['embedding_uuid'])
-                stack = lanying_redis.get_redis_stack_connection()
-                if (os.getenv('SEENICAL_INBOX_WEB_APP') == str(app)
-                        and uid != info.get('notification_im_user_id')
-                        and stack.hget('seenical:im-owners:' + str(app), uid) ==
-                            (str(row['embedding_uuid']) + ':collection_im_user_id').encode()):
-                    row['im_collection']['web_login'] = True
-                db = lanying_redis.get_redis_connection()
-                pending = sum(stack.hlen(prefix + ':' + s['source_id'] + ':pending') for s in feeds)
-                pending += sum(db.hlen('seenical:inbox:' + s['source_id']) for s in chats)
-                sources = feeds + chats
-                latest = max(sources, key=lambda s: s.get('last_archived_at') or 0, default={})
-                row['collection_status'] = dict(state='active' if enabled_now else 'paused', pending_count=pending,
-                    last_received_at=max((s.get('last_received_at') or 0 for s in sources), default=0) or None,
-                    last_archived_at=latest.get('last_archived_at'), last_batch_id=latest.get('last_batch_id'))
+            if inboxes is None:
+                import lanying_wechat_chatbot as wx
+                inboxes = {}
+                for source in wx.list_wechat_chatbots(app):
+                    if source.get('bind_type') == 'im_user' and source.get('im_user_id'):
+                        inboxes.setdefault(source['im_user_id'], []).append(source)
+            from lanying_intake_feeds import key
+            uid = info['collection_im_user_id']
+            enabled_now = collecting(info)
+            row['im_collection']['enabled'] = enabled_now
+            feeds = [s for s in row['subscriptions'] if s['kind'] != 'website']
+            chats = inboxes.get(uid, [])
+            prefix = key(app, row['embedding_uuid'])
+            stack = lanying_redis.get_redis_stack_connection()
+            if (uid != info.get('notification_im_user_id')
+                    and stack.hget('seenical:im-owners:' + str(app), uid) ==
+                        (str(row['embedding_uuid']) + ':collection_im_user_id').encode()):
+                row['im_collection']['web_login'] = True
+            db = lanying_redis.get_redis_connection()
+            pending = sum(stack.hlen(prefix + ':' + s['source_id'] + ':pending') for s in feeds)
+            pending += sum(db.hlen('seenical:inbox:' + s['source_id']) for s in chats)
+            sources = feeds + chats
+            latest = max(sources, key=lambda s: s.get('last_archived_at') or 0, default={})
+            row['collection_status'] = dict(state='active' if enabled_now else 'paused', pending_count=pending,
+                last_received_at=max((s.get('last_received_at') or 0 for s in sources), default=0) or None,
+                last_archived_at=latest.get('last_archived_at'), last_batch_id=latest.get('last_batch_id'))
     return {'capabilities': capabilities}
 
 
@@ -258,7 +248,10 @@ def cleanup_accounts(app):
 def revoke(app, sid, actor, previous, grants):
     removed = [json.dumps([sid, actor, g['group'], g['sender']]) for uid, g in previous.items() if uid not in grants]
     if removed:
-        lanying_redis.get_redis_stack_connection().sadd('seenical:leave:' + str(app), *removed)
+        with lanying_redis.get_redis_stack_connection().pipeline() as pipe:
+            pipe.sadd(PRODUCTS, str(app))
+            pipe.sadd('seenical:leave:' + str(app), *removed)
+            pipe.execute()
         cleanup_accounts(app)
 
 
@@ -268,7 +261,7 @@ def pending(app):
 
 def can_replace(app, uid, doc_id, revision, expected_tags=None, tags=None):
     import lanying_embedding as emb
-    if not enabled(app) or not isinstance(doc_id, str) or type(revision) is not int or revision < 1:
+    if not isinstance(doc_id, str) or type(revision) is not int or revision < 1:
         return False
     try:
         library(app, uid)
@@ -361,6 +354,7 @@ def ready(app, uid, doc_id, filename, filename_on_disk, *, replacement=None):
             pipe.hset(key, 'website_sha256', sha)
         pipe.hset(key, mapping=dict(file_revision=revision, file_sha256=sha, ready_seq=seq))
         if change['notification_im_user_id']:
+            pipe.sadd(PRODUCTS, str(app))
             pipe.hset(pending(app), str(seq), json.dumps(change))
         pipe.execute()
     emb.notify_workspace_material_change(uid)
@@ -368,11 +362,13 @@ def ready(app, uid, doc_id, filename, filename_on_disk, *, replacement=None):
 
 
 def tick():
-    for app in apps():
-        from lanying_intake_wechat import flush
-        from lanying_intake_loops import dispatch
-        from lanying_product_raw import periodic
-        from lanying_intake_feeds import schedule
+    from lanying_intake_wechat import flush
+    from lanying_intake_loops import dispatch
+    from lanying_product_raw import periodic
+    from lanying_intake_feeds import schedule
+    db = lanying_redis.get_redis_stack_connection()
+    for product in db.smembers(PRODUCTS):
+        app = product.decode()
         for fn in (cleanup_accounts, flush, dispatch, periodic, schedule):
             try:
                 fn(app)

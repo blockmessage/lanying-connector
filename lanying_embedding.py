@@ -370,6 +370,8 @@ def delete_embedding(app_id, embedding_name):
                     pipe.delete(get_embedding_uuid_key(embedding_uuid), get_embedding_name_key(app_id, embedding_name))
                     sender = embedding_uuid_info.get('notification_im_user_id')
                     if sender:
+                        from lanying_intake_library import PRODUCTS
+                        pipe.sadd(PRODUCTS, str(app_id))
                         pipe.sadd('seenical:disable:' + str(app_id), json.dumps([str(embedding_uuid), str(sender)]))
                     pipe.execute()
                 from lanying_workspace_events import materials_changed
@@ -2250,21 +2252,19 @@ def set_embedding_usage(app_id, storage_file_size_max):
     redis.hset(key, "storage_file_size_max", storage_file_size_max)
     return True
 
-def save_app_config(app_id, key, value):
+def save_app_config(app_id, key, value, *, provision_raw=False):
     if key.startswith("lanying_connector."):
         redis = lanying_redis.get_redis_stack_connection()
         name = get_app_config_key(app_id)
         created = redis.hset(name, key, value)
-        if created and key == 'lanying_connector.storage_limit':
-            from lanying_intake_library import enabled
-            if enabled(app_id):
-                try:
-                    if int(value) > 0:
-                        from lanying_tasks import provision_product_raw
-                        provision_product_raw.delay(str(app_id))
-                except Exception as error:
-                    # Keep the existing package activation result. Console can provision manually.
-                    logging.warning('Raw provisioning unavailable app=%s error=%s', app_id, type(error).__name__)
+        if created and provision_raw and key == 'lanying_connector.storage_limit':
+            try:
+                if int(value) > 0:
+                    from lanying_tasks import provision_product_raw
+                    provision_product_raw.delay(str(app_id))
+            except Exception as error:
+                # Keep the existing package activation result. Console can provision manually.
+                logging.warning('Raw provisioning unavailable app=%s error=%s', app_id, type(error).__name__)
 
 def get_app_config_int(app_id, key):
     import lanying_stripe_entitlements

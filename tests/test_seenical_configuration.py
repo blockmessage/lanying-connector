@@ -65,8 +65,7 @@ class ConfigurationTest(unittest.TestCase):
         fields = dict(collectImFileAdmin=False, collectImFileSenderIds=['10'])
         self.assertEqual('ok', self.save('child')['result'])
         self.assertEqual('error', self.save('child', fields)['result'])
-        with mock.patch.dict('os.environ', SEENICAL_INTAKE_APPS='app', SEENICAL_COLLAB_TEST_APP='app'), \
-                mock.patch('lanying_intake_sessions.members') as members:
+        with mock.patch('lanying_intake_sessions.members') as members:
             def change(value, expected):
                 return configuration.handle('app',self.actor,dict(seenical_session_id='child',
                     configuration=value,expected_collection=expected),True)['result']
@@ -91,9 +90,7 @@ class ConfigurationTest(unittest.TestCase):
         plan = dict(chatbot_id='a', cycle_type='none')
         loops = types.SimpleNamespace(grow=types.SimpleNamespace(get_task=lambda app, tid: plan),
                                       bound=lambda app, task: room)
-        self.assertEqual('error', self.save(value=fields)['result'])
-        with mock.patch.dict('os.environ', SEENICAL_INTAKE_APPS='app', SEENICAL_COLLAB_TEST_APP='app'), \
-                mock.patch.dict('sys.modules', lanying_intake_loops=loops):
+        with mock.patch.dict('sys.modules', lanying_intake_loops=loops):
             self.assertEqual('error', self.save('child', fields)['result'])
             self.assertEqual('error', self.save(value=dict(fields, defaultLoopGroup='9'))['result'])
             self.assertEqual('ok', self.save(value=fields)['result'])

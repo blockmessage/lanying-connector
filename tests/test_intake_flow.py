@@ -20,8 +20,7 @@ class Flow(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_INTAKE_APPS='app',
-                                            EMBEDDING_DOWNLOAD_DIR=tempfile.gettempdir()))
+        self.stack.enter_context(patch.dict(os.environ, EMBEDDING_DOWNLOAD_DIR=tempfile.gettempdir()))
         if 'lanying_url_loader_selenium' not in sys.modules:
             sys.modules['lanying_url_loader_selenium'] = MagicMock()
             self.addCleanup(sys.modules.pop, 'lanying_url_loader_selenium')
@@ -34,6 +33,7 @@ class Flow(unittest.TestCase):
         self.db = fakeredis.FakeRedis()
         for kind in ('get_redis_connection', 'get_redis_stack_connection'):
             self.stub('lanying_redis.' + kind, self.db)
+        self.stub('lanying_agent_tools.get_im_binding_projection', dict(status='BOUND', im_user_id='77'))
         self.stub('lanying_seenical_materials.reference_ids', [])
         self.stub('lanying_workspace_events.materials_changed')
         self.stub('services.wechat_service.get_or_register_user', 41)
@@ -888,9 +888,10 @@ class Flow(unittest.TestCase):
     def test_initial_provision_and_scope(self):
         self.stub('lanying_embedding.get_app_config_key').side_effect = lambda app: 'config:' + app
         queue = self.stub('lanying_tasks.provision_product_raw.delay')
+        emb.save_app_config('ordinary', 'lanying_connector.storage_limit', '1')
         for app in ('other', 'app', 'app'):
-            emb.save_app_config(app, 'lanying_connector.storage_limit', '1')
-        queue.assert_called_once_with('app')
+            emb.save_app_config(app, 'lanying_connector.storage_limit', '1', provision_raw=True)
+        self.assertEqual([call.args for call in queue.call_args_list], [('other',), ('app',)])
         with self.assertRaises(ValueError):
             lib.library('other', '11')
         with self.assertRaises(ValueError):
@@ -931,7 +932,6 @@ class Flow(unittest.TestCase):
             export(tree)
 
     def test_product_session_does_not_expand_attached_libraries(self):
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         workspace = dict(app_id='app',creation_key=raw.creation_key('app'),
                          scopes_json=json.dumps([dict(seenical_session_id='s',knowledge_base_ids=[])]))
         self.stub('lanying_writing_materials.scope',('s',[],[dict(embedding_uuid='11',embedding_name='kb')]))
@@ -944,7 +944,6 @@ class Flow(unittest.TestCase):
             raw.sync.collect('app',{},workspace)
 
     def test_selected_scope_does_not_expand_or_share_primary_chats(self):
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         def room(sid, bot, uid, gid=None):
             return dict(seenical_session_id=sid, chatbot_id=bot, agent_user_id=uid, conversation_id=gid,
                         conversation_type='GROUPCHAT' if gid else 'CHAT', conversation_name=sid)
@@ -1007,7 +1006,6 @@ class Flow(unittest.TestCase):
         self.assertEqual(saved.call_args.args[1]['path'],'clean')
 
     def test_product_large_snapshot_only_reads_changes_and_guards_deletion(self):
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         import hashlib
         ids = ['11-' + str(i) for i in range(2100)]
         self.db.rpush(emb.get_embedding_doc_list_key('11'), *ids)
@@ -1056,16 +1054,13 @@ class Flow(unittest.TestCase):
         with self.assertRaisesRegex(raw.SyncError, 'unavailable'):
             export()
         self.assertFalse(changes)
-        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='other'):
-            with self.assertRaisesRegex(raw.SyncError, 'too_large'):
-                export()
 
     def test_non_admin_path_cannot_confirm(self):
         for op in ('run', 'schedule'):
             with self.assertRaisesRegex(ValueError, 'invalid_action'):
                 loops.api(op, 'app', dict(task_id='7', title_action={}))
-        with self.assertRaisesRegex(ValueError, 'disabled'):
-            loops.api('create', 'other', {})
+        with self.assertRaisesRegex(ValueError, 'unknown_task'):
+            loops.api('run', 'other', dict(task_id='7'))
 
 
     def test_membership_lookup_rejects_errors_and_requires_join_time(self):
@@ -1108,6 +1103,19 @@ class Flow(unittest.TestCase):
         kick.assert_called_once_with('app', '88', [22])
         fresh = lib.grants_for('app', '88', ['11'], {})
         self.assertEqual(fresh['11']['after'], 9)
+
+    def test_deleting_empty_library_registers_first_cleanup_for_tick(self):
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings', [])
+        disable = self.stub('lanying_im_api.disable_notification_user')
+        for stage in ('lanying_intake_feeds.schedule', 'lanying_intake_wechat.flush',
+                      'lanying_intake_loops.dispatch', 'lanying_product_raw.periodic'):
+            self.stub(stage)
+        self.assertFalse(self.db.smembers(lib.PRODUCTS))
+        self.assertTrue(emb.delete_embedding('app', 'kb'))
+        lib.tick()
+        lib.tick()
+        disable.assert_called_once_with('app', '22')
+        self.assertFalse(self.db.scard('seenical:disable:app'))
 
     def test_rejoin_before_cleanup_keeps_account_and_deleted_library_disables_notifier(self):
         kick = self.stub('lanying_im_api.admin_kick_group_member', {'code': 200})
@@ -1489,49 +1497,45 @@ class Flow(unittest.TestCase):
         import lanying_intake_feeds as feeds
         def toggle(state):
             lib.configure('app','11',dict(im_collection=dict(enabled=state)))
-        with self.assertRaises(ValueError):
-            toggle(False)
-        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'):
-            bid = self.bind_wechat(im_user_id='33', auto_archive=True)
-            inbox = 'seenical:inbox:' + wx.archive.source_id('app', bid)
-            def message(i, submit=None):
-                wx.receive('wc',dict(wId='wid',fromUser='sender',msgId=str(i)),
-                           dict(content_type='TEXT',content='msg',type='CHAT'),submit)
-            message(1)
-            toggle(False)
-            lib.configure('app','11',dict(im_collection=dict(ensure_user=True)))
-            delayed = []
-            message(2,lambda *args: delayed.append(args))
-            status = dict(embedding_uuid='11')
-            lib.describe('app',[status])
-            self.assertFalse(status['im_collection']['enabled'])
-            self.assertEqual(status['collection_status']['pending_count'],1)
-            self.assertTrue(status['collection_status']['last_received_at'])
-            self.assertNotIn('web_login', status['im_collection'])
-            with patch.dict(os.environ, SEENICAL_INBOX_WEB_APP='app'):
-                self.db.hset('seenical:im-owners:app', '33', '12:collection_im_user_id')
-                lib.describe('app', [status])
-                self.assertNotIn('web_login', status['im_collection'])
-                self.db.hset('seenical:im-owners:app', '33', '11:collection_im_user_id')
-                lib.describe('app', [status])
-                self.assertTrue(status['im_collection']['web_login'])
-            self.stub('lanying_feed_reader.rss',[('rss',dict(ref='r',published=1,text='news'))])
-            feeds.collect('app','11',dict(source_id='s',merge_period='batch',kind='rss',_since={'rss':0}),
-                          self.db,'prefix',2)
-            self.assertTrue(self.db.hexists('prefix:receipts','r'))
-            self.assertFalse(self.db.exists('prefix:pending'))
-            store = self.stub('lanying_intake_wechat.store',True)
-            with patch('time.time',return_value=time.time()+172800):
-                wx.flush('app')
-                store.assert_not_called()
-            toggle(True)
-            fn,*args = delayed[0]
-            fn(*args)
-            message(2)
-            self.assertEqual(self.db.hlen(inbox),1)
-            message(3)
-            self.assertEqual(self.db.hlen(inbox),2)
-            self.assertEqual(self.im_forward.call_count,4)
+        bid = self.bind_wechat(im_user_id='33', auto_archive=True)
+        inbox = 'seenical:inbox:' + wx.archive.source_id('app', bid)
+        def message(i, submit=None):
+            wx.receive('wc',dict(wId='wid',fromUser='sender',msgId=str(i)),
+                       dict(content_type='TEXT',content='msg',type='CHAT'),submit)
+        message(1)
+        toggle(False)
+        lib.configure('app','11',dict(im_collection=dict(ensure_user=True)))
+        delayed = []
+        message(2,lambda *args: delayed.append(args))
+        status = dict(embedding_uuid='11')
+        lib.describe('app',[status])
+        self.assertFalse(status['im_collection']['enabled'])
+        self.assertEqual(status['collection_status']['pending_count'],1)
+        self.assertTrue(status['collection_status']['last_received_at'])
+        self.assertNotIn('web_login', status['im_collection'])
+        self.db.hset('seenical:im-owners:app', '33', '12:collection_im_user_id')
+        lib.describe('app', [status])
+        self.assertNotIn('web_login', status['im_collection'])
+        self.db.hset('seenical:im-owners:app', '33', '11:collection_im_user_id')
+        lib.describe('app', [status])
+        self.assertTrue(status['im_collection']['web_login'])
+        self.stub('lanying_feed_reader.rss',[('rss',dict(ref='r',published=1,text='news'))])
+        feeds.collect('app','11',dict(source_id='s',merge_period='batch',kind='rss',_since={'rss':0}),
+                      self.db,'prefix',2)
+        self.assertTrue(self.db.hexists('prefix:receipts','r'))
+        self.assertFalse(self.db.exists('prefix:pending'))
+        store = self.stub('lanying_intake_wechat.store',True)
+        with patch('time.time',return_value=time.time()+172800):
+            wx.flush('app')
+            store.assert_not_called()
+        toggle(True)
+        fn,*args = delayed[0]
+        fn(*args)
+        message(2)
+        self.assertEqual(self.db.hlen(inbox),1)
+        message(3)
+        self.assertEqual(self.db.hlen(inbox),2)
+        self.assertEqual(self.im_forward.call_count,4)
 
     def test_feed_settings_and_delivery(self):
         import lanying_intake_feeds as feeds
@@ -1542,6 +1546,7 @@ class Flow(unittest.TestCase):
             lib.configure('app', '11', {'source_change': changes})
         configure(**data)
         configure(**data)
+        self.assertEqual(self.db.smembers(lib.PRODUCTS), {b'app'})
         row = dict(embedding_uuid='11')
         lib.describe('app', [row])
         source, = row['subscriptions']
@@ -1705,7 +1710,7 @@ class Flow(unittest.TestCase):
         rule = dict(sources=['library:11'], chat_types=['group'], messages=['attachment'])
         config = dict(trigger=dict(kind='event', session=dict(message_rules=[rule])))
         self.assertTrue(loops.writing_config_valid('app', config))
-        rule['sources'].append('current')
+        rule['sources'].append('library:')
         self.assertFalse(loops.writing_config_valid('app', config))
         rule['sources'].pop()
         self.stub('lanying_grow_ai._save_task_revision')
@@ -1978,7 +1983,7 @@ class Flow(unittest.TestCase):
             with app.test_request_context(json=dict(data, **changes)):
                 return service.create_task().get_json()
         for changes in [dict(schedule='on'), dict(run_immediately=True), dict(keywords='topic'),
-                        dict(app_id='disabled'),dict(task_config={'trigger': None})]:
+                        dict(task_config={'trigger': None})]:
             self.assertEqual(create(**changes)['code'],400)
         result = create()
         self.assertEqual(result['code'],200)
@@ -2028,7 +2033,6 @@ class Flow(unittest.TestCase):
 
     def collaboration(self, source='materials', **delivery):
         queued, send, model = self.prepare_notification()
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         self.roster = self.stub('lanying_im_api.filter_group_member_ids')
         self.roster.side_effect = lambda app, gid, users: users
         self.stub('lanying_chatbot.get_user_chatbot_id')
@@ -2042,7 +2046,7 @@ class Flow(unittest.TestCase):
         rule = dict(sources=[source], chat_types=['group'], messages=['attachment', 'text', 'link'])
         config = dict(trigger=dict(kind='event', session=dict(message_rules=[rule])),
                       delivery=dict(mode='notify', session_id=delivery.pop('session_id','triage'), **delivery))
-        loops.validate(config,'app')
+        loops.validate(config)
         self.db.hset(key,'task_config',json.dumps(config))
         model.return_value['data']['messages'][0]['content'] = json.dumps(dict(summary='Result'))
         self.msg = dict(appId='app', msgId=111, metaTimestamp=str(int(time.time()*1000)+1),
@@ -2065,7 +2069,6 @@ class Flow(unittest.TestCase):
         return queued, send, model
 
     def test_checklist_create_read_and_reject_bad_input(self):
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         config = dict(delivery=dict(mode='notify',session_id='s'), input=dict(kind='none'),
                       trigger=dict(kind='manual'),checklist=dict(items=[dict(kind='text',text='one')],batch_size=1))
         data = dict(name='review', chatbot_id='bot',task_prompt='review',task_kind='agent_task',
@@ -2073,9 +2076,6 @@ class Flow(unittest.TestCase):
         tid = str(loops.api('create','app',data)['task_id'])
         plan = grow.get_task('app',tid)
         self.assertEqual((plan['checklist_completed'],plan['schedule']),(0,'off'))
-        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='off'):
-            with self.assertRaises(ValueError):
-                loops.api('create','app',data)
         for spec in (dict(items=[],batch_size=1),dict(config['checklist'],batch_size=True),
                      dict(items=[dict(kind='text',text='one',url='private')],batch_size=1)):
             with self.assertRaises(ValueError):
@@ -2155,9 +2155,6 @@ class Flow(unittest.TestCase):
         model.side_effect = TimeoutError()
         loops.execute(*queued.call_args.args)
         release = dict(task_id=self.tid, schedule='off', expected_revision=revision, release_checklist_run_id=rid)
-        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='other'):
-            with self.assertRaises(ValueError):
-                loops.api('schedule', 'app', release)
         loops.api('schedule', 'app', release)
         plan = grow.get_task('app', self.tid)
         self.assertEqual((plan['schedule'], plan['checklist_completed']), ('off', 0))
@@ -2190,7 +2187,7 @@ class Flow(unittest.TestCase):
         self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],2)
         self.assertEqual(model.call_count,2)
 
-    def test_checklist_interval_exhaustion_and_gate(self):
+    def test_checklist_interval_exhaustion(self):
         queued, send, model = self.checklist(interval=True)
         revision=loops.api('schedule','app',dict(task_id=self.tid,expected_revision=self.edit['expected_revision'],
                                                     schedule='on'))['revision']
@@ -2198,9 +2195,6 @@ class Flow(unittest.TestCase):
         for bad in [dict(checklist_run='all'),dict(input_text='x'),dict(expected_checklist_completed=1)]:
             with self.assertRaises(ValueError):
                 loops.api('run','app',dict(self.go,**bad))
-        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='other'):
-            with self.assertRaises(ValueError):
-                loops.api('run','app',self.go)
         plan=grow.get_task('app',self.tid)
         loops.enqueue('app',plan,'interval',plan['next_at'])
         with self.assertRaises(ValueError):
@@ -2274,11 +2268,19 @@ class Flow(unittest.TestCase):
         self.assertIn('actual session text',model.call_args.args[3])
         send.assert_called_once()
 
+    def test_unbound_im_skips_session_lookup(self):
+        self.stub('lanying_agent_tools.get_im_binding_projection', None)
+        lookup = self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings')
+        self.assertEqual(loops.sessions.groups('ordinary'), [])
+        lookup.assert_not_called()
+
     def test_collaboration_collection_members_and_service_identities(self):
         self.collaboration()
         msg = dict(self.msg, ctype='FILE')
         self.assertIsNone(loops.sessions.collect_target(msg))
         msg['from']['uid'] = '77'
+        self.assertIsNone(loops.sessions.collect_target(msg))
+        self.config.return_value = json.dumps(dict(collectImFileAdmin=True))
         self.assertEqual(loops.sessions.collect_target(msg), self.src)
         config = dict(collectImFileAdmin=False, collectImFileSenderIds=['55'])
         loops.sessions.validate_collection('app', self.src, config)
@@ -2458,7 +2460,6 @@ class Flow(unittest.TestCase):
 
     def test_collaboration_writing_event_routes_to_one_group_without_titles(self):
         self.prepare_writing_event('off')
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         key = grow.get_task_key('app','7')
         trigger = dict(kind='event',session=dict(files=['file_added'],start='from_now',
             message_rules=[dict(sources=['materials'],chat_types=['group'],messages=['attachment'])]))
@@ -2510,7 +2511,7 @@ class Flow(unittest.TestCase):
         self.assertEqual(run['status'],'error')
         self.assertTrue(run['proposal'])
 
-    def test_collaboration_single_test_app_gate(self):
+    def test_capabilities_for_all_products(self):
         from flask import Flask
         from services import grow_ai_service as service
         server = Flask(__name__)
@@ -2519,15 +2520,23 @@ class Flow(unittest.TestCase):
         def features(app):
             with server.test_request_context(json=dict(app_id=app)):
                 return service.get_task_list().get_json()['data'].get('capabilities', {})
-        with patch.dict(os.environ, SEENICAL_INTAKE_APPS='app,other', SEENICAL_COLLAB_TEST_APP='app'):
-            self.assertEqual(features('app')['session_collection'], 1)
-            self.assertEqual(features('app')['task_delivery_mentions'], 1)
-            self.assertEqual(features('app')['writing_library_only'], 0)
-            self.assertEqual(features('other')['writing_library_only'], 1)
-            self.assertNotIn('session_collection',features('other'))
-            self.assertEqual(features('none'), {})
-        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app,other'):
-            self.assertNotIn('session_collection',features('app'))
+        for app in ('app', 'other'):
+            caps = features(app)
+            self.assertEqual(caps['session_collection'], 1)
+            self.assertEqual(caps['task_delivery_mentions'], 1)
+            self.assertEqual(caps['writing_library_only'], 0)
+
+    def test_tick_discovers_products_once_and_continues_after_errors(self):
+        self.prepare_notification()
+        lib.track('other')
+        self.stub('lanying_product_raw.periodic')
+        self.stub('lanying_intake_loops.dispatch')
+        def flush(app):
+            raise TimeoutError
+        self.stack.enter_context(patch('lanying_intake_wechat.flush', flush))
+        feeds = self.stub('lanying_intake_feeds.schedule')
+        lib.tick()
+        self.assertCountEqual([call.args for call in feeds.call_args_list], [('app',), ('other',)])
 
     def test_collaboration_group_mention_link_and_pause(self):
         queued, _, _ = self.collaboration('member:55')
@@ -2545,7 +2554,6 @@ class Flow(unittest.TestCase):
         queued.assert_called_once()
 
     def switch_fixture(self):
-        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         self.stub('lanying_seenical_deletion.operation_lock').side_effect = lambda *a: contextlib.nullcontext(True)
         self.stub('lanying_seenical_deletion.deleting_task_ids', set())
         self.stub('lanying_intake_loops.bound', dict(seenical_session_id='room', conversation_id='88'))
@@ -2689,13 +2697,13 @@ class Flow(unittest.TestCase):
             grow.handle_schedule(dict(module='lanying_grow_ai', args=dict(app_id='app', task_id='7')))
             run.assert_not_called()
 
-    def test_switch_requires_paused_idle_matching_group_and_test_app(self):
+    def test_switch_requires_paused_idle_matching_group_and_product(self):
         key, data = self.switch_fixture()
         for bad in [dict(group_id='other'), dict(title_action={}), dict(expected_revision=1)]:
             with self.assertRaises(ValueError):
                 loops.api('edit','app',dict(data,**bad))
-        with patch.dict(os.environ,SEENICAL_COLLAB_TEST_APP='other'), self.assertRaises(ValueError):
-            loops.api('edit','app',data)
+        with self.assertRaises(ValueError):
+            loops.api('edit','other',data)
         self.db.hset(key,mapping=dict(cycle_type='cycle',schedule='on'))
         with self.assertRaises(ValueError):
             loops.api('edit','app',data)

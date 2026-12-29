@@ -28,7 +28,7 @@ def product(app):
 
 def provision(app):
     from lanying_workspace_hosting import configure, available
-    if not intake.enabled(app) or not available():
+    if not available():
         raise SyncError('workspace_hosting_unavailable')
     with sync.locked('configure:' + str(app)):
         current = product(app)
@@ -87,11 +87,9 @@ def validate_scope(app, actor, scope):
 
 
 def activate(app, actor, data):
-    if data.get('confirmed') is not True or not intake.enabled(app):
+    if data.get('confirmed') is not True:
         raise SyncError('workspace_confirmation_required')
     if 'sync_scope' in data or 'expected_scope_revision' in data:
-        if not intake.collaboration(app):
-            raise SyncError('workspace_scope_unavailable')
         validate_scope(app, actor, data.get('sync_scope'))
     row = provision(app)
     if not row['repository_id']:
@@ -108,6 +106,7 @@ def activate(app, actor, data):
         elif active(row) and row['scopes_json'] != GRANT:
             raise SyncError('workspace_scope_confirmation_required')
         sync.repository(row)
+        intake.track(app)
         changed = active(row) and row['scopes_json'] != grant
         bindings = sync.partitions(app, row) if changed else []
         with sync.materials._engine().begin() as conn:
@@ -161,8 +160,7 @@ def refresh(app, actor, row):
         sessions.append(dict(chatbot_id=cid, seenical_session_id=sid, name=name,
                              skill_id=identity['skill_id'], state='synced'))
         agent['accessible_session_ids'].append(sid)
-    if intake.collaboration(app):
-        add_collaborators(app, agents, verified, {s['seenical_session_id'] for s in sessions})
+    add_collaborators(app, agents, verified, {s['seenical_session_id'] for s in sessions})
     with sync.materials._engine().begin() as conn:
         conn.execute(text('UPDATE seenical_workspace_partition SET active=0 WHERE app_id=:a AND workspace_id=:w'),
                      sync.params(app, row))
@@ -294,7 +292,6 @@ def export(app, workspace, catalog, tree, changes):
     import lanying_wechat_chatbot as wx
     sources = wx.list_wechat_chatbots(app)
     entries = {}
-    large = intake.collaboration(app)
     checksums, snapshots, origins = {}, {}, {}
     for kb in catalog['knowledge_bases']:
         uid = kb['embedding_uuid']
@@ -308,16 +305,10 @@ def export(app, workspace, catalog, tree, changes):
                 kb['sources'].append(dict(id=source['source_id'], type='wechat', name=source.get('note') or '微信',
                     state='active' if source['auto_archive'] else 'manual', last_archived_at=source.get('last_archived_at')))
         # LRANGE is inclusive. Read one complete ID snapshot, then pipeline metadata in pages.
-        ids = emb.get_embedding_doc_id_list(uid, 0, -1 if large else sync.exports.MAX_DOCUMENTS)
-        if large:
-            snapshots[uid] = ids
-            documents = _documents(emb, uid, ids)
-        else:
-            documents = ((did, emb.get_doc(uid, did)) for did in ids)
-        for doc_id, doc in documents:
-            if not large and len(entries) >= sync.exports.MAX_DOCUMENTS:
-                raise SyncError('material_export_too_large')
-            if large and (('knowledge_base', doc_id) in entries or not doc.get('filename')):
+        ids = emb.get_embedding_doc_id_list(uid, 0, -1)
+        snapshots[uid] = ids
+        for doc_id, doc in _documents(emb, uid, ids):
+            if ('knowledge_base', doc_id) in entries or not doc.get('filename'):
                 raise SyncError('material_file_unavailable')
             if not doc or not doc.get('object_name'):
                 raise SyncError('material_file_unavailable')
@@ -326,9 +317,9 @@ def export(app, workspace, catalog, tree, changes):
                 if doc.get('status') in ('wait', 'processing'):
                     return [], True
                 raise SyncError('material_file_unavailable')
-            if large and doc.get('file_revision') and doc.get('file_sha256'):
+            if doc.get('file_revision') and doc.get('file_sha256'):
                 checksums[doc_id] = doc['file_sha256']
-            if large and doc.get('source_summary'):
+            if doc.get('source_summary'):
                 summary = json.loads(doc['source_summary'])
                 origins[doc_id] = {k: summary[k] for k in ('source_id', 'window_start', 'window_end')
                                    if k in summary}
@@ -337,7 +328,7 @@ def export(app, workspace, catalog, tree, changes):
     versions = {}
     size = 0
     rows = sync.mapped_files(app, entries, dict(workspace, skill_id='product'))
-    if large and any(not r.get('removed') and ('knowledge_base', r['doc_id']) not in entries for r in rows):
+    if any(not r.get('removed') and ('knowledge_base', r['doc_id']) not in entries for r in rows):
         # Never infer removal from a partial library listing or a moving document list.
         scope = scope_view(workspace)['sync_scope']
         names = emb.list_embedding_names(app)
@@ -389,7 +380,7 @@ def export(app, workspace, catalog, tree, changes):
         elif decision == 'delete_remote':
             changes[path] = None
         elif decision != 'synced':
-            if not entry and large and not selected(scope_view(workspace)['sync_scope'], 'knowledge_bases', row['source_id']):
+            if not entry and not selected(scope_view(workspace)['sync_scope'], 'knowledge_bases', row['source_id']):
                 # The local edit is retained, but is no longer a writing reference.
                 if 'readonly_changed' not in catalog.setdefault('conflicts', []):
                     catalog['conflicts'].append('readonly_changed')
@@ -401,8 +392,7 @@ def export(app, workspace, catalog, tree, changes):
             return states, True
     previous, timestamp = catalog.pop('_previous', (None, None))
     catalog['revision'] = blob_sha(sync._json([catalog, versions]).encode())
-    if large:
-        catalog['synced_at'] = timestamp if previous == catalog['revision'] else int(time.time())
+    catalog['synced_at'] = timestamp if previous == catalog['revision'] else int(time.time())
     path = 'materials/catalog.json'
     data = sync._json(catalog).encode()
     if tree.get(path, {}).get('sha') != blob_sha(data):
@@ -557,7 +547,7 @@ def sync_pools(app, repo):
 
 def current_pool(app, plan, editing=False, *, running=False):
     """Only enrolled writing plans use Git for title edits and before runs."""
-    if not plan.get('git_pool') or not intake.enabled(app):
+    if not plan.get('git_pool'):
         return True
     try:
         row = product(app)

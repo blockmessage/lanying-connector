@@ -3,7 +3,6 @@ import json
 import time
 
 import lanying_grow_ai as grow
-import lanying_intake_library as library
 import lanying_intake_loops as loops
 import lanying_redis
 import lanying_seenical_deletion as deletion
@@ -40,7 +39,7 @@ def legacy_settings(plan, session):
 
 
 def switch(app, tid, data):
-    if (not library.collaboration(app) or data.get('site_template') != 'seenical'
+    if (data.get('site_template') != 'seenical'
             or set(data) - {'app_id', 'task_id', 'site_template', 'switch_kind', 'expected_revision',
                             'seenical_session_id', 'group_id', 'prompt', 'migrate_legacy'}
             or type(data.get('expected_revision')) is not int or data['switch_kind'] not in MODES):
@@ -91,7 +90,7 @@ def switch(app, tid, data):
         if not isinstance(prompt, str) or len(prompt) > 20000 or (not restoring_writing and not prompt.strip()):
             raise ValueError('invalid_prompt')
         if target == 'agent_task':
-            loops.validate(settings['task_config'], app)
+            loops.validate(settings['task_config'])
             loops.destination(app, dict(plan, **settings, task_kind=target))
         if (not grow.valid_loop_model(app, settings['loop_model'], saved=settings['loop_model'])
                 or grow.validate_task_chatbot(app, grow._task_setting_from_info(app, plan),

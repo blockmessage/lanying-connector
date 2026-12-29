@@ -1,4 +1,4 @@
-"""Test-product only: translate verified IM deliveries and session originals into LOOP inputs."""
+"""Translate verified IM deliveries and session originals into LOOP inputs."""
 import json
 import logging
 import os
@@ -8,7 +8,6 @@ import time
 
 import lanying_agent_tools_storage as storage
 import lanying_im_api as im
-import lanying_intake_library as library
 import lanying_redis
 import lanying_seenical_materials as materials
 
@@ -36,6 +35,10 @@ def validate_collection(app, session, changes):
 
 
 def groups(app):
+    import lanying_agent_tools as tools
+    # Ordinary IM traffic has no Seenical binding and needs no session database lookup.
+    if (tools.get_im_binding_projection(app) or {}).get('status') != 'BOUND':
+        return []
     return [s for s in storage.list_seenical_conversation_bindings(app) if s['conversation_type'] == 'GROUPCHAT']
 
 
@@ -59,7 +62,7 @@ def collect_target(msg):
     if config.get('collectImFiles') is False:
         return None
     if uid == session['bound_im_user_id']:
-        return session if config.get('collectImFileAdmin', True) else None
+        return session if config.get('collectImFileAdmin') is True else None
     if uid in config.get('collectImFileSenderIds', []):
         members(app, session, [uid])
         return session
@@ -139,7 +142,7 @@ def matches(trigger, change):
 
 
 def verify(app, session, plan, change):
-    if (not library.collaboration(app) or change['session_id'] != session['seenical_session_id']
+    if (change['session_id'] != session['seenical_session_id']
             or change['group_id'] != session['conversation_id'] or plan['schedule'] != 'on'
             or change['plan_revision'] != plan['revision'] or change['app_id'] != app
             or not matches(plan['task_config']['trigger'], change)):
@@ -216,8 +219,6 @@ def message_time(msg):
 
 def remember_upload(app, did, sid, msg=None):
     # Only new originals, never existing files reindexed after enabling the feature.
-    if not library.collaboration(app):
-        return
     try:
         context = dict(sid=sid, created_at=message_time(msg) if msg else time.time())
         if msg:
@@ -232,8 +233,6 @@ def remember_upload(app, did, sid, msg=None):
 
 
 def material_ready(app, did, kind, sid=None):
-    if not library.collaboration(app):
-        return
     try:
         db = lanying_redis.get_redis_connection()
         incoming = {}
@@ -300,7 +299,7 @@ def message_sources(app, session, uid, direct):
 
 def on_message(msg):
     app = str(msg['appId'])
-    if not library.collaboration(app) or msg.get('ctype') not in ('TEXT', 'FILE') or not msg.get('msgId'):
+    if msg.get('ctype') not in ('TEXT', 'FILE') or not msg.get('msgId'):
         return False
     ext = materials.message_ext(msg)
     if msg.get('ext') and not isinstance(msg['ext'], dict) and not isinstance(json.loads(msg['ext']), dict):
@@ -360,8 +359,6 @@ def on_message(msg):
 
 def brief_target(app, src, delivery):
     from lanying_intake_loops import group
-    if not library.collaboration(app):
-        raise ValueError('brief_disabled')
     dst = next((s for s in groups(app) if s['seenical_session_id'] == delivery['session_id']
                 and s['chatbot_id'] == delivery['recipient_chatbot_id']), None)
     if not dst or src['chatbot_id'] == dst['chatbot_id']:

@@ -53,8 +53,6 @@ def validate(app, config, data, current):
         if done:
             raise ValueError('cannot_remove_progress')
         return
-    if not library.collaboration(app):
-        raise ValueError('checklist_disabled')
     spec = config['checklist']
     trigger = config['trigger']
     if (not isinstance(spec, dict) or set(spec) != {'items', 'batch_size'}
@@ -111,8 +109,6 @@ def check_binding(plan, sid):
 
 
 def limit(app, plan, kind, data):
-    if not library.collaboration(app):
-        raise ValueError('checklist_disabled')
     spec = plan['task_config']['checklist']
     done = progress(plan)
     if done == len(spec['items']):
@@ -130,8 +126,6 @@ def limit(app, plan, kind, data):
 
 
 def verify(app, plan, sid):
-    if not library.collaboration(app):
-        raise ValueError('checklist_disabled')
     item = plan['task_config']['checklist']['items'][progress(plan)]
     if item['kind'] == 'file':
         original(app, plan, sid, item)

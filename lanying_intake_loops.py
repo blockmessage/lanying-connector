@@ -70,15 +70,10 @@ def destination(app, plan, change=None):
     src = bound(app, plan)
     dst, target = src, None
     delivery = plan['task_config']['delivery']
-    if library.collaboration(app):
-        sessions.check_members(app, src, plan['task_config']['trigger'])
-    elif plan['task_config']['trigger']['kind'] == 'event':
-        library_rules(plan['task_config']['trigger'])
+    sessions.check_members(app, src, plan['task_config']['trigger'])
     if delivery.get('format') == 'file':
         dst = sessions.brief_target(app, src, delivery)
     elif delivery.get('mention_uids'):
-        if not library.collaboration(app):
-            raise ValueError('mentions_disabled')
         sessions.members(app, src, delivery['mention_uids'])
     if delivery.get('target_task_id'):
         target = grow.get_task(app, str(delivery['target_task_id']))
@@ -104,49 +99,28 @@ def destination(app, plan, change=None):
     return dst, target, access
 
 
-def library_rules(trigger):
-    if not isinstance(trigger, dict) or trigger.get('kind') != 'event' or not isinstance(trigger.get('session'), dict):
-        raise ValueError('select_library_notifications')
-    rules = trigger.get('session', {}).get('message_rules')
-    if (set(trigger) != {'kind', 'session'} or set(trigger['session']) != {'message_rules'}
-            or not isinstance(rules, list) or not rules
-            or not all(isinstance(r, dict) and r.get('chat_types') == ['group']
-                       and 'attachment' in r.get('messages', []) and not r.get('prefix')
-                       and isinstance(r.get('sources'), list) and r['sources']
-                       and all(isinstance(s, str) and s.startswith('library:') for s in r['sources'])
-                       for r in rules)):
-        raise ValueError('select_library_notifications')
-    return rules
-
-
 def writing_config_valid(app, config):
-    if not library.enabled(app) or not isinstance(config, dict) or set(config) != {'trigger'}:
+    if not isinstance(config, dict) or set(config) != {'trigger'}:
         return False
     try:
-        if library.collaboration(app):
-            sessions.validate_trigger(config['trigger'])
-            return True
-        rules = library_rules(config['trigger'])
-        return all(rule['messages'] == ['attachment'] and all(s[8:] for s in rule['sources']) for rule in rules)
+        sessions.validate_trigger(config['trigger'])
+        return True
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
 
 def verify_writing(app, plan, change=None):
-    if not library.enabled(app) or not grow.writing_event(plan):
+    if not grow.writing_event(plan):
         raise ValueError('disabled')
     session = bound(app, plan)
     config = session_config(session)
     trigger = plan['task_config']['trigger']
-    if library.collaboration(app):
-        sessions.validate_trigger(trigger)
-        sessions.check_members(app, session, trigger)
-        if change and change.get('origin'):
-            verify_revision(app, plan)
-            return sessions.verify(app, session, plan, change)
-        rules = sessions.rules(trigger)
-    else:
-        rules = library_rules(trigger)
+    sessions.validate_trigger(trigger)
+    sessions.check_members(app, session, trigger)
+    if change and change.get('origin'):
+        verify_revision(app, plan)
+        return sessions.verify(app, session, plan, change)
+    rules = sessions.rules(trigger)
     ids = {s[8:] for rule in rules for s in sessions.sources(rule) if s.startswith('library:')}
     if change:
         uid = change['embedding_uuid']
@@ -211,42 +185,38 @@ def submit_writing(app, plan, sid, change):
     db.hset(key, field, result['data']['task_run_id'])
 
 
-def validate(config, app=None):
+def validate(config):
     if not isinstance(config, dict) or set(config) - {'delivery', 'trigger', 'allowed_actions', 'input', 'checklist'}:
         raise ValueError('unsupported_task_config')
     delivery, trigger = config['delivery'], config['trigger']
     extra = set()
-    if library.collaboration(app):
-        if delivery.get('format') == 'file':
-            if not delivery.get('recipient_chatbot_id') or delivery.get('target_task_id'):
-                raise ValueError('invalid_brief')
-            extra = {'format', 'recipient_chatbot_id'}
-        elif 'mention_uids' in delivery:
-            ids = delivery['mention_uids']
-            if not isinstance(ids, list) or not ids or delivery.get('target_task_id'):
-                raise ValueError('invalid_mentions')
-            extra = {'mention_uids'}
+    if delivery.get('format') == 'file':
+        if not delivery.get('recipient_chatbot_id') or delivery.get('target_task_id'):
+            raise ValueError('invalid_brief')
+        extra = {'format', 'recipient_chatbot_id'}
+    elif 'mention_uids' in delivery:
+        ids = delivery['mention_uids']
+        if not isinstance(ids, list) or not ids or delivery.get('target_task_id'):
+            raise ValueError('invalid_mentions')
+        extra = {'mention_uids'}
     if (delivery['mode'] != 'notify' or not delivery['session_id']
             or set(delivery) - {'mode', 'session_id', 'target_task_id'} - extra
             or config.get('allowed_actions', []) != (['append_loop_titles'] if delivery.get('target_task_id') else [])):
         raise ValueError('unsupported_delivery')
     if trigger['kind'] == 'event':
-        if library.collaboration(app):
-            sessions.validate_trigger(trigger)
-        else:
-            library_rules(trigger)
+        sessions.validate_trigger(trigger)
     elif trigger['kind'] not in ('manual', 'interval') or config['input']['kind'] not in ('none', 'message'):
         raise ValueError('unsupported_task_input')
 
 
 def save(app, data, current=None):
     config = data.get('task_config', (current or {}).get('task_config'))
-    validate(config, app)
+    validate(config)
     if 'checklist_completed' in data or 'checklist_run_id' in data:
         raise ValueError('server_progress_only')
     if 'checklist' in config or (current and 'checklist' in current['task_config']):
         checklist.validate(app, config, data, current)
-    if library.collaboration(app) and 'task_config' in data:
+    if 'task_config' in data:
         sessions.validate_targets(app, data, current, config)
     prompt = data['task_prompt']
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20000:
@@ -291,8 +261,7 @@ def update(app, plan, data, fields):
     new = json.loads(fields['task_config']).get('checklist') if 'task_config' in fields else old
     fields['update_time'] = int(time.time())
     release = data.get('release_checklist_run_id')
-    if 'release_checklist_run_id' in data and not (old and library.collaboration(app)
-            and fields.get('schedule') == 'off' and 'enabled_since' in fields and release):
+    if 'release_checklist_run_id' in data and not (old and fields.get('schedule') == 'off' and 'enabled_since' in fields and release):
         raise ValueError('invalid_checklist_release')
     if old or new:
         # Claim, edit and progress use the same watched task hash.
@@ -338,8 +307,6 @@ def update(app, plan, data, fields):
 
 
 def api(op, app, data):
-    if not library.enabled(app):
-        raise ValueError('agent_tasks_disabled')
     if 'switch_kind' in data:
         if op != 'edit':
             raise ValueError('invalid_switch')
@@ -364,6 +331,7 @@ def api(op, app, data):
             if plan['task_config']['trigger']['kind'] == 'manual':
                 raise ValueError('manual_only')
             destination(app, plan)
+            library.track(app)
             if 'checklist' in plan['task_config']:
                 checklist.limit(app, plan, 'interval', {})
         elif schedule != 'off':
@@ -491,7 +459,7 @@ def retry(app, run_id, *, verified_mid=None):
     with db.pipeline() as pipe:
         pipe.watch(key)
         run = grow.get_task_run(app, run_id)
-        if not library.enabled(app) or not run or run.get('task_kind') != 'agent_task':
+        if not run or run.get('task_kind') != 'agent_task':
             raise ValueError('retry_unavailable')
         if verified_mid is not None:
             if (type(verified_mid) is not int or verified_mid < 0 or not run.get('proposal')
@@ -605,8 +573,6 @@ def notify(app, session, change):
     trigger = (plan.get('task_config') or {}).get('trigger')
     if not trigger:
         return
-    if not library.collaboration(app) and trigger.get('kind') == 'event':
-        library_rules(trigger)
     if (trigger['kind'] == 'event' and float(plan.get('enabled_since', 0)) <= change['created_at']
             and any(event['source'] in sessions.sources(rule) for rule in sessions.rules(trigger))
             and can_read_library(app, plan, uid)):
@@ -618,7 +584,7 @@ def notify(app, session, change):
 
 def reconcile_delivery(app, seq, sid, *, verified_mid):
     """Operator checked IM history: pass the actual message ID, or 0 for confirmed absence."""
-    if not library.enabled(app) or type(verified_mid) is not int or verified_mid < 0:
+    if type(verified_mid) is not int or verified_mid < 0:
         raise ValueError('invalid_receipt')
     db = lanying_redis.get_redis_stack_connection()
     key, field = library.pending(app) + ':failed', str(seq) + ':' + sid
@@ -781,7 +747,7 @@ def execute(app, run_id, body, change):
     db = lanying_redis.get_redis_connection()
     key = grow.get_task_run_key(app, run_id)
     run = grow.get_task_run(app, run_id)
-    if (not library.enabled(app) or not run or run.get('task_kind') != 'agent_task'
+    if (not run or run.get('task_kind') != 'agent_task'
             or run['status'] != 'wait' or not db.hsetnx(key, 'claimed', 1)):
         return
     # A delayed duplicate can see a later explicit retry. Use the claimed record's

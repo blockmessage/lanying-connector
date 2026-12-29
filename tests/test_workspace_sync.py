@@ -589,8 +589,7 @@ class WorkspaceTest(unittest.TestCase):
             scope = dict(sessions=dict(mode=mode, ids=[]), knowledge_bases=dict(mode='all', ids=[]))
             raw.activate('a', {}, dict(confirmed=True, sync_scope=scope,
                          expected_scope_revision=raw.scope_view(load())['scope_revision']))
-        with mock.patch.object(raw.intake, 'enabled', return_value=True), \
-             mock.patch.object(raw.intake, 'collaboration', return_value=True), \
+        with mock.patch.object(raw.intake, 'track'), \
              mock.patch.object(raw, 'provision', side_effect=lambda _: load()), \
              mock.patch.object(raw, 'inventory', return_value=({}, [room])), \
              mock.patch.object(sync.exports, 'identity_and_knowledge', return_value=({'skill_id':'writing-1'}, [])):
@@ -698,14 +697,12 @@ class WorkspaceTest(unittest.TestCase):
             state = sync.operation('a', {}, 'status', target)
             return next(f['file_revision'] for f in state['files'] if f['doc_id'] == 'd')
 
-        with mock.patch.object(raw.intake, 'collaboration', return_value=True), \
-                mock.patch.object(sync, 'load', return_value=workspace):
+        with mock.patch.object(sync, 'load', return_value=workspace):
             first = preview()
         self.repo.files[path] = b'changed while reviewing'
         self.run_cycle()
         decision = dict(target, path_hash=self.row('d')['path_hash'], choice='server')
-        with mock.patch.object(raw.intake, 'collaboration', return_value=True), \
-                mock.patch.object(sync, 'load', return_value=workspace):
+        with mock.patch.object(sync, 'load', return_value=workspace):
             for stale in (decision, dict(decision, expected_file_revision=first)):
                 with self.assertRaisesRegex(SyncError, 'workspace_preview_changed'):
                     sync.operation('a', {}, 'resolve', stale)
@@ -1104,8 +1101,7 @@ class ProductPartitionAccessTest(unittest.TestCase):
         workspace = dict(workspace_id=WORKSPACE_ID, skill_id='skill', creation_key=raw.creation_key('a'),
                          repository_id='123', repository_type='managed', scopes_json=raw.GRANT)
         binding = dict(active=1, skill_id='skill', seenical_session_id='s')
-        with mock.patch.object(raw.intake, 'collaboration', return_value=True), \
-                mock.patch.object(sync, 'partitions', return_value=[binding]), \
+        with mock.patch.object(sync, 'partitions', return_value=[binding]), \
                 mock.patch.object(sync, 'load', return_value=workspace):
             sync.check_product_partition('a', workspace)
             binding['active'] = 0
