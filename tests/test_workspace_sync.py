@@ -73,6 +73,8 @@ class WorkspaceTest(unittest.TestCase):
                 statement = statement.replace(
                     f'DATE_ADD(CURRENT_TIMESTAMP,INTERVAL {seconds} SECOND)',
                     f"datetime('now','+{seconds} seconds')")
+            statement = statement.replace('ON DUPLICATE KEY UPDATE active=1',
+                'ON CONFLICT(workspace_id,skill_id) DO UPDATE SET active=1')
             return statement, parameters
         self.addCleanup(self.engine.dispose)
         with self.engine.begin() as conn:
@@ -547,6 +549,102 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(self.data['k'], b'knowledge')
         self.assertEqual(self.repo.files[path], b'user edit')
         self.start.assert_not_called()
+
+    def test_excluded_git_edit_requires_confirmation_after_rejoining(self):
+        import lanying_product_raw as raw
+        self.run_cycle()
+        path = self.remote_path(('conversation', 'd'))
+        self.repo.files[path] = b'edited'
+        sync.file_state('a', self.row('d'), 'pending', decision_json=json.dumps(dict(
+            choice='github', server=blob_sha(b'original'), remote=blob_sha(b'edited'))))
+        workspace = sync.load('a', WORKSPACE_ID)
+        workspace['scopes_json'] = json.dumps(dict(product=True, sync_scope=dict(
+            sessions=dict(mode='selected', ids=[]), knowledge_bases=dict(mode='all', ids=[]))))
+        bindings = [dict(sync.partitions('a', workspace)[0], active=0)]
+        head, tree = self.repo.snapshot()
+        with mock.patch('lanying_workspace_candidate.discard_pending'):
+            self.assertEqual(raw.restrict_checkout('a', workspace, self.repo, tree, head, bindings,
+                             dict(agents=[], sessions=[], knowledge_bases=[])), (True, False))
+        self.assertIsNone(self.row('d')['decision_json'])
+        self.run_cycle()  # existing fixture includes this session again
+        self.assertEqual(self.row('d')['status'], 'conflict')
+        self.assertEqual(self.repo.files[path], b'edited')
+        self.assertEqual(self.data['d'], b'original')
+        self.start.assert_not_called()
+        sync.resolve('a', {}, {'path_hash': self.row('d')['path_hash'], 'choice': 'github'}, self.partition())
+        self.run_cycle()
+        self.assertEqual(self.data['d'], b'edited')
+        self.start.assert_called_once()
+
+    def test_restore_before_cleanup_cannot_write_back_or_resume_an_old_edit(self):
+        import lanying_product_raw as raw
+        self.run_cycle()
+        with self.engine.begin() as conn:
+            conn.execute(text('UPDATE seenical_workspace SET scopes_json=:scope, creation_key=:key'),
+                         dict(scope=raw.GRANT, key=raw.creation_key('a')))
+        room = dict(seenical_session_id='s', chatbot_id='bot', conversation_name='Chat')
+        def load():
+            return sync.load('a', WORKSPACE_ID)
+        def save(mode):
+            scope = dict(sessions=dict(mode=mode, ids=[]), knowledge_bases=dict(mode='all', ids=[]))
+            raw.activate('a', {}, dict(confirmed=True, sync_scope=scope,
+                         expected_scope_revision=raw.scope_view(load())['scope_revision']))
+        with mock.patch.object(raw.intake, 'enabled', return_value=True), \
+             mock.patch.object(raw.intake, 'collaboration', return_value=True), \
+             mock.patch.object(raw, 'provision', side_effect=lambda _: load()), \
+             mock.patch.object(raw, 'inventory', return_value=({}, [room])), \
+             mock.patch.object(sync.exports, 'identity_and_knowledge', return_value=({'skill_id':'writing-1'}, [])):
+            sha = blob_sha(b'edited')
+            sync.file_state('a', self.row('d'), 'pending', decision_json=json.dumps(dict(
+                choice='github', server=blob_sha(b'original'), remote=sha)))
+            save('selected')
+            self.assertEqual(self.row('d')['base_sha'], blob_sha(b'original'))
+            self.repo.files[self.remote_path(('conversation', 'd'))] = b'edited'
+            save('all')  # neither queued worker has run yet
+            self.assertIsNone(self.row('d')['decision_json'])
+            raw.refresh('a', {}, load())
+            partition = self.partition()
+            with mock.patch('lanying_workspace_candidate.load', return_value=dict(status='ready', content_sha=sha)), \
+                 mock.patch('lanying_workspace_candidate.resume') as resume, \
+                 mock.patch('lanying_workspace_candidate.discard') as discard:
+                self.assertTrue(sync._run('a', {}, partition))
+                discard.assert_called_once()
+                resume.assert_not_called()
+            sync._run('a', {}, partition)
+            self.assertEqual(self.row('d')['status'], 'conflict')
+            self.assertEqual(self.data['d'], b'original')
+            self.start.assert_not_called()
+
+    def test_pending_catalog_keeps_existing_grants_without_adding_new_ones(self):
+        import lanying_product_raw as raw
+        key = 'materials/catalog.json'
+        def catalog(ids, name):
+            return dict(agents=[dict(chatbot_id='a', name=name, accessible_session_ids=ids,
+                        knowledge_base_ids=ids, library_only_skills={'w'+k: 's'+k for k in ids})],
+                        sessions=[dict(seenical_session_id=k, skill_id=k, chatbot_id='a') for k in ids],
+                        knowledge_bases=[dict(embedding_uuid=k) for k in ids],
+                        file_sources={'knowledge-bases/'+k+'/doc/file': {} for k in ids})
+        self.repo.files[key] = json.dumps(catalog(['1','2'], 'original')).encode()
+        workspace = dict(sync.load('a', WORKSPACE_ID), scopes_json=raw.GRANT)
+        def restrict(ids):
+            head, tree = self.repo.snapshot()
+            raw.restrict_checkout('a', workspace, self.repo, tree, head, [], catalog(ids, 'renamed'))
+        restrict(['1','2','3'])
+        self.assertFalse(self.repo.writes)
+        restrict(['1','3'])
+        saved = json.loads(self.repo.files[key])
+        saved.pop('revision')
+        self.assertEqual(saved, catalog(['1'], 'original'))
+        restrict(['1','3'])
+        self.assertEqual(len(self.repo.writes), 1)
+
+        # The room still exists when a collaborating Agent leaves it.
+        current = catalog(['1'], 'original')
+        current['agents'][0]['accessible_session_ids'] = []
+        limited = raw._restricted_catalog(saved, current)
+        self.assertEqual(limited['agents'][0]['accessible_session_ids'], [])
+        self.assertEqual(limited['sessions'], saved['sessions'])
+        self.assertEqual(limited['agents'][0]['knowledge_base_ids'], ['1'])
 
     def test_conversation_edit_updates_same_document_without_looping_upload(self):
         self.run_cycle()

@@ -39,27 +39,25 @@ def provision(app):
 
 
 def active(row):
-    return bool(row and row.get('scopes_json') == GRANT and not row['paused'] and row['repository_id'])
+    if not row or row.get('paused') or not row.get('repository_id'):
+        return False
+    grant = json.loads(row.get('scopes_json') or '[]')
+    return isinstance(grant, dict) and grant.get('product') is True
 
 
-def activate(app, actor, data):
-    if data.get('confirmed') is not True or not intake.enabled(app):
-        raise SyncError('workspace_confirmation_required')
-    row = provision(app)
-    if not row['repository_id']:
-        raise SyncError('workspace_hosting_incomplete')
-    with sync.locked(row['workspace_id']):
-        sync.repository(row)
-        with sync.materials._engine().begin() as conn:
-            conn.execute(text('UPDATE seenical_workspace SET scopes_json=:scope, actor_json=:actor, paused=0 '
-                              'WHERE app_id=:a AND workspace_id=:w'),
-                         sync.params(app, row, scope=GRANT, actor=json.dumps(actor)))
-    sync.enqueue(app, actor, row['workspace_id'])
-    return sync.public_view(app, row['workspace_id'])
+def scope_view(row):
+    value = row['scopes_json'] if active(row) else ''
+    scope = json.loads(value)['sync_scope'] if value and value != GRANT else {
+        key: dict(mode='all', ids=[]) for key in ('knowledge_bases', 'sessions')}
+    return dict(sync_scope=scope, scope_revision=hashlib.sha256(value.encode()).hexdigest())
 
 
-def refresh(app, actor, row):
-    """Materialize all confirmed session partitions; library data is shared once."""
+def selected(scope, key, uid):
+    part = scope[key]
+    return part['mode'] == 'all' or uid in part['ids']
+
+
+def inventory(app, actor):
     import lanying_agent_tools as tools
     import lanying_embedding as emb
     entries = tools.list_seenical_conversations(app, actor)
@@ -67,21 +65,104 @@ def refresh(app, actor, row):
         raise SyncError('material_conversation_unavailable')
     libraries = {str(item['embedding_uuid']): item for item in emb.list_embeddings(app)
                  if item.get('type', 'text') == 'text' and item['embedding_name'] != sync.materials.INTERNAL_NAME}
-    agents, sessions = {}, []
-    for binding in entries['data']['list']:
+    return libraries, entries['data']['list']
+
+
+def validate_scope(app, actor, scope):
+    if not isinstance(scope, dict) or set(scope) != {'knowledge_bases', 'sessions'}:
+        raise SyncError('workspace_scope_unavailable')
+    libraries, sessions = inventory(app, actor)
+    included = False
+    for key, available in [('knowledge_bases', libraries), ('sessions', {s['seenical_session_id'] for s in sessions})]:
+        part = scope[key]
+        if not isinstance(part, dict) or set(part) != {'mode', 'ids'} or part['mode'] not in ('all', 'selected'):
+            raise SyncError('workspace_scope_unavailable')
+        ids = part['ids']
+        if (not isinstance(ids, list) or not all(isinstance(i, str) and i in available for i in ids)
+                or len(ids) != len(set(ids)) or (part['mode'] == 'all' and ids)):
+            raise SyncError('workspace_scope_unavailable')
+        included |= bool(ids) or part['mode'] == 'all'
+    if not included:
+        raise SyncError('workspace_scope_unavailable')
+
+
+def activate(app, actor, data):
+    if data.get('confirmed') is not True or not intake.enabled(app):
+        raise SyncError('workspace_confirmation_required')
+    if 'sync_scope' in data or 'expected_scope_revision' in data:
+        if not intake.collaboration(app):
+            raise SyncError('workspace_scope_unavailable')
+        validate_scope(app, actor, data.get('sync_scope'))
+    row = provision(app)
+    if not row['repository_id']:
+        raise SyncError('workspace_hosting_incomplete')
+    with sync.locked(row['workspace_id']):
+        row = sync.load(app, row['workspace_id'])
+        grant = GRANT
+        previous = scope_view(row)
+        if 'sync_scope' in data:
+            if previous['scope_revision'] != data.get('expected_scope_revision'):
+                raise SyncError('workspace_scope_unavailable')
+            if any(part['mode'] == 'selected' for part in data['sync_scope'].values()):
+                grant = sync._json(dict(product=True, sync_scope=data['sync_scope']))
+        elif active(row) and row['scopes_json'] != GRANT:
+            raise SyncError('workspace_scope_confirmation_required')
+        sync.repository(row)
+        changed = active(row) and row['scopes_json'] != grant
+        bindings = sync.partitions(app, row) if changed else []
+        with sync.materials._engine().begin() as conn:
+            if changed:
+                # Keep the base while excluded for safe cleanup. On readmission even a
+                # delayed worker must compare both copies without an old write grant.
+                for binding in bindings:
+                    sid = binding['seenical_session_id']
+                    if selected(previous['sync_scope'], 'sessions', sid) or not selected(data['sync_scope'], 'sessions', sid):
+                        continue
+                    conn.execute(text("UPDATE seenical_workspace_file SET base_sha='', decision_json=NULL "
+                                      "WHERE app_id=:a AND workspace_id=:w AND skill_id=:s "
+                                      "AND source_type='conversation' AND removed=0"), sync.params(app, binding))
+                conn.execute(text('UPDATE seenical_workspace_partition SET active=0 WHERE app_id=:a AND workspace_id=:w'),
+                             sync.params(app, row))
+            conn.execute(text('UPDATE seenical_workspace SET scopes_json=:scope, actor_json=:actor, paused=0 '
+                              'WHERE app_id=:a AND workspace_id=:w'),
+                         sync.params(app, row, scope=grant, actor=json.dumps(actor)))
+    sync.enqueue(app, actor, row['workspace_id'])
+    return sync.public_view(app, row['workspace_id'])
+
+
+def refresh(app, actor, row):
+    """Materialize selected session partitions; library data is shared once."""
+    libraries, bindings = inventory(app, actor)
+    scope = scope_view(row)['sync_scope']
+    libraries = {i: kb for i, kb in libraries.items() if selected(scope, 'knowledge_bases', i)}
+    agents, sessions, verified = {}, [], []
+    for binding in bindings:
         sid = binding['seenical_session_id']
         request = {'seenical_session_id': sid}
-        identity = sync.exports.identity(app, actor, request)
-        _, _, knowledge = sync.exports.scope(app, actor, request)
+        included = selected(scope, 'sessions', sid)
+        try:
+            identity, knowledge = sync.exports.identity_and_knowledge(app, actor, request)
+        except sync.materials.MaterialError as exc:
+            if included or str(exc) != 'material_conversation_unavailable':
+                raise
+            # An inaccessible, excluded chat cannot supply even a library-only grant.
+            continue
+        verified.append(binding)
         cid = binding['chatbot_id']
         name = binding['conversation_name']
-        sessions.append(dict(chatbot_id=cid, seenical_session_id=sid, name=name,
-                             skill_id=identity['skill_id'], state='synced'))
         agent = agents.setdefault(cid, dict(chatbot_id=cid, name=cid, accessible_session_ids=[],
             knowledge_base_ids=sorted({str(k['embedding_uuid']) for k in knowledge} & libraries.keys())))
         if sid.startswith('primary:'):
             agent['name'] = name
+        if not included:
+            # Allow the verified writing skill to use its libraries without exporting this chat.
+            agent.setdefault('library_only_skills', {})[identity['skill_id']] = sid
+            continue
+        sessions.append(dict(chatbot_id=cid, seenical_session_id=sid, name=name,
+                             skill_id=identity['skill_id'], state='synced'))
         agent['accessible_session_ids'].append(sid)
+    if intake.collaboration(app):
+        add_collaborators(app, agents, verified, {s['seenical_session_id'] for s in sessions})
     with sync.materials._engine().begin() as conn:
         conn.execute(text('UPDATE seenical_workspace_partition SET active=0 WHERE app_id=:a AND workspace_id=:w'),
                      sync.params(app, row))
@@ -95,10 +176,107 @@ def refresh(app, actor, row):
                 state='synced', sources=[]) for uid, item in libraries.items()])
 
 
+def add_collaborators(app, agents, bindings, exported):
+    import lanying_im_api as im
+    # Only verified Agent identities of this product can contribute a group membership.
+    owners = {str(b['agent_user_id']): b['chatbot_id'] for b in bindings if b.get('agent_user_id')}
+    for binding in bindings:
+        sid = binding['seenical_session_id']
+        if sid not in exported or binding.get('conversation_type') != 'GROUPCHAT':
+            continue
+        candidates = [uid for uid, cid in owners.items() if cid != binding['chatbot_id']]
+        if candidates:
+            for uid in im.filter_group_member_ids(app, binding['conversation_id'], candidates):
+                if uid in candidates:
+                    agents[owners[uid]]['accessible_session_ids'].append(sid)
+
+
+def _restricted_catalog(previous, current):
+    """Keep already synced grants that are still valid. Additions wait for export."""
+    rooms = {(s['seenical_session_id'], s['skill_id'], s['chatbot_id']) for s in current['sessions']}
+    sessions = [s for s in previous['sessions']
+                if (s['seenical_session_id'], s['skill_id'], s['chatbot_id']) in rooms]
+    session_ids = {s['seenical_session_id'] for s in sessions}
+    library_ids = {k['embedding_uuid'] for k in current['knowledge_bases']}
+    libraries = [k for k in previous['knowledge_bases'] if k['embedding_uuid'] in library_ids]
+    allowed = {a['chatbot_id']: a for a in current['agents']}
+    agents = []
+    for old in previous['agents']:
+        grant = allowed.get(old['chatbot_id'])
+        if not grant:
+            continue
+        agent = dict(old)
+        for key, ids in [('accessible_session_ids', session_ids), ('knowledge_base_ids', library_ids)]:
+            keep = ids.intersection(grant[key])
+            agent[key] = [uid for uid in old[key] if uid in keep]
+        if 'library_only_skills' in old:
+            skills = grant.get('library_only_skills', {})
+            agent['library_only_skills'] = {k: v for k, v in old['library_only_skills'].items() if skills.get(k) == v}
+        agents.append(agent)
+    result = dict(previous, agents=agents, sessions=sessions, knowledge_bases=libraries)
+    if 'file_sources' in previous:
+        folders = {sync.exports.component(uid) for uid in library_ids}
+        result['file_sources'] = {path: source for path, source in previous['file_sources'].items()
+                                  if path.partition('/')[2].partition('/')[0] in folders}
+    return result
+
+
+def restrict_checkout(app, workspace, repo, tree, head, bindings, catalog):
+    from lanying_workspace_candidate import discard_pending
+    key = 'materials/catalog.json'
+    if key in tree:
+        previous = json.loads(repo.read(tree[key]))
+        if previous.get('revision') and previous.get('synced_at'):
+            catalog['_previous'] = (previous['revision'], previous['synced_at'])
+        restricted = _restricted_catalog(previous, catalog)
+        if restricted != previous:
+            restricted.pop('access_revision', None)
+            restricted.pop('revision', None)
+            restricted['revision'] = blob_sha(sync._json(restricted).encode())
+            repo.verify_private(workspace['repository_id'])
+            repo.commit(head, {key: sync._json(restricted).encode()})
+            head, tree = repo.snapshot()
+
+    # Only a deliberate exclusion authorizes cleanup. Missing rows in a listing do not.
+    scope = scope_view(workspace)['sync_scope']
+    changes, removed = {}, []
+    conflict = False
+    for binding in bindings:
+        if binding['active'] or selected(scope, 'sessions', binding['seenical_session_id']):
+            continue
+        partition = sync.partition_view(workspace, binding)
+        # Finish or cancel outstanding replacements even if Git reverted or removed the file.
+        discard_pending(app, partition)
+        for row in sync.file_rows(app, partition):
+            if row['removed']:
+                continue
+            path = sync.prefix(partition) + row['path']
+            remote = tree.get(path)
+            if remote:
+                if remote.get('mode') != '100644' or not row['base_sha'] or remote['sha'] != row['base_sha']:
+                    # Re-inclusion must not implicitly approve a retained Git edit.
+                    if row.get('status') != 'conflict' or row['base_sha'] or row.get('decision_json'):
+                        sync.file_state(app, row, 'conflict', base_sha='', decision_json=None)
+                    conflict = True
+                    continue
+                changes[path] = None
+            removed.append(row)
+            if len(changes) >= sync.MAX_CYCLE_FILES:
+                break
+        if len(changes) >= sync.MAX_CYCLE_FILES:
+            break
+    if changes:
+        repo.verify_private(workspace['repository_id'])
+        repo.commit(head, changes)
+    for row in removed:
+        sync.file_state(app, row, 'source_removed', base_sha='', removed=1, decision_json=None)
+    return conflict, len(changes) >= sync.MAX_CYCLE_FILES
+
+
 def _documents(emb, uid, ids):
     # Only fetch the fields used by the export. Don't load text, chunks or tags.
     redis = emb.lanying_redis.get_redis_stack_connection()
-    fields = ('filename', 'object_name', 'file_size', 'size', 'status', 'file_revision', 'file_sha256')
+    fields = ('filename', 'object_name', 'file_size', 'size', 'status', 'file_revision', 'file_sha256', 'source_summary')
     for start in range(0, len(ids), 250):
         page = ids[start:start+250]
         with redis.pipeline(transaction=False) as pipe:
@@ -117,7 +295,7 @@ def export(app, workspace, catalog, tree, changes):
     sources = wx.list_wechat_chatbots(app)
     entries = {}
     large = intake.collaboration(app)
-    checksums, snapshots = {}, {}
+    checksums, snapshots, origins = {}, {}, {}
     for kb in catalog['knowledge_bases']:
         uid = kb['embedding_uuid']
         info = intake.library(app, uid)
@@ -150,6 +328,10 @@ def export(app, workspace, catalog, tree, changes):
                 raise SyncError('material_file_unavailable')
             if large and doc.get('file_revision') and doc.get('file_sha256'):
                 checksums[doc_id] = doc['file_sha256']
+            if large and doc.get('source_summary'):
+                summary = json.loads(doc['source_summary'])
+                origins[doc_id] = {k: summary[k] for k in ('source_id', 'window_start', 'window_end')
+                                   if k in summary}
             entries['knowledge_base', doc_id] = sync.exports.item('knowledge_base', uid, doc_id, doc, kb['name'])
     states = []
     versions = {}
@@ -157,11 +339,13 @@ def export(app, workspace, catalog, tree, changes):
     rows = sync.mapped_files(app, entries, dict(workspace, skill_id='product'))
     if large and any(not r.get('removed') and ('knowledge_base', r['doc_id']) not in entries for r in rows):
         # Never infer removal from a partial library listing or a moving document list.
+        scope = scope_view(workspace)['sync_scope']
         names = emb.list_embedding_names(app)
         current = [emb.get_embedding_name_info(app, name) for name in names]
         if (any(not kb for kb in current) or
                 {str(kb['embedding_uuid']) for kb in current if kb.get('type', 'text') == 'text'
-                 and kb['embedding_name'] != sync.materials.INTERNAL_NAME} != set(snapshots) or
+                 and kb['embedding_name'] != sync.materials.INTERNAL_NAME
+                 and selected(scope, 'knowledge_bases', str(kb['embedding_uuid']))} != set(snapshots) or
                 any(emb.get_embedding_doc_id_list(uid, 0, -1) != ids for uid, ids in snapshots.items())):
             raise SyncError('material_file_unavailable')
     paths = {'materials/' + r['path'] for r in rows}
@@ -192,6 +376,8 @@ def export(app, workspace, catalog, tree, changes):
                     raise SyncError('material_file_unavailable')
                 sha = blob_sha(content)
             versions[path] = sha
+            if row['doc_id'] in origins:
+                catalog.setdefault('file_sources', {})[row['path']] = origins[row['doc_id']]
         remote_sha = remote['sha'] if remote else None
         decision = sync.decision(row['base_sha'] or None, sha, remote_sha, read_only=True)
         if decision == 'upload':
@@ -203,12 +389,20 @@ def export(app, workspace, catalog, tree, changes):
         elif decision == 'delete_remote':
             changes[path] = None
         elif decision != 'synced':
+            if not entry and large and not selected(scope_view(workspace)['sync_scope'], 'knowledge_bases', row['source_id']):
+                # The local edit is retained, but is no longer a writing reference.
+                if 'readonly_changed' not in catalog.setdefault('conflicts', []):
+                    catalog['conflicts'].append('readonly_changed')
+                continue
             raise SyncError('readonly_changed')
         if (row['base_sha'], row['source_fingerprint'], row['status']) != (sha or '', fingerprint, 'synced'):
             states.append((row, sha or '', fingerprint))
         if len(changes) >= sync.MAX_CYCLE_FILES:
             return states, True
+    previous, timestamp = catalog.pop('_previous', (None, None))
     catalog['revision'] = blob_sha(sync._json([catalog, versions]).encode())
+    if large:
+        catalog['synced_at'] = timestamp if previous == catalog['revision'] else int(time.time())
     path = 'materials/catalog.json'
     data = sync._json(catalog).encode()
     if tree.get(path, {}).get('sha') != blob_sha(data):

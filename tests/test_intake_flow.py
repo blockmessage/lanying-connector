@@ -943,6 +943,69 @@ class Flow(unittest.TestCase):
         with self.assertRaisesRegex(raw.sync.materials.MaterialError,'too_large'):
             raw.sync.collect('app',{},workspace)
 
+    def test_selected_scope_does_not_expand_or_share_primary_chats(self):
+        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
+        def room(sid, bot, uid, gid=None):
+            return dict(seenical_session_id=sid, chatbot_id=bot, agent_user_id=uid, conversation_id=gid,
+                        conversation_type='GROUPCHAT' if gid else 'CHAT', conversation_name=sid)
+        rooms = [room('primary:a','a','1'), room('primary:b','b','2'), room('shared','b','2','99')]
+        selection = dict(knowledge_bases=dict(mode='selected', ids=['11']), sessions=dict(mode='selected', ids=['shared']))
+        self.stub('lanying_product_raw.inventory', ({'11':dict(embedding_name='one'),'12':dict(embedding_name='two')}, rooms))
+        raw.validate_scope('app', {}, selection)
+        with self.assertRaises(raw.SyncError):
+            raw.validate_scope('app', {}, dict(selection, sessions=dict(mode='selected', ids=['other'])))
+        with self.assertRaises(raw.SyncError):
+            raw.validate_scope('app', {}, dict(sessions=dict(mode='all', ids=[])))
+        workspace = dict(workspace_id='w', scopes_json=raw.sync._json(dict(product=True,sync_scope=selection)),
+                         paused=0, repository_id='r')
+        self.stub('lanying_seenical_materials._engine', MagicMock())
+        rooms.append(room('stale','c','3','100'))
+        def authorize(app, actor, request):
+            sid = request['seenical_session_id']
+            if sid == 'stale':
+                raise raw.sync.materials.MaterialError('material_conversation_unavailable')
+            return dict(skill_id='writing-'+sid), [dict(embedding_uuid=k) for k in ('11','12')]
+        consent = self.stub('lanying_writing_materials.identity_and_knowledge')
+        consent.side_effect = authorize
+        member = self.stub('lanying_im_api.filter_group_member_ids', ['1'])
+        catalog = raw.refresh('app',{},workspace)
+        self.assertEqual([s['seenical_session_id'] for s in catalog['sessions']], ['shared'])
+        self.assertEqual(consent.call_count, len(rooms))
+        self.assertEqual([a['chatbot_id'] for a in catalog['agents']], ['a','b'])
+        member.assert_called_once_with('app', '99', ['1'])
+        agent = catalog['agents'][0]
+        self.assertEqual(agent['library_only_skills'], {'writing-primary:a':'primary:a'})
+        self.assertEqual(agent['accessible_session_ids'],['shared'])
+        self.assertEqual(agent['knowledge_base_ids'],['11'])
+        member.return_value = []
+        self.assertEqual(raw.refresh('app',{},workspace)['agents'][0]['accessible_session_ids'],[])
+        with self.assertRaisesRegex(raw.sync.materials.MaterialError, 'conversation_unavailable'):
+            raw.refresh('app',{},dict(workspace, scopes_json=raw.GRANT))
+        self.stub('lanying_product_raw.provision',workspace)
+        self.stub('lanying_workspace_sync.load',workspace)
+        for body in [dict(confirmed=True),dict(confirmed=True,sync_scope=selection,expected_scope_revision='old')]:
+            with self.assertRaises(raw.SyncError):
+                raw.activate('app',{},body)
+
+    def test_scope_cleanup_only_removes_unedited_managed_copies(self):
+        repo = MagicMock()
+        workspace = dict(workspace_id='w', repository_id='r', paused=0, directory='',
+            scopes_json=raw.sync._json(dict(product=True, sync_scope=dict(
+            sessions=dict(mode='selected',ids=[]), knowledge_bases=dict(mode='all',ids=[])))))
+        bindings = [dict(active=0,skill_id='writing-5',seenical_session_id='chat',knowledge_base_ids='[]')]
+        catalog = dict(agents=[],sessions=[],knowledge_bases=[])
+        path = 'materials/writing-5/'
+        files = [dict(path=name,removed=0,base_sha='base') for name in ('edited','clean')]
+        self.stub('lanying_workspace_sync.file_rows',files)
+        discard = self.stub('lanying_workspace_candidate.discard_pending')
+        saved = self.stub('lanying_workspace_sync.file_state')
+        tree = {path+k:dict(mode='100644',sha=s) for k,s in [('clean','base'),('edited','new'),('other','untracked')]}
+        self.assertEqual(raw.restrict_checkout('app',workspace,repo,tree,'head',bindings,catalog), (True,False))
+        repo.commit.assert_called_once_with('head',{path+'clean':None})
+        discard.assert_called_once()
+        saved.assert_any_call('app', files[0], 'conflict', base_sha='', decision_json=None)
+        self.assertEqual(saved.call_args.args[1]['path'],'clean')
+
     def test_product_large_snapshot_only_reads_changes_and_guards_deletion(self):
         self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
         import hashlib

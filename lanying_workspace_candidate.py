@@ -204,6 +204,16 @@ def retry_failed(app_id, workspace, file):
                      arguments(app_id, workspace, file))
 
 
+def discard_pending(app_id, workspace):
+    with materials._engine().connect() as conn:
+        pending = conn.execute(text("SELECT path_hash FROM seenical_workspace_candidate "
+                                    "WHERE app_id=:a AND workspace_id=:w AND skill_id=:s "
+                                    "AND status NOT IN ('done','failed')"),
+                               params(app_id, workspace)).mappings().all()
+    for file in pending:
+        discard(app_id, workspace, file)
+
+
 def discard(app_id, workspace, file):
     with materials._engine().connect() as conn:
         row = load(conn, app_id, workspace, file)

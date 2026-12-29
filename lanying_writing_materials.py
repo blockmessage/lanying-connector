@@ -21,13 +21,17 @@ def _skill_id(conn, app_id, session_id):
 
 def identity(app_id, actor, data):
     """Allocate once, after normal source authorization, without exporting files."""
-    session_id, _, _ = scope(app_id, actor, data)
+    return identity_and_knowledge(app_id, actor, data)[0]
+
+
+def identity_and_knowledge(app_id, actor, data):
+    session_id, _, knowledge = scope(app_id, actor, data)
     with materials._engine().begin() as conn:
         conn.execute(text('INSERT INTO seenical_writing_skill (app_id,seenical_session_id) '
                           'VALUES (:a,:s) ON DUPLICATE KEY UPDATE id=id'),
                      {'a': str(app_id), 's': session_id})
         return {'skill_id': _skill_id(conn, app_id, session_id), 'app_id': str(app_id),
-                'seenical_session_id': session_id, 'task_id': str(data.get('task_id') or '')}
+                'seenical_session_id': session_id, 'task_id': str(data.get('task_id') or '')}, knowledge
 
 
 def component(value):

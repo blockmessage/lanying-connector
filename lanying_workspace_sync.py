@@ -219,10 +219,10 @@ def scheduled_candidates(after=''):
         # Retain previously bound workspaces so unbind cleanup can still run.
         rows = conn.execute(text('SELECT app_id,workspace_id,actor_json FROM seenical_workspace w '
             "WHERE layout_version=2 AND repository_id<>'' AND paused=0 AND requested_generation>completed_generation "
-            'AND (scopes_json=:product OR EXISTS (SELECT 1 FROM seenical_workspace_partition p '
+            'AND (scopes_json LIKE :product OR EXISTS (SELECT 1 FROM seenical_workspace_partition p '
             'WHERE p.workspace_id=w.workspace_id AND p.app_id=w.app_id)) '
             'AND next_check_at<=CURRENT_TIMESTAMP AND workspace_id>:after ORDER BY workspace_id LIMIT 100'),
-            {'after': str(after), 'product': '{"product":true}'}).mappings().all()
+            {'after': str(after), 'product': '{"product":true%'}).mappings().all()
         claimed = []
         for row in rows:
             changed = conn.execute(text('UPDATE seenical_workspace '
@@ -492,7 +492,8 @@ def _run(app_id, actor, workspace):
         remote = tree.get(root + row['path'])
         try:
             if (row['removed'] or ('conversation', row['doc_id']) not in entries or not remote
-                    or candidate['content_sha'] != remote['sha']):
+                    or candidate['content_sha'] != remote['sha']
+                    or (not row['base_sha'] and not row['decision_json'] and large_product(workspace))):
                 discard(app_id, workspace, row)
                 file_state(app_id, row, 'pending')
             else:
@@ -789,7 +790,7 @@ def run_workspace(app_id, actor, workspace):
     import lanying_product_raw as raw
     catalog = None
     if raw.active(workspace):
-        if not raw.intake.enabled(app_id):
+        if not raw.intake.enabled(app_id) or (workspace['scopes_json'] != raw.GRANT and not raw.intake.collaboration(app_id)):
             raise SyncError('product_sync_disabled')
         catalog = raw.refresh(app_id, actor, workspace)
     bindings = partitions(app_id, workspace)
@@ -800,6 +801,10 @@ def run_workspace(app_id, actor, workspace):
         raise SyncError('workspace_metadata_changed')
     head, tree = ensure_workflow(repo, workspace, head, tree)
     pending, errors = False, []
+    retained = False
+    if catalog and raw.intake.collaboration(app_id):
+        retained, pending = raw.restrict_checkout(app_id, workspace, repo, tree, head, bindings, catalog)
+        allowed_index = {p['skill_id']: allowed_index[p['skill_id']] for p in bindings if p['active']}
     for binding in bindings:
         if not binding['active'] or binding['paused']:
             continue
@@ -842,6 +847,8 @@ def run_workspace(app_id, actor, workspace):
     if catalog and not errors and not pending:
         update(app_id, workspace, config_sha=blob_sha(content))
         raw.sync_pools(app_id, repo)
+    if retained or (catalog and catalog.get('conflicts')):
+        errors.append('readonly_changed')
     states = [p['status'] for p in partitions(app_id, workspace) if p['active'] and not p['paused']]
     status = 'needs_attention' if errors or any(v != 'synced' for v in states) else 'synced'
     update(app_id, workspace, config_sha=blob_sha(content), status=status,
@@ -864,6 +871,7 @@ def operation(app_id, actor, name, data):
             result['product_git'] = {'active': raw.active(row), 'workspace_id': row['workspace_id'] if row else ''}
             if raw.intake.collaboration(app_id):
                 result['product_git']['manage_members'] = True
+                result['product_git'].update(raw.scope_view(row))
             if row:
                 for item in result['list']:
                     if item['workspace_id'] == row['workspace_id']:

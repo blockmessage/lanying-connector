@@ -105,6 +105,26 @@ class CandidateTest(unittest.TestCase):
         self.assertEqual(self.start(), 'waiting_runs')
         self.base.fixture.index.assert_not_called()
 
+    def test_excluded_partition_discards_waiting_edit_even_if_git_copy_is_gone(self):
+        import lanying_product_raw as raw
+        with mock.patch.object(candidate, 'runs_using', side_effect=[False, True]):
+            self.assertEqual(self.start(), 'waiting_runs')
+        self.assertTrue(self.base.document()['replacement_id'])
+        with self.engine.begin() as conn:
+            conn.execute(text('UPDATE seenical_workspace_partition SET active=0'))
+        binding = dict(active=0, skill_id='writing-1', seenical_session_id='s', knowledge_base_ids='[]')
+        workspace = dict(self.workspace, directory='', repository_id='r', scopes_json=raw.sync._json(
+            dict(product=True, sync_scope=dict(sessions=dict(mode='selected', ids=[]),
+                                              knowledge_bases=dict(mode='all', ids=[])))))
+        row = dict(self.file, **self.workspace, path='conversation/doc', base_sha='base', removed=0)
+        with mock.patch.object(raw.sync, 'file_rows', return_value=[row]):
+            self.assertEqual(raw.restrict_checkout('a', workspace, mock.Mock(), {}, 'head', [binding],
+                             dict(agents=[], sessions=[], knowledge_bases=[])), (False, False))
+        self.assertEqual(self.row()['status'], 'failed')
+        self.assertEqual(self.row()['error_code'], 'material_update_superseded')
+        self.assertFalse(self.base.document()['replacement_id'])
+        self.assertEqual(self.base.document()['object_name'], 'old-object')
+
     def test_copy_at_capacity_fails_without_replacing_original(self):
         m.set_references('a', 'session', 'other', ['1-1'])
         self.base.limit = 10
