@@ -220,6 +220,60 @@ class HostingTest(unittest.TestCase):
         self.assertIn('new-admin', sync.load('a', view['workspace_id'])['actor_json'])
         self.assertEqual(len(self.platform.creations), 1)
 
+    def test_product_access_is_opt_in_and_preserves_unmanaged_roles(self):
+        import lanying_product_raw as raw
+        args = dict(workspace_id='one', include_members=True)
+        row = dict(creation_key=raw.creation_key('a'), workspace_id='one', repository_id='10',
+                   scopes_json=raw.GRANT, paused=0, repository_type='managed')
+        repo = mock.Mock()
+        members = [dict(login='owner', role_name='admin'), dict(login='alice', role_name='read')]
+        invitations = [dict(invitee=dict(login='bob'), permissions='write', id=32)]
+        def github(method, path, *body, **kwargs):
+            if method == 'GET':
+                if path.endswith('/permission'):
+                    return {'permission':'read'}
+                return invitations if path.startswith('/invitations') else members
+            if method == 'DELETE':
+                self.assertIn(path, ['/invitations/32','/collaborators/alice'])
+                (invitations if path.startswith('/invitations') else members).pop()
+            else:
+                self.assertEqual((method, path, body), ('PUT','/collaborators/alice',({'permission':'push'},)))
+                members[1]['role_name'] = 'write'
+            return {}
+        repo.call.side_effect = github
+        with mock.patch.dict(os.environ, SEENICAL_INTAKE_APPS='a,b', SEENICAL_COLLAB_TEST_APP='a'), \
+             mock.patch.object(sync,'load',return_value=row), mock.patch.object(hosting,'public_view',return_value={}), \
+             mock.patch.object(hosting,'managed_repository',return_value=repo):
+            with self.assertRaises(SyncError):
+                sync.operation('b',{},'status',args)
+            with self.assertRaises(SyncError):
+                sync.operation('a',{},'revoke',dict(workspace_id='one',github_username='owner',confirmed=True))
+            for bad in [dict(invitation_id='999'), dict(invitation_id='32', github_username='alice'),
+                        dict(github_username='alice',confirmed=False)]:
+                with self.assertRaises(SyncError):
+                    sync.operation('a',{},'revoke',dict({'workspace_id':'one','confirmed':True},**bad))
+            self.assertTrue(all(call.args[0]=='GET' for call in repo.call.call_args_list))
+            self.assertEqual(sync.operation('a',{},'status',args)['members'][2]['invitation_id'],'32')
+            user = dict(workspace_id='one', github_username='alice', confirmed=True)
+            edit = dict(user, permission='push', expected_permission='pull')
+            for expected in ('push', 'none', None):
+                with self.assertRaisesRegex(SyncError, 'github_changed'):
+                    sync.operation('a',{},'invite',dict(edit, expected_permission=expected))
+            self.assertEqual(sync.operation('a',{},'invite',edit)['members'][1]['permission'],'push')
+            sync.operation('a',{},'revoke',dict(workspace_id='one',invitation_id='32',confirmed=True))
+            result = sync.operation('a',{},'revoke',user)
+            self.assertEqual(len(result['members']),1)
+            self.assertEqual(result['remaining_permission'],'read')
+            with self.assertRaisesRegex(SyncError, 'github_changed'):
+                sync.operation('a',{},'invite',dict(user, permission='pull', expected_permission='push'))
+            self.assertEqual(sum(call.args[0]=='PUT' for call in repo.call.call_args_list), 1)
+            repo.call.side_effect = lambda method, *a, **kw: [] if method == 'GET' else {}
+            sync.operation('a',{},'invite',dict(user, permission='pull', expected_permission='none'))
+            self.assertEqual(sum(call.args[0]=='PUT' for call in repo.call.call_args_list), 2)
+            row['repository_type']='own'
+            with self.assertRaises(SyncError):
+                sync.operation('a',{},'status',args)
+
     def test_invites_explicit_repo_wide_write_without_changing_sync_on_failure(self):
         view = self.create()
         args = dict(workspace_id=view['workspace_id'], github_username='octocat', confirmed=True)

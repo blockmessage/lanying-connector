@@ -849,11 +849,29 @@ def operation(app_id, actor, name, data):
         if raw.intake.enabled(app_id):
             row = raw.product(app_id)
             result['product_git'] = {'active': raw.active(row), 'workspace_id': row['workspace_id'] if row else ''}
+            if raw.intake.collaboration(app_id):
+                result['product_git']['manage_members'] = True
             if row:
                 for item in result['list']:
                     if item['workspace_id'] == row['workspace_id']:
                         item['binding_level'] = 'product'
         return result
+    membership = name == 'revoke' or (name == 'status' and data.get('include_members') is True)
+    if name == 'invite' and data.get('workspace_id'):
+        membership = 'permission' in data
+    if membership:
+        from lanying_workspace_hosting import product_members
+        if not raw.intake.collaboration(app_id) or data.get('skill_id'):
+            raise SyncError('workspace_scope_unavailable')
+        row = load(app_id, data.get('workspace_id'))
+        if (row.get('creation_key') != raw.creation_key(app_id) or not raw.active(row)
+                or row.get('repository_type') != 'managed'):
+            raise SyncError('workspace_scope_unavailable')
+        if name == 'status':
+            return product_members(app_id, row, name, data)
+        # Serialize the membership read and write across Console requests.
+        with locked('members:' + row['workspace_id']):
+            return product_members(app_id, row, name, data)
     if name not in ('status', 'check', 'resolve', 'dispatch') and (data.get('workspace_id') or data.get('creation_key')):
         if data.get('creation_key') == raw.creation_key(app_id) or (data.get('workspace_id') and
                 load(app_id, data['workspace_id']).get('creation_key') == raw.creation_key(app_id)):

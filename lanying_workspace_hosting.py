@@ -108,12 +108,17 @@ def configure(app_id, actor, data, old):
     return public_view(app_id, old['workspace_id'])
 
 
-def invite(app_id, workspace, data):
+def _confirmed_username(data):
     if data.get('confirmed') is not True:
         raise SyncError('workspace_confirmation_required')
     username = data.get('github_username', '')
     if not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?', username):
         raise SyncError('invalid_github_username')
+    return username
+
+
+def invite(app_id, workspace, data):
+    username = _confirmed_username(data)
     repo = managed_repository(workspace)
     result = repo.call('PUT', '/collaborators/' + username,
                        {'permission': 'push'}, accepted=(201, 204))
@@ -121,3 +126,59 @@ def invite(app_id, workspace, data):
     view['invitation'] = {'username': username,
                           'status': 'active' if result.get('http_status') == 204 else 'pending'}
     return view
+
+
+def _pages(repo, path):
+    for page in range(1, 101):
+        rows = repo.call('GET', path + f'per_page=100&page={page}', response_type=list)
+        yield from rows
+        if len(rows) < 100:
+            return
+    raise SyncError('github_response_too_large')
+
+
+def _members(repo):
+    members = []
+    for item in _pages(repo, '/collaborators?affiliation=direct&'):
+        role = item.get('role_name')
+        # Never offer changes to maintainers, owners or custom roles.
+        members.append(dict(github_username=item['login'], status='active',
+                            permission={'read': 'pull', 'write': 'push'}.get(role, 'other')))
+    for item in _pages(repo, '/invitations?'):
+        name = (item.get('invitee') or {}).get('login')
+        if name:
+            members.append(dict(github_username=name, status='pending', invitation_id=str(item['id']),
+                                permission={'read': 'pull', 'write': 'push'}.get(item['permissions'], 'other')))
+    return members
+
+
+def product_members(app_id, workspace, operation, data):
+    repo = managed_repository(workspace)
+    members = _members(repo)
+    if operation == 'status':
+        return dict(public_view(app_id, workspace['workspace_id']), members=members)
+    invite_id = data.get('invitation_id')
+    if operation == 'revoke' and invite_id is not None:
+        if (data.get('confirmed') is not True or 'github_username' in data
+                or not isinstance(invite_id, str) or not re.fullmatch('[1-9][0-9]{0,19}', invite_id)
+                or not any(m.get('invitation_id') == invite_id and m['permission'] != 'other' for m in members)):
+            raise SyncError('invalid_invitation')
+        repo.call('DELETE', '/invitations/' + invite_id, accepted=(204,))
+    else:
+        username = _confirmed_username(data)
+        member = next((m for m in members if m['github_username'].lower() == username.lower()), None)
+        if member and (member['status'] != 'active' or member['permission'] == 'other'):
+            raise SyncError('github_changed')
+        if operation == 'invite' and data.get('permission') in ('pull', 'push'):
+            if data.get('expected_permission') != (member['permission'] if member else 'none'):
+                raise SyncError('github_changed')
+            repo.call('PUT', '/collaborators/' + username, {'permission': data['permission']}, accepted=(201, 204))
+        elif operation == 'revoke' and member:
+            repo.call('DELETE', '/collaborators/' + username, accepted=(204,))
+        else:
+            raise SyncError('github_changed')
+    result = {'workspace_id': workspace['workspace_id'], 'members': _members(repo)}
+    if operation == 'revoke' and invite_id is None:
+        access = repo.call('GET', '/collaborators/' + username + '/permission', accepted=(200, 404))
+        result['remaining_permission'] = access.get('permission', 'unknown')
+    return result

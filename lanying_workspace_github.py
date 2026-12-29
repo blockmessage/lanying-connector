@@ -68,7 +68,7 @@ class Repository:
                         'X-GitHub-Api-Version': '2022-11-28'}
 
     def call(self, method, path='', body=None, max_bytes=4 * 1024 * 1024,
-             accepted=(200, 201)):
+             accepted=(200, 201), response_type=dict):
         # Error messages deliberately exclude GitHub response bodies and tokens.
         try:
             with requests.request(method, self.base + path, headers=self.headers, json=body,
@@ -87,7 +87,7 @@ class Repository:
                         raise SyncError('github_response_too_large')
                     chunks.append(chunk)
                 value = json.loads(b''.join(chunks))
-                if not isinstance(value, dict):
+                if not isinstance(value, response_type):
                     raise SyncError('github_invalid_response')
                 return value
         except (requests.RequestException, ValueError) as exc:
