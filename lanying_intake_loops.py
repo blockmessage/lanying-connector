@@ -354,7 +354,8 @@ def new_run(pipe, app, plan, run_id, kind, body, change, **progress):
               deploy_status='none', user_id=grow.generate_dummy_user_id(),
               agent_input=json.dumps([body, change]),
               material_input_snapshot=json.dumps(dict(chatbot_id=plan['chatbot_id'],
-                  loop_model=plan.get('loop_model', {}), reference_document_ids=[])), **progress))
+                  loop_model=plan.get('loop_model', {}), reference_document_ids=[],
+                  usage_source=(change or {}).get('origin') or (change or {}).get('usage_source', ''))), **progress))
     pipe.rpush(grow.get_task_run_list_key(app, tid), run_id)
 
 

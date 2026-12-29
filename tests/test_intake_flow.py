@@ -869,6 +869,8 @@ class Flow(unittest.TestCase):
         loops.dispatch('app')
         loops.dispatch('app')
         self.assertEqual(queued.call_count, 1)
+        run = grow.get_task_run('app', queued.call_args.args[1])
+        self.assertEqual(json.loads(run['material_input_snapshot'])['usage_source'], 'wechat')
         for _ in range(2):
             loops.execute(*queued.call_args.args)
         self.assertEqual(model.call_count, 1)

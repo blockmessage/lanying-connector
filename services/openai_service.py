@@ -6,6 +6,7 @@ import json
 import tiktoken
 import lanying_config
 import lanying_redis
+import lanying_background_usage as monitor
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
 import requests
@@ -347,6 +348,8 @@ def handle_embedding_request(request):
     prepare_info = lanying_vendor.prepare_embedding(app_id, vendor,auth_info, 'db')
     response = lanying_vendor.embedding(app_id, vendor, prepare_info, model, text)
     preset = {'model':model, 'input':text}
+    if data.get('index_source') in monitor.CHANNELS:
+        config = dict(config, _background_usage=dict(kind='index', source=data['index_source']))
     add_message_statistic(app_id, config, preset, response, model_config)
     return response
 
@@ -416,6 +419,7 @@ def handle_request(request, request_type):
     message_quota_trace_id = request.headers.get('message-quota-trace-id')
     if message_quota_trace_id:
         config['message_quota_trace_id'] = message_quota_trace_id
+        monitor.trace(config, app_id, message_quota_trace_id)
     vendor = request.headers.get('vendor')
     model = preset['model']
     if vendor is None:
@@ -1553,10 +1557,16 @@ def handle_chat_message_try(config, msg, retry_times, chatbot_user_id=None):
             preset = chatbot['preset']
             if msg.get('ext'):
                 import lanying_seenical_materials as materials
-                run_id = materials.message_ext(msg).get('seenical_task_run_id')
+                ext = materials.message_ext(msg)
+                run_id = ext.get('seenical_task_run_id')
+                if not run_id and ext.get('seenical_usage_run_id'):
+                    # Never let an image's accounting reference select a chat model or retrieval scope.
+                    monitor.attach_image(config, msg, chatbot, ext['seenical_usage_run_id'])
                 if run_id:
                     # Only the server-side batch snapshot may select a LOOP model.
                     verified, snapshot = materials.verified_run_inputs(msg, chatbot, run_id)
+                    if verified:
+                        monitor.attach_run(config, verified, snapshot)
                     if verified and verified.get('task_kind') == 'agent_task':
                         agent_run = run_id
                     choice = snapshot.get('loop_model')
@@ -2669,6 +2679,7 @@ def handle_function_call(app_id, config, tool_call, preset, api_key_type, model_
             response_rules = lanying_function_call.get('response_rules', [])
             if 'message_quota_trace_id' in config:
                 headers['message-quota-trace-id'] = config['message_quota_trace_id']
+                monitor.trace(config, app_id, config['message_quota_trace_id'], save=True)
             if lanying_utils.is_valid_public_url(url):
                 auth_type = auth.get('type', 'none')
                 logging.info(
@@ -3966,6 +3977,8 @@ def add_message_statistic(app_id, config, preset, response, model_config, usage_
     try:
         # Enrich a local copy; callers may reuse attribution across model calls.
         usage_metadata = dict(usage_metadata) if usage_metadata is not None else None
+        if config.get('_background_usage'):
+            usage_metadata = dict(usage_metadata or {}, background=config['_background_usage'])
         if model_config.get('requested_model'):
             usage_metadata = dict(usage_metadata or {}, requested_model=model_config['requested_model'])
             preset = dict(preset, model=model_config['model'])

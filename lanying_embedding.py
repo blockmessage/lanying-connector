@@ -1,4 +1,5 @@
 import lanying_redis
+import lanying_background_usage as monitor
 import logging
 import uuid
 import time
@@ -1183,7 +1184,9 @@ def insert_embeddings(config, app_id, embedding_uuid, origin_filename, doc_id, b
                     block_tags[tag_name] = doc_tags[tag_name]
                 if tag_name in custom_tags and isinstance(custom_tags[tag_name], str):
                     block_tags[tag_name] = custom_tags[tag_name]
-            embedding = fetch_embedding(app_id, vendor, model_config, embedding_text, is_dry_run)
+            source = ('session' if config.get('embedding_name') == '__seenical_session_materials__'
+                      else monitor.channel(doc_info))
+            embedding = fetch_embedding(app_id, vendor, model_config, embedding_text, is_dry_run, source=source)
             key = get_embedding_data_key(embedding_uuid, block_id)
             embedding_bytes = np.array(embedding).tobytes()
             text_hash = sha256(embedding_text+function)
@@ -1245,7 +1248,7 @@ def insert_embeddings(config, app_id, embedding_uuid, origin_filename, doc_id, b
                 question_desc = f"question:{question}\nanswer:"
             logging.info(f"=======block_id:{block_id},token_cnt:{token_cnt},char_cnt:{char_cnt},text_size:{text_size},max_block_size:{max_block_size}, text_hash:{text_hash}=====\n{question_desc}{text}")
 
-def fetch_embedding(app_id, vendor, model_config, text, is_dry_run=False, retry = 10, sleep = 0.2, sleep_multi=1.7):
+def fetch_embedding(app_id, vendor, model_config, text, is_dry_run=False, retry = 10, sleep = 0.2, sleep_multi=1.7, *, source=None):
     model = model_config['model']
     if is_dry_run:
         return [random.uniform(0, 1) for i in range(model_config['dim'])]
@@ -1258,6 +1261,8 @@ def fetch_embedding(app_id, vendor, model_config, text, is_dry_run=False, retry 
         "model": model
     }
     response = {}
+    if source:
+        body['index_source'] = source
     url = global_embedding_lanying_connector_server + "/fetch_embeddings"
     try:
         response = requests.post(url, headers=headers, json = body).json()
@@ -1273,7 +1278,7 @@ def fetch_embedding(app_id, vendor, model_config, text, is_dry_run=False, retry 
             raise Exception(code)
         if retry > 0:
             time.sleep(sleep)
-            return fetch_embedding(app_id, vendor, model_config, text, is_dry_run, retry-1, sleep * sleep_multi, sleep_multi)
+            return fetch_embedding(app_id, vendor, model_config, text, is_dry_run, retry-1, sleep * sleep_multi, sleep_multi, source=source)
         raise e
 
 def process_block(config, block, tags = {}):

@@ -35,3 +35,7 @@
 - 通知回执不明时不会自动重发。按日志中的 APP、序号、会话核对 IM 历史，确认后在 Connector 运维环境调用 `lanying_intake_loops.reconcile_delivery(app, seq, sid, verified_mid=消息ID)`。只有确认未送达才传整数 0，重发前会再次检查订阅及文件版本。通知已送达但任务入队失败时，传已核实的消息 ID，沿用原运行 ID 恢复尚未被领取的任务。
 - 标题两端同时改动时保留双方版本。先暂停相关写作计划，核对 Console 和 Git 内容，将 Git 中各日期文件的标题及顺序调整到与当前 Console 一致，重新同步，再从一端补入需要的改动并复核后恢复计划。清空标题时保留空文件。
 - 停用前先暂停受影响的写作计划和新任务，核对在途任务与已同步选题。关闭对应的数据源、会话文件收录或知识库通知。停用不会清空原写作计划、撤销已产生的用量、删除 Git 历史或撤销协作者权限。
+
+## 后台任务用量
+
+- 在 `message_quota_usage_log.extra_metadata` 查 `$.background`。其中 `kind` 区分 writing、agent、checklist、index，另按可用信息记录 `task_id`、`run_id`、`trigger` 和 `source`。向量建库包括人工上传后在后台处理的文件。普通聊天不加此标记。沿用原流水的模型、Token 和点数，平台与自有密钥可按 `api_key_type` 区分。没有进入 Connector 计费的外部调用不在此统计内。

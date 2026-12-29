@@ -370,7 +370,8 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         agent = {'vendor': 'shared', 'model': 'base'}
         pinned = {'vendor': 'custom', 'model': 'writer'}
         snapshot = {'chatbot_id': 'bot', 'loop_model': pinned}
-        run = {'status': 'running', 'user_id': '100', 'material_input_snapshot': json.dumps(snapshot)}
+        run = {'status': 'running', 'user_id': '100', 'material_input_snapshot': json.dumps(snapshot),
+               'task_id': '215', 'task_run_id': 'run'}
         grow = types.SimpleNamespace(get_task_run=mock.Mock(return_value=run))
         config = {'from_user_id': '100', 'to_user_id': '200',
                   'chatbot': {'name': 'Agent', 'user_id': '200', 'chatbot_id': 'bot', 'preset': agent}}
@@ -396,11 +397,19 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 self.assertEqual('custom', handle.call_args.args[2])
                 self.assertEqual(pinned, handle.call_args.args[4])
                 self.assertEqual('base', agent['model'])
+                self.assertEqual(config['_background_usage']['task_id'], '215')
             with self.assertRaises(materials.MaterialError):
                 m.handle_chat_message_try(config, {**msg, 'from': {'uid': 'other'}}, 1)
             node = dict(config, openclaw_node_info={'node_id': 'bound-after-creation'})
             self.assertEqual('model_not_support', m.handle_chat_message_try(node, msg, 1)['code'])
             self.assertEqual(2, handle.call_count)
+            image = dict(msg, ext={'seenical_usage_run_id': 'run'})
+            config.pop('_background_usage')
+            self.assertEqual('ok', m.handle_chat_message_try(config, image, 1))
+            lookup.assert_called_with('app', 'shared', 'base')
+            self.assertEqual(config.pop('_background_usage')['run_id'], 'run')
+            self.assertEqual('ok', m.handle_chat_message_try(config, {**image, 'from': {'uid': 'other'}}, 1))
+            self.assertNotIn('_background_usage', config)
             run['material_input_snapshot'] = json.dumps({'chatbot_id': 'bot'})
             self.assertEqual('ok', m.handle_chat_message_try(node, msg, 1))
             for ext in (msg['ext'], {'loop_model': pinned}):

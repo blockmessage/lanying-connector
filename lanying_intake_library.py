@@ -7,6 +7,7 @@ import secrets
 import time
 
 import lanying_redis
+import lanying_background_usage as monitor
 
 
 PRODUCTS = 'seenical:intake:products'
@@ -338,6 +339,7 @@ def ready(app, uid, doc_id, filename, filename_on_disk, *, replacement=None):
         seq = db.incr('seenical:ready_seq:' + str(app))
         change = dict(app_id=str(app), embedding_uuid=str(uid), doc_id=str(doc_id),
                       filename=filename, file_revision=revision, ready_seq=seq,
+                      usage_source=monitor.channel(old),
                       change_type='file_added' if revision == 1 else 'file_updated',
                       notification_im_user_id=info.get('notification_im_user_id'),
                       created_at=time.time())

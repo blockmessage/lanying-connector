@@ -1812,6 +1812,7 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
             'chatbot_id', 'loop_model', 'prompt', 'article_prompt', 'article_language', 'keywords',
             'file_list', 'word_count_min', 'word_count_max', 'image_count', 'article_count',
             'embedding_condition', 'reference_document_ids', 'title_reuse'] if key in task_info}
+        material_snapshot['usage_trigger'] = 'interval' if scheduled else 'manual'
         if writing_change:
             article_count = 1
             material_snapshot.update(writing_change=writing_change, keywords='', file_list=[],
@@ -4618,6 +4619,7 @@ def do_run_task_article(app_id, task_run, task, article_id, chatbot_user_id,
             }
         else:
             image_prompt_ext = {
+                'seenical_usage_run_id': task_run_id,
                 'ai': {
                     "history_msg_size_max": 4096
                 }

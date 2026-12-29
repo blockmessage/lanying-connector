@@ -262,7 +262,8 @@ class MaterialArchiveTest(unittest.TestCase):
         nodes = [n for n in ast.parse(source.read_text()).body
                  if isinstance(n, ast.FunctionDef) and n.name == 'insert_embeddings']
         redis = mock.Mock()
-        namespace = {'json': json, 'logging': logging,
+        import lanying_background_usage as monitor
+        namespace = {'json': json, 'logging': logging, 'monitor': monitor,
                      'lanying_vendor': types.SimpleNamespace(get_embedding_model_config=lambda *args: {'model': 'ada'}),
                      'get_max_token_count': lambda config: 1000, 'num_of_tokens': len,
                      'get_doc': lambda *args: {'tags': {}}, 'generate_block_id': lambda *args: 'block',
@@ -274,14 +275,15 @@ class MaterialArchiveTest(unittest.TestCase):
                      'update_doc_field': mock.Mock(), 'update_progress': mock.Mock(),
                      'get_embedding_doc_info_key': lambda *args: 'doc-key'}
         exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), namespace)
-        config = {'tags': [], '_seenical_source_filename': '资料/a.txt'}
+        config = {'tags': [], '_seenical_source_filename': '资料/a.txt', 'embedding_name': m.INTERNAL_NAME}
         namespace['insert_embeddings'](config, 'a', '1', 'a.txt', 'doc', [(4, 'fact', {})], redis)
         stored = redis.hmset.call_args.args[1]
         self.assertEqual(stored['text'], '[来源文件："资料/a.txt"]\nfact')
         self.assertEqual(stored['num_of_tokens'], len(stored['text']))
-        namespace['fetch_embedding'].assert_called_once_with('a', 'openai', {'model': 'ada'}, stored['text'], False)
+        namespace['fetch_embedding'].assert_called_once_with('a', 'openai', {'model': 'ada'}, stored['text'], False, source='session')
         namespace['insert_embeddings']({'tags': []}, 'a', '1', 'a.txt', 'doc', [(4, 'fact', {})], redis)
         self.assertEqual(redis.hmset.call_args.args[1]['text'], 'fact')
+        self.assertEqual(namespace['fetch_embedding'].call_args.kwargs['source'], 'library')
 
 
 if __name__ == '__main__':
