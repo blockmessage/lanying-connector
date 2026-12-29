@@ -634,7 +634,7 @@ def get_user_file_upload_url(app_id, user_id, file_type, to_type, to_id):
                                     headers={'app_id': app_id, 'access-token': adminToken, 'user_id': str(user_id)},
                                     params=params, timeout=(3, 10))
         result = response.json()
-        logging.info(f"get_user_file_upload_url, app_id={app_id} user_id={user_id}, params={params}, result:{result}")
+        logging.info(f"get_user_file_upload_url, app_id={app_id} user_id={user_id}, params={params}, code:{result.get('code')}")
         return result
 
 def download_url(config, app_id, user_id, url, filename, extra = {}):
@@ -691,7 +691,7 @@ def upload_chat_file(app_id, user_id, file_suffix, file_content_type, file_type,
         with open(filename, 'rb') as upload_file:
             files = {'file': (f'file.{file_suffix}', upload_file, file_content_type)}
             response = requests.post(upload_url, headers={}, files=files, data=data, timeout=(3, 60))
-        logging.info(f"upload to oss result | app_id:{app_id}, user_id:{user_id}, response.status_code:{response.status_code}, response_text:{response.text}")
+        logging.info(f"upload to oss result | app_id:{app_id}, user_id:{user_id}, response.status_code:{response.status_code}")
         if response.status_code == 200:
             return {'result': 'ok', 'url': download_url}
         else:

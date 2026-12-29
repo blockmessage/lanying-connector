@@ -1,7 +1,9 @@
 """Test-product only: translate verified IM deliveries and session originals into LOOP inputs."""
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 
 import lanying_agent_tools_storage as storage
@@ -354,3 +356,56 @@ def on_message(msg):
             logging.warning('Message rule unavailable app=%s session=%s type=%s',
                             app, session['seenical_session_id'], type(error).__name__)
     return matched
+
+
+def brief_target(app, src, delivery):
+    from lanying_intake_loops import group
+    if not library.collaboration(app):
+        raise ValueError('brief_disabled')
+    dst = next((s for s in groups(app) if s['seenical_session_id'] == delivery['session_id']
+                and s['chatbot_id'] == delivery['recipient_chatbot_id']), None)
+    if not dst or src['chatbot_id'] == dst['chatbot_id']:
+        raise ValueError('invalid_brief_target')
+    group(app, dst)
+    members(app, dst, [src['agent_user_id']])
+    return dst
+
+
+def validate_targets(app, data, current, config):
+    from lanying_intake_loops import bound, group
+    import lanying_chatbot
+    delivery = config['delivery']
+    if delivery.get('format') == 'file':
+        agent_id = str(current['chatbot_id'] if current else data['chatbot_id'])
+        agent = lanying_chatbot.get_chatbot(app, agent_id)
+        if not agent:
+            raise ValueError('agent_unavailable')
+        brief_target(app, dict(chatbot_id=agent_id, agent_user_id=str(agent['user_id'])), delivery)
+    if not delivery.get('mention_uids') and not any(
+            s.startswith('member:') for r in rules(config['trigger']) for s in sources(r)):
+        return
+    if current:
+        src = bound(app, current)
+    else:
+        source_id = data.get('source_session_id') if delivery.get('format') == 'file' else delivery['session_id']
+        src = next((s for s in groups(app) if s['seenical_session_id'] == source_id
+                    and s['chatbot_id'] == str(data['chatbot_id']) and not s.get('task_id')), None)
+        group(app, src)
+    if delivery.get('mention_uids'):
+        if src['seenical_session_id'] != delivery['session_id']:
+            raise ValueError('invalid_destination')
+        members(app, src, delivery['mention_uids'])
+    check_members(app, src, config['trigger'])
+
+
+def upload_brief(app, sender, dst, content):
+    raw = content.encode('utf-8')
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, 'brief.md')
+        with open(path, 'wb') as f:
+            f.write(raw)
+        result = im.upload_chat_file(app, int(sender), 'md', 'text/markdown', 100, 2,
+                                     int(dst['conversation_id']), path)
+    if result.get('result') != 'ok':
+        raise ValueError('upload_failed')
+    return dict(url=result['url'], dName='brief.md', fLen=len(raw))

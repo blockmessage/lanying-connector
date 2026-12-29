@@ -73,6 +73,12 @@ def destination(app, plan, change=None):
         sessions.check_members(app, src, plan['task_config']['trigger'])
     elif plan['task_config']['trigger']['kind'] == 'event':
         library_rules(plan['task_config']['trigger'])
+    if delivery.get('format') == 'file':
+        dst = sessions.brief_target(app, src, delivery)
+    elif delivery.get('mention_uids'):
+        if not library.collaboration(app):
+            raise ValueError('mentions_disabled')
+        sessions.members(app, src, delivery['mention_uids'])
     if delivery.get('target_task_id'):
         target = grow.get_task(app, str(delivery['target_task_id']))
         if not target or target.get('task_kind') == 'agent_task' or target['chatbot_id'] != plan['chatbot_id']:
@@ -208,8 +214,19 @@ def validate(config, app=None):
     if not isinstance(config, dict) or set(config) - {'delivery', 'trigger', 'allowed_actions', 'input'}:
         raise ValueError('unsupported_task_config')
     delivery, trigger = config['delivery'], config['trigger']
+    extra = set()
+    if library.collaboration(app):
+        if delivery.get('format') == 'file':
+            if not delivery.get('recipient_chatbot_id') or delivery.get('target_task_id'):
+                raise ValueError('invalid_brief')
+            extra = {'format', 'recipient_chatbot_id'}
+        elif 'mention_uids' in delivery:
+            ids = delivery['mention_uids']
+            if not isinstance(ids, list) or not ids or delivery.get('target_task_id'):
+                raise ValueError('invalid_mentions')
+            extra = {'mention_uids'}
     if (delivery['mode'] != 'notify' or not delivery['session_id']
-            or set(delivery) - {'mode', 'session_id', 'target_task_id'}
+            or set(delivery) - {'mode', 'session_id', 'target_task_id'} - extra
             or config.get('allowed_actions', []) != (['append_loop_titles'] if delivery.get('target_task_id') else [])):
         raise ValueError('unsupported_delivery')
     if trigger['kind'] == 'event':
@@ -224,6 +241,8 @@ def validate(config, app=None):
 def save(app, data, current=None):
     config = data.get('task_config', (current or {}).get('task_config'))
     validate(config, app)
+    if library.collaboration(app) and 'task_config' in data:
+        sessions.validate_targets(app, data, current, config)
     prompt = data['task_prompt']
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20000:
         raise ValueError('invalid_task_prompt')
@@ -595,13 +614,28 @@ def verify_delivery(app, plan, dst, change):
 def deliver(app, plan, dst, change, key, content, ext):
     db = lanying_redis.get_redis_connection()
     config = lanying_config.get_lanying_connector(app)
+    delivery = plan['task_config']['delivery']
+    extra = {'ext': ext}
+    sender = dst['agent_user_id']
+    if delivery.get('format') == 'file':
+        sender = bound(app, plan)['agent_user_id']
+        verify_delivery(app, plan, dst, change)
+        extra['attachment'] = sessions.upload_brief(app, sender, dst, content)
+    elif delivery.get('mention_uids'):
+        extra['msg_config'] = dict(mentionList=list(map(int, delivery['mention_uids'])), mentionAll=False)
     access, _ = verify_delivery(app, plan, dst, change)
     with (locked_grant(*access) if access else nullcontext(True)) as allowed:
         if not allowed:
             raise ValueError('subscription_removed')
         verify_revision(app, plan)
-        db.hset(key, 'delivery_status', 'sending')
-        mid = send(config, app, dst, dst['agent_user_id'], content, ext)
+        if 'attachment' in extra or 'msg_config' in extra:
+            db.hset(key, mapping={'delivery_status': 'sending', 'delivery_config': json.dumps(delivery)})
+            file = 'attachment' in extra
+            mid = im.send_intake_message(config, app, int(sender),
+                int(dst['conversation_id']), 2, 4 if file else 0, 'brief.md' if file else content, extra)
+        else:
+            db.hset(key, 'delivery_status', 'sending')
+            mid = send(config, app, dst, dst['agent_user_id'], content, ext)
     db.hset(key, mapping={'delivery_status': 'sent', 'message_id': mid, 'status': 'finish'})
     db.hdel(key, 'agent_input')
 
@@ -660,7 +694,8 @@ def execute(app, run_id, body, change):
             db.hset(key, 'files', json.dumps([{k: change[k] for k in
                 ('embedding_uuid', 'doc_id', 'file_revision', 'filename', 'change_type',
                  'version', 'message_id', 'session_id') if k in change}]))
-        out = grow.request_to_ai(app, int(run['user_id']), int(dst['agent_user_id']), prompt,
+        agent = bound(app, plan) if plan['task_config']['delivery'].get('format') == 'file' else dst
+        out = grow.request_to_ai(app, int(run['user_id']), int(agent['agent_user_id']), prompt,
             {'seenical_task_run_id': run_id, 'ai': {'reset_prompt': True, 'max_tokens': 4096}})
         if out['result'] != 'ok':
             if not out.get('http_request_fail'):

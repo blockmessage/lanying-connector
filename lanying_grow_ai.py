@@ -4848,7 +4848,8 @@ def get_task_run_list(app_id, task_id):
                     and str(task['revision']) == task_run_info.get('task_revision'))
                 if task_run_info.get('effective_model'):
                     task_run_info['effective_model'] = json.loads(task_run_info['effective_model'])
-                task_run_info['delivery'] = {'session_id': task_run_info.get('delivery_session_id', ''),
+                task_run_info['delivery'] = {**json.loads(task_run_info.pop('delivery_config', '{}')),
+                                             'session_id': task_run_info.get('delivery_session_id', ''),
                                              'message_id': task_run_info.get('message_id', '')}
                 for private in ('material_input_snapshot', 'proposal', 'decision', 'user_id', 'agent_input'):
                     task_run_info.pop(private, None)

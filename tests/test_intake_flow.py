@@ -1891,6 +1891,24 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 loops.sessions.validate_collection('app', self.src, dict(config, collectImFileSenderIds=[uid]))
 
+    def test_collaboration_replay_mention_and_revocation(self):
+        queued, send, model = self.collaboration('member:55', mention_uids=['77'])
+        im = self.stub('lanying_im_api.send_intake_message', '321')
+        self.assertFalse(loops.sessions.on_message(dict(self.msg, appId='other')))
+        self.assertFalse(loops.sessions.on_message(dict(self.msg, ext={'ai': {'role':'ai'}})))
+        for _ in range(2):
+            self.assertTrue(loops.sessions.on_message(self.msg))
+        queued.assert_called_once()
+        for _ in range(2):
+            loops.execute(*queued.call_args.args)
+        model.assert_called_once()
+        self.assertEqual(im.call_args.args[-1]['msg_config'], {'mentionList':[77], 'mentionAll':False})
+        im.assert_called_once()
+        self.assertTrue(loops.sessions.on_message(dict(self.msg, msgId=222)))
+        self.roster.side_effect = lambda *args: []
+        loops.execute(*queued.call_args.args)
+        model.assert_called_once()
+
     def test_console_message_context_and_original_time(self):
         queued, _, _ = self.collaboration('admin')
         msg = dict(self.msg, config='{"mentionList":[66]}')
@@ -1989,6 +2007,33 @@ class Flow(unittest.TestCase):
         queued.assert_called_once()
         self.assertEqual(queued.call_args.args[3]['ready_seq'],'material:v2')
 
+    def test_member_rule_brief_creation_checks_source_room(self):
+        self.collaboration('member:55',format='file',session_id='other',recipient_chatbot_id='other')
+        self.stub('lanying_chatbot.get_chatbot', {'user_id':'66'})
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings',
+                  [dict(self.src, task_id=''),self.dst])
+        config = grow.get_task('app',self.tid)['task_config']
+        req = dict(chatbot_id='bot',source_session_id='triage',task_kind='agent_task',name='Review',
+                   task_prompt='Summarize',task_config=config)
+        with self.assertRaises(ValueError):
+            loops.api('create','app',dict(req,source_session_id='other'))
+        self.assertTrue(loops.api('create','app',req)['task_id'])
+        self.roster.assert_any_call('app','88',['55'])
+        self.roster.assert_any_call('app','99',['66'])
+
+    def test_collaboration_brief_sender_and_delivery(self):
+        queued, _, model = self.collaboration('current', format='file', session_id='other', recipient_chatbot_id='other')
+        im = self.stub('lanying_im_api.send_intake_message', '1000')
+        upload = self.stub('lanying_im_api.upload_chat_file', dict(result='ok', url='signed-file'))
+        loops.sessions.on_message(self.msg)
+        loops.execute(*queued.call_args.args)
+        self.assertEqual(model.call_args.args[2], 66)
+        self.assertEqual(upload.call_args.args[1:7], (66,'md','text/markdown',100,2,99))
+        self.assertEqual(im.call_args.args[2:6], (66,99,2,4))
+        self.assertEqual(im.call_args.args[-1]['attachment']['url'], 'signed-file')
+        self.assertNotIn('seenical', im.call_args.args[-1]['ext'])
+        self.assertEqual(grow.get_task_run('app', queued.call_args.args[1])['delivery_status'],'sent')
+
     def test_collaboration_material_version_and_scope(self):
         queued, _, model = self.collaboration()
         doc = dict(doc_id='d1',index_doc_id='',filename='brief.md',message_id='444',object_name='obj')
@@ -2029,6 +2074,15 @@ class Flow(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['writing_change']['session_id'],'writer')
         self.assertEqual(self.db.hget(key,'keywords'),b'existing')
 
+    def test_collaboration_brief_cannot_start_another_brief(self):
+        queued, _, _ = self.collaboration('materials', format='file', session_id='other', recipient_chatbot_id='other')
+        self.stub('lanying_seenical_materials.reference_ids', ['d'])
+        self.stub('lanying_seenical_materials.stored_document_metadata',
+                  dict(doc_id='d',filename='brief.md',message_id='100'))
+        loops.sessions.remember_upload('app','d','triage',dict(self.msg,ext={'ai':{'role':'ai'}}))
+        loops.sessions.material_ready('app','d','file_added')
+        queued.assert_not_called()
+
     def test_collaboration_old_files_and_other_rooms_are_not_triggers(self):
         queued, _, _ = self.collaboration()
         self.stub('lanying_seenical_materials.stored_document_metadata',
@@ -2038,6 +2092,40 @@ class Flow(unittest.TestCase):
         loops.sessions.remember_upload('app','d','other')
         loops.sessions.material_ready('app','d','file_added')
         queued.assert_not_called()
+
+    def test_collaboration_revoked_before_brief_send(self):
+        queued, _, model = self.collaboration('current', format='file', session_id='other', recipient_chatbot_id='other')
+        send = self.stub('lanying_im_api.send_intake_message')
+        def upload(*args):
+            self.roster.side_effect = lambda *args: []
+            return {'result':'ok','url':'signed-file'}
+        self.stub('lanying_im_api.upload_chat_file').side_effect = upload
+        loops.sessions.on_message(self.msg)
+        loops.execute(*queued.call_args.args)
+        model.assert_called_once()
+        send.assert_not_called()
+        run = grow.get_task_run('app', queued.call_args.args[1])
+        self.assertEqual(run['status'],'error')
+        self.assertTrue(run['proposal'])
+
+    def test_collaboration_single_test_app_gate(self):
+        from flask import Flask
+        from services import grow_ai_service as service
+        server = Flask(__name__)
+        self.stub('services.grow_ai_service.check_access_token_valid', True)
+        self.stub('lanying_grow_ai.get_task_list').side_effect = lambda app: dict(result='ok', data={})
+        def features(app):
+            with server.test_request_context(json=dict(app_id=app)):
+                return service.get_task_list().get_json()['data'].get('capabilities', {})
+        with patch.dict(os.environ, SEENICAL_INTAKE_APPS='app,other', SEENICAL_COLLAB_TEST_APP='app'):
+            self.assertEqual(features('app')['session_collection'], 1)
+            self.assertEqual(features('app')['task_delivery_mentions'], 1)
+            self.assertEqual(features('app')['writing_library_only'], 0)
+            self.assertEqual(features('other')['writing_library_only'], 1)
+            self.assertNotIn('session_collection',features('other'))
+            self.assertEqual(features('none'), {})
+        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app,other'):
+            self.assertNotIn('session_collection',features('app'))
 
     def test_collaboration_group_mention_link_and_pause(self):
         queued, _, _ = self.collaboration('member:55')
