@@ -41,6 +41,12 @@ def validate(app, data):
     if not enabled(app):
         raise ValueError('knowledge_intake_disabled')
     for option in ('im_collection', 'notification_account'):
+        if option == 'im_collection' and isinstance(data.get(option), dict) and 'enabled' in data[option]:
+            if (not collaboration(app) or set(data[option]) != {'enabled'}
+                    or type(data[option]['enabled']) is not bool
+                    or set(data) - {'app_id', 'embedding_uuid', 'embedding_name', option}):
+                raise ValueError('invalid_collection_setting')
+            continue
         if option in data and data[option] != {'ensure_user': True}:
             raise ValueError('invalid_account_request')
     if type(data.get('vector_enabled', True)) is not bool:
@@ -97,10 +103,19 @@ def ensure_account(app, uid, field):
             pipe.execute()
 
 
+def collecting(info):
+    return str(info.get('collection_enabled', 1)) != '0'
+
+
 def configure(app, uid, data):
     import lanying_embedding as emb
     validate(app, data)
     info = library(app, uid)
+    if 'enabled' in data.get('im_collection', {}):
+        if not info.get('collection_im_user_id'):
+            raise ValueError('unknown_collection_account')
+        emb.update_embedding_uuid_info(uid, 'collection_enabled', int(data['im_collection']['enabled']))
+        return
     if 'vector_enabled' in data:
         emb.update_embedding_uuid_info(uid, 'vector_enabled', int(data['vector_enabled']))
     for option, field in [('im_collection', 'collection_im_user_id'),
@@ -111,6 +126,8 @@ def configure(app, uid, data):
         import lanying_intake_wechat as wx
         change = data['source_change']
         if change['op'] == 'sync' and str(change['source_id']).startswith('wx-'):
+            if not collecting(info):
+                raise ValueError('collection_paused')
             wx.request_sync(app, uid, change)
         else:
             import lanying_intake_feeds as feeds
@@ -120,6 +137,15 @@ def configure(app, uid, data):
 def describe(app, rows):
     if not enabled(app):
         return {}
+    capabilities = dict(knowledge_files=1, im_collection=1, wechat_source_sync=1,
+                        session_notifications=1, rss_source=1, github_source=1, website_source=1)
+    inboxes = {}
+    if collaboration(app):
+        import lanying_wechat_chatbot as wx
+        capabilities['collection_control'] = 1
+        for source in wx.list_wechat_chatbots(app):
+            if source.get('bind_type') == 'im_user' and source.get('im_user_id'):
+                inboxes.setdefault(source['im_user_id'], []).append(source)
     for row in rows:
         if row.get('type', 'text') != 'text':
             continue
@@ -131,8 +157,29 @@ def describe(app, rows):
             row['notification_im_user_id'] = info['notification_im_user_id']
         if info.get('collection_im_user_id'):
             row['im_collection'] = {'im_user_id': info['collection_im_user_id']}
-    return {'capabilities': dict(knowledge_files=1, im_collection=1, wechat_source_sync=1,
-                                 session_notifications=1, rss_source=1, github_source=1, website_source=1)}
+            if capabilities.get('collection_control'):
+                from lanying_intake_feeds import key
+                uid = info['collection_im_user_id']
+                enabled_now = collecting(info)
+                row['im_collection']['enabled'] = enabled_now
+                feeds = [s for s in row['subscriptions'] if s['kind'] != 'website']
+                chats = inboxes.get(uid, [])
+                prefix = key(app, row['embedding_uuid'])
+                stack = lanying_redis.get_redis_stack_connection()
+                if (os.getenv('SEENICAL_INBOX_WEB_APP') == str(app)
+                        and uid != info.get('notification_im_user_id')
+                        and stack.hget('seenical:im-owners:' + str(app), uid) ==
+                            (str(row['embedding_uuid']) + ':collection_im_user_id').encode()):
+                    row['im_collection']['web_login'] = True
+                db = lanying_redis.get_redis_connection()
+                pending = sum(stack.hlen(prefix + ':' + s['source_id'] + ':pending') for s in feeds)
+                pending += sum(db.hlen('seenical:inbox:' + s['source_id']) for s in chats)
+                sources = feeds + chats
+                latest = max(sources, key=lambda s: s.get('last_archived_at') or 0, default={})
+                row['collection_status'] = dict(state='active' if enabled_now else 'paused', pending_count=pending,
+                    last_received_at=max((s.get('last_received_at') or 0 for s in sources), default=0) or None,
+                    last_archived_at=latest.get('last_archived_at'), last_batch_id=latest.get('last_batch_id'))
+    return {'capabilities': capabilities}
 
 
 def grants_for(app, group, ids, previous):

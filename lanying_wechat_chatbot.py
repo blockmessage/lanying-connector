@@ -443,7 +443,7 @@ def list_wechat_chatbots(app_id, include_chats=False):
                                archive_chats=json.loads(info.get('archive_chats', '"all"')),
                                unsupported_count=int(info.get('unsupported_count', 0)))
                 for field in ('im_user_id', 'merge_period', 'sync_status', 'last_checked_at',
-                              'last_archived_at', 'last_error', 'deduct_failed'):
+                              'last_archived_at', 'last_received_at', 'last_batch_id', 'last_error', 'deduct_failed'):
                     if field in info:
                         value = info[field]
                         dto[field] = int(value) if field.endswith('_at') and value.isdigit() else value

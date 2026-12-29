@@ -1422,6 +1422,54 @@ class Flow(unittest.TestCase):
         self.assertEqual(plan['revision'], 3)
         self.assertTrue(json.loads(plan['git_pool'])['custom_order'])
 
+    def test_pause_keeps_delivery_and_does_not_replay_paused_receipts(self):
+        import lanying_intake_feeds as feeds
+        def toggle(state):
+            lib.configure('app','11',dict(im_collection=dict(enabled=state)))
+        with self.assertRaises(ValueError):
+            toggle(False)
+        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'):
+            bid = self.bind_wechat(im_user_id='33', auto_archive=True)
+            inbox = 'seenical:inbox:' + wx.archive.source_id('app', bid)
+            def message(i, submit=None):
+                wx.receive('wc',dict(wId='wid',fromUser='sender',msgId=str(i)),
+                           dict(content_type='TEXT',content='msg',type='CHAT'),submit)
+            message(1)
+            toggle(False)
+            lib.configure('app','11',dict(im_collection=dict(ensure_user=True)))
+            delayed = []
+            message(2,lambda *args: delayed.append(args))
+            status = dict(embedding_uuid='11')
+            lib.describe('app',[status])
+            self.assertFalse(status['im_collection']['enabled'])
+            self.assertEqual(status['collection_status']['pending_count'],1)
+            self.assertTrue(status['collection_status']['last_received_at'])
+            self.assertNotIn('web_login', status['im_collection'])
+            with patch.dict(os.environ, SEENICAL_INBOX_WEB_APP='app'):
+                self.db.hset('seenical:im-owners:app', '33', '12:collection_im_user_id')
+                lib.describe('app', [status])
+                self.assertNotIn('web_login', status['im_collection'])
+                self.db.hset('seenical:im-owners:app', '33', '11:collection_im_user_id')
+                lib.describe('app', [status])
+                self.assertTrue(status['im_collection']['web_login'])
+            self.stub('lanying_feed_reader.rss',[('rss',dict(ref='r',published=1,text='news'))])
+            feeds.collect('app','11',dict(source_id='s',merge_period='batch',kind='rss',_since={'rss':0}),
+                          self.db,'prefix',2)
+            self.assertTrue(self.db.hexists('prefix:receipts','r'))
+            self.assertFalse(self.db.exists('prefix:pending'))
+            store = self.stub('lanying_intake_wechat.store',True)
+            with patch('time.time',return_value=time.time()+172800):
+                wx.flush('app')
+                store.assert_not_called()
+            toggle(True)
+            fn,*args = delayed[0]
+            fn(*args)
+            message(2)
+            self.assertEqual(self.db.hlen(inbox),1)
+            message(3)
+            self.assertEqual(self.db.hlen(inbox),2)
+            self.assertEqual(self.im_forward.call_count,4)
+
     def test_feed_settings_and_delivery(self):
         import lanying_intake_feeds as feeds
         self.stub('lanying_feed_reader.canonical').side_effect = lambda url: url

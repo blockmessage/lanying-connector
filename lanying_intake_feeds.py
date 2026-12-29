@@ -226,9 +226,12 @@ def collect(app, uid, source, db, prefix, now):
             sender = get_or_register_user(app, sid)
             config = lanying_config.get_lanying_connector(app)
             require(sender and config)
-        receiver = intake.library(app, uid)['collection_im_user_id']
+        info = intake.library(app, uid)
+        receiver = info['collection_im_user_id']
         extra = {'ext': dict(source_id=sid, ref=ref, batch=batch)}
         pending = dict(text=item['text'], start=start, end=end, period=period, batch=batch, receiver=receiver)
+        if not intake.collecting(info):
+            pending['skip_archive'] = True
         # Keep an uncertain receipt separate. Never resend or archive it without a verified IM ID.
         db.hset(prefix + ':sending', ref, json.dumps(pending))
         try:
@@ -240,6 +243,7 @@ def collect(app, uid, source, db, prefix, now):
             logging.warning('Feed receipt unknown app=%s source=%s ref=%s', app, sid, ref)
             raise
         record_receipt(db, prefix, ref, mid)
+        source['last_received_at'] = now
     source['_baseline'] = True
 
 
@@ -248,7 +252,8 @@ def record_receipt(db, prefix, ref, mid):
     with db.pipeline() as pipe:
         pipe.hset(prefix + ':receipts', ref, json.dumps(dict(mid=mid, batch=pending['batch'],
                                                             receiver=pending['receiver'])))
-        pipe.hset(prefix + ':pending', ref, json.dumps(pending))
+        if not pending.get('skip_archive'):
+            pipe.hset(prefix + ':pending', ref, json.dumps(pending))
         pipe.hdel(prefix + ':sending', ref)
         pipe.execute()
 
@@ -266,6 +271,7 @@ def reconcile_receipt(app, uid, sid, ref, *, verified_mid):
         require(intake.library(app, uid)['collection_im_user_id'] == pending['receiver'])
         if verified_mid:
             record_receipt(db, prefix, ref, str(verified_mid))
+            source['last_received_at'] = int(time.time())
             source['_flush_at'] = pending['end']
             db.hset(name, sid, json.dumps(source))
         else:
@@ -274,6 +280,9 @@ def reconcile_receipt(app, uid, sid, ref, *, verified_mid):
 
 def archive(app, uid, source, db, prefix, now, manual):
     from lanying_intake_wechat import store
+    if not intake.collecting(intake.library(app, uid)):
+        source['_flush_at'] = now + 60 if db.exists(prefix + ':pending') else None
+        return
     groups = {}
     pending = prefix + ':pending'
     source['_flush_at'] = None
@@ -295,6 +304,7 @@ def archive(app, uid, source, db, prefix, now, manual):
         body = '\n\n---\n\n'.join(items[k]['text'] for k in refs)
         store(app, uid, name, body.encode(), None, manual, summary=summary)
         db.hdel(pending, *refs)
+        source['last_batch_id'] = name[:-3]
         source['last_archived_at'] = int(time.time())
 
 

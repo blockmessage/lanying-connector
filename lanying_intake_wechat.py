@@ -166,7 +166,8 @@ def receive(wc_id, data, parsed, submit=None):
             or data.get('self') or parsed.get('type') not in ('CHAT', 'GROUPCHAT')):
         return True
     uid = row.get('embedding_uuid')
-    if uid and intake.library(app, uid).get('collection_im_user_id') != row['im_user_id']:
+    info = intake.library(app, uid) if uid else {}
+    if uid and info.get('collection_im_user_id') != row['im_user_id']:
         return True
     unsupported = parsed.get('content_type') != 'TEXT'
     msg = archive.receipt(app, bid, data, dict(parsed, content_type='TEXT', content='-') if unsupported else parsed,
@@ -177,6 +178,8 @@ def receive(wc_id, data, parsed, submit=None):
     inbox = 'seenical:inbox:' + msg['source_id']
     chat, ref = msg['conversation'], msg['ref']
     key = wx.get_chatbot_key(app, bid)
+    if not intake.collecting(info):
+        msg['skip_archive'] = True
     pending = json.dumps(dict(message=msg, receiver=row['im_user_id'], library=uid, queued_at=int(time.time())))
 
     def stage(pipe):
@@ -261,10 +264,12 @@ def deliver_receipt(app, row, msg, verified_mid=None):
         pipe.multi()
         if excluded or (current != 'all' and msg['conversation'] not in current):
             pipe.hset(inbox + ':done', ref, 'excluded')
-        elif row.get('embedding_uuid'):
+        elif row.get('embedding_uuid') and not msg.get('skip_archive'):
             pipe.hsetnx(inbox, ref, json.dumps(msg))
         else:
             pipe.hset(inbox + ':done', ref, 1)
+        if not excluded and row.get('embedding_uuid'):
+            pipe.hset(key, 'last_received_at', int(time.time()))
         pipe.hdel(sending, ref)
         if last:
             pipe.hdel(key, 'inbox_issue')
@@ -406,7 +411,8 @@ def flush(app):
                 if not manual and not row.get('archive_refs') and row.get('auto_archive') != '1':
                     continue
                 uid = row['embedding_uuid']
-                if intake.library(app, uid).get('collection_im_user_id') != row['im_user_id']:
+                info = intake.library(app, uid)
+                if not intake.collecting(info) or info.get('collection_im_user_id') != row['im_user_id']:
                     continue
                 groups = defaultdict(list)
                 refs = json.loads(row.get('archive_refs', '[]'))
@@ -439,7 +445,7 @@ def flush(app):
                         pipe.hdel(key, 'sync_request')
                     status = 'pending' if follow_up else 'synced'
                     pipe.hset(key, mapping={'last_checked_at': now, 'sync_status': status,
-                                            **({'last_archived_at': now} if groups else {})})
+                                            **({'last_archived_at': now, 'last_batch_id': name[:-3]} if groups else {})})
                     pipe.execute()
         except Exception as error:
             if str(error) != 'workspace_busy' and db.exists(key):
