@@ -350,7 +350,7 @@ class MaterialReferencesTest(unittest.TestCase):
     def test_partial_manual_retry_keeps_warning_for_previously_generated_articles(self):
         from test_grow_ai_patch import load_grow_ai
         grow = load_grow_ai()
-        state = {'status': 'error', 'article_success_count': '1', 'start_from': 1}
+        state = {'task_id': 'plan', 'status': 'error', 'article_success_count': '1', 'start_from': 1}
         redis = mock.Mock()
         redis.hmset.side_effect = lambda key, fields: state.update(fields)
         self.set_state('pending', '1-1')
@@ -362,6 +362,7 @@ class MaterialReferencesTest(unittest.TestCase):
         with mock.patch.dict('sys.modules', {'lanying_tasks': types.SimpleNamespace(grow_ai_run_task=job)}), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
                 mock.patch.object(grow, 'get_task_run', side_effect=lambda *args: dict(state)), \
+                mock.patch.object(grow, 'get_task', return_value={'task_id': state['task_id']}), \
                 mock.patch.object(grow, 'set_admin_token'):
             result = grow.task_run_retry('a', 'r')
         self.assertEqual(result['result'], 'ok')
