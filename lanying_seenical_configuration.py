@@ -13,6 +13,7 @@ WRITING_PREFERENCES_CONFLICT = 'Writing preferences changed. Reload and try agai
 
 def validate_configuration(value):
     strings = {'name': 255, 'prompt': 20000, 'sessionPrompt': 5000,
+               'defaultLoopId': 64, 'defaultLoopRoom': 128, 'defaultLoopGroup': 32, 'defaultLoopKind': 16,
                'keywords': 50000, 'contentLanguage': 16}
     if not isinstance(value, dict):
         raise ValueError('Invalid conversation configuration fields')
@@ -39,6 +40,33 @@ def validate_configuration(value):
 
 
 COLLECTION = {'collectImFileAdmin', 'collectImFileSenderIds', 'collectImFiles'}
+
+
+DEFAULT_ACTION = {'defaultLoopId', 'defaultLoopRoom', 'defaultLoopGroup', 'defaultLoopKind'}
+
+
+def check_default(app, primary, changes, bindings):
+    from lanying_intake_loops import grow, bound
+    if primary.get('conversation_type') != 'CHAT' or set(changes) != DEFAULT_ACTION:
+        raise ValueError('Invalid default action')
+    if all(value == '' for value in changes.values()):
+        return
+    tid = changes['defaultLoopId']
+    if not isinstance(tid, str) or not tid.isascii() or not tid.isdigit() or len(tid) > 32:
+        raise ValueError('Invalid default action')
+    task = grow.get_task(app, tid)
+    if (not task or task['chatbot_id'] != primary['chatbot_id']
+            or (task.get('task_kind') or 'writing') != changes['defaultLoopKind']
+            or (task.get('schedule') != 'on' and (
+                task.get('cycle_type') in ('cycle', 'event')
+                or ((task.get('task_config') or {}).get('trigger') or {}).get('kind') == 'event'))):
+        raise ValueError('Default action unavailable')
+    room = bound(app, task)
+    if (room['seenical_session_id'] != changes['defaultLoopRoom']
+            or str(room['conversation_id']) != changes['defaultLoopGroup']
+            or str(bindings.get(room['seenical_session_id'], {}).get('task_id')) != tid
+            or str(room['bound_im_user_id']) != str(primary['bound_im_user_id'])):
+        raise ValueError('Default action changed')
 
 
 def locked_configuration(conn, params):
@@ -75,6 +103,12 @@ def handle(app_id, actor, data, save=False):
                     or '_grants' in initial or '_grants' in changes):
                 raise ValueError('Invalid conversation configuration fields')
             import lanying_intake_library as intake
+            if DEFAULT_ACTION.intersection(initial):
+                raise ValueError('Invalid initial default action')
+            if DEFAULT_ACTION.intersection(changes):
+                if create_only or not intake.collaboration(app_id):
+                    raise ValueError('Default action unavailable')
+                check_default(app_id, binding, changes, by_id)
             if COLLECTION.intersection(initial):
                 raise ValueError('Invalid initial collection settings')
             collecting = bool(COLLECTION.intersection(changes))

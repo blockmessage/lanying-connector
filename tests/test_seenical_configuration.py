@@ -82,6 +82,37 @@ class ConfigurationTest(unittest.TestCase):
             saved = configuration.handle('app', self.actor, {})['data']['list'][0]['configuration']
             self.assertEqual(saved, dict(fields, sessionPrompt='不编造事实', prompt='产品介绍', taskPrompt='task'))
 
+    def test_default_action_is_a_verified_group_preference(self):
+        main = dict(seenical_session_id='primary:a', chatbot_id='a', conversation_type='CHAT', bound_im_user_id='123')
+        room = dict(main, seenical_session_id='child', conversation_type='GROUPCHAT', task_id='7', conversation_id='8')
+        self.tools.list_seenical_conversations.side_effect = None
+        self.tools.list_seenical_conversations.return_value = {'result':'ok','data':{'list':[main, room]}}
+        fields = dict(defaultLoopId='7', defaultLoopRoom='child', defaultLoopKind='writing', defaultLoopGroup='8')
+        plan = dict(chatbot_id='a', cycle_type='none')
+        loops = types.SimpleNamespace(grow=types.SimpleNamespace(get_task=lambda app, tid: plan),
+                                      bound=lambda app, task: room)
+        self.assertEqual('error', self.save(value=fields)['result'])
+        with mock.patch.dict('os.environ', SEENICAL_INTAKE_APPS='app', SEENICAL_COLLAB_TEST_APP='app'), \
+                mock.patch.dict('sys.modules', lanying_intake_loops=loops):
+            self.assertEqual('error', self.save('child', fields)['result'])
+            self.assertEqual('error', self.save(value=dict(fields, defaultLoopGroup='9'))['result'])
+            self.assertEqual('ok', self.save(value=fields)['result'])
+            self.save(value={'prompt':'test'})
+            saved = configuration.handle('app',self.actor,{})['data']['list'][0]['configuration']
+            self.assertEqual(saved, dict(fields, prompt='test'))
+            for kind in ('agent_task', 'writing'):
+                choice = dict(fields, defaultLoopKind=kind)
+                plan.update(task_kind=kind, schedule='off', task_config={'trigger': {'kind': 'event'}})
+                self.assertEqual('error', self.save(value=choice)['result'])
+                plan.update(schedule='on')
+                self.assertEqual('ok', self.save(value=choice)['result'])
+                plan.update(schedule='off', task_config={'trigger': {'kind': 'manual'}})
+                self.assertEqual('ok', self.save(value=choice)['result'])
+            plan.update(chatbot_id='other')
+            self.assertEqual('error', self.save(value=fields)['result'])
+            result = self.save(value=dict.fromkeys(fields, ''))
+            self.assertEqual('', result['data']['configuration']['defaultLoopId'])
+
     def test_main_and_child_restore_and_replace(self):
         self.assertEqual('ok', self.save()['result'])
         self.assertEqual('ok', self.save('child')['result'])
