@@ -1413,11 +1413,110 @@ class Flow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reader.canonical(link)
         roots = ['https://example.org/docs/']
+        self.assertTrue(reader.within(roots[0] + 'item', roots))
+        for link in ['https://example.org/docs-old', roots[0]+'%2e%2e/private','https://other.org/docs/']:
+            self.assertFalse(reader.within(link, roots))
         item = dict(id=12, html_url=roots[0], number=2, created_at='2026-12-25T11:00:00Z')
         fetch = self.stub('lanying_feed_reader.read', [item, dict(item, id=13, pull_request={})])
         data = dict(target='org/repo', events=['issue','pull_request'], _since={'issue': 1, 'pull_request': 1})
         self.assertEqual([kind for kind, _ in reader.github(data)], ['issue', 'pull_request'])
         self.assertTrue(fetch.call_args.args[0].startswith('https://api.github.com/repos/org/repo/issues?'))
+
+    def test_feed_website_reuses_document(self):
+        import lanying_intake_feeds as feeds
+        self.stub('lanying_feed_reader.canonical').side_effect = lambda url: url
+        url = 'https://news.example/'
+        req = dict(type='url', url=url, register_source=dict(website_scope='page', enabled=False,
+                   poll_minutes=1440, request_id='site-1'))
+        sid = feeds.register_site('app', '11', req)
+        self.assertEqual(feeds.register_site('app', '11', req), sid)
+        page = dict(url=url, title='News', content='first')
+        fetch = self.stub('lanying_feed_reader.website', [page])
+        put = self.stub('lanying_file_storage.put_object', {'result':'ok'})
+        def ready(trace, app, uid, obj, name, doc):
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(put.call_args.args[1].getvalue())
+                f.flush()
+                lib.ready(app, uid, doc, name, f.name)
+        self.stub('lanying_tasks.process_embedding_file_internal').side_effect = ready
+        replace = self.stub('lanying_tasks.replace_document')
+        feeds.check('app', '11', sid)
+        def check(rid):
+            feeds.configure('app', '11', dict(op='sync', source_id=sid, request_id=rid))
+            feeds.check('app', '11', sid)
+        check('again')
+        self.assertEqual(feeds.subscriptions('app', '11')[0]['status'], 'idle')
+        replace.assert_not_called()
+        page['content'] = 'second'
+        check('changed')
+        replace.assert_called_once()
+        self.assertEqual(replace.call_args.args[3], dict(doc='11-1', revision=1, website_sync=True))
+        fetch.side_effect = ValueError('offline')
+        check('offline')
+        self.assertEqual(feeds.subscriptions('app', '11')[0]['status'], 'failed')
+        self.assertEqual(emb.get_embedding_doc_id_list('11', 0, -1), ['11-1'])
+        put.assert_called_once()
+
+    def test_feed_website_retry_uses_latest_page_and_keeps_manual_edit(self):
+        import lanying_intake_feeds as feeds
+        self.stub('lanying_feed_reader.canonical').side_effect = lambda url: url
+        url = 'https://news.example/'
+        sid = feeds.register_site('app', '11', dict(type='url', url=url, register_source=dict(
+            website_scope='page', enabled=False, poll_minutes=1440, request_id='first')))
+        page = dict(url=url, title='News', content='first')
+        self.stub('lanying_feed_reader.website', [page])
+        put = self.stub('lanying_file_storage.put_object', {'result':'ok'})
+        self.stub('lanying_stripe_entitlements.state', {})
+        self.stub('lanying_embedding.get_app_config_int', 1)
+        self.stub('lanying_embedding.get_embedding_index')
+        self.db.hset(emb.get_embedding_uuid_key('11'), 'vector_enabled', '0')
+        doc = '11-1'
+        def process(trace, app, uid, obj, name, doc_id):
+            if put.call_count == 2:
+                emb.update_doc_field(uid, doc_id, 'status', 'error')
+                return
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(put.call_args.args[1].getvalue())
+                f.flush()
+                lib.ready(app, uid, doc_id, name, f.name)
+            emb.update_doc_field(uid, doc_id, 'status', 'finish')
+        self.stub('lanying_tasks.process_embedding_file_internal').side_effect = process
+        def sync(request):
+            if request:
+                feeds.configure('app', '11', dict(op='sync', source_id=sid, request_id=request))
+            feeds.check('app', '11', sid)
+            return feeds.subscriptions('app', '11')[0]['status']
+        # The object and doc ID were saved, but the worker never claimed the file.
+        with patch.object(emb, 'get_doc', side_effect=TimeoutError):
+            self.assertEqual(sync(None), 'failed')
+        self.assertEqual(emb.get_doc('11', doc)['status'], 'wait')
+        page['content'] = 'second'
+        self.assertEqual(sync('retry-wait'), 'failed')
+        self.assertEqual(put.call_args.args[1].getvalue(), f'# News\n\nsecond\n\n{url}\n'.encode())
+        self.assertEqual(emb.get_doc('11', doc)['status'], 'error')
+        page['content'] = 'new'
+        self.assertEqual(sync('retry'), 'idle')
+        self.assertEqual(put.call_count, 3)
+        self.assertEqual(put.call_args.args[1].getvalue(), f'# News\n\nnew\n\n{url}\n'.encode())
+        self.assertEqual(emb.get_embedding_doc_id_list('11', 0, -1), [doc])
+        self.assertEqual(self.db.hlen(lib.pending('app')), 1)
+        page['content'] = 'updated'
+        upload = self.stub('lanying_file_storage.upload', {'result':'ok'})
+        self.stub('lanying_file_storage.stat_object', {'content_length':len(f'# News\n\nupdated\n\n{url}\n')})
+        self.assertEqual(sync('update'), 'idle')
+        updated = emb.get_doc('11', doc)
+        self.assertEqual(updated['website_sha256'], updated['file_sha256'])
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b'editorial')
+            f.flush()
+            lib.ready('app', '11', doc, 'edited.md', f.name, replacement=dict(revision=2, object_name='edited'))
+        emb.update_doc_field('11', doc, 'status', 'finish')
+        self.assertEqual(sync('unchanged'), 'idle')
+        page['content'] = 'changed again'
+        self.assertEqual(sync('conflict'), 'failed')
+        upload.assert_called_once()
+        self.assertEqual(emb.get_doc('11', doc)['object_name'], 'edited')
+        self.assertEqual(self.db.hlen(lib.pending('app')), 3)
 
     def test_feed_receipt_unknown_does_not_redeliver(self):
         import lanying_intake_feeds as feeds
@@ -1521,3 +1620,21 @@ class Flow(unittest.TestCase):
             feeds.check('app','11',sid)
         store.assert_called_once()
         self.assertEqual(store.call_args.kwargs['summary']['merge_period'],'day')
+
+    def test_feed_crawl_stays_in_scope_and_continues_after_broken_page(self):
+        import lanying_feed_reader as reader
+        root = 'https://news.example/docs/'
+        source = dict(urls=[root], filters=[root], website_scope='site', max_depth=100)
+        def fetch(url, accept, parser, allowed):
+            self.assertFalse(allowed('https://news.example/docs-old/'))
+            self.assertTrue(allowed(url))
+            if url.endswith('broken'):
+                raise ValueError('not found')
+            links = [root+'broken', root+'good', root+'good', 'https://other.example/'] if url == root else []
+            return dict(url=url), links
+        self.stub('lanying_feed_reader.read').side_effect = fetch
+        pages = reader.website(source)
+        self.assertEqual(next(pages)['url'], root)
+        self.assertEqual(next(pages)['url'], root + 'good')
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            next(pages)

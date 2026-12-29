@@ -314,7 +314,7 @@ def request_sync(app, uid, change):
     raise ValueError('wechat_source_unavailable')
 
 
-def store(app, uid, name, raw, row, request, *, summary=None):
+def store(app, uid, name, raw, row, request, *, summary=None, generate_links=False):
     inline = summary is not None
     from lanying_file_storage import put_object
     from lanying_tasks import process_embedding_file
@@ -326,16 +326,23 @@ def store(app, uid, name, raw, row, request, *, summary=None):
         doc = emb.generate_doc_id(uid)
         db.hset(batch, 'doc', doc)
     obj = f'{app}/{uid}/{doc}.md'
-    if not db.hexists(batch, 'stored'):
+    stored = db.hexists(batch, 'stored')
+    if not stored:
         if put_object(obj, io.BytesIO(raw), len(raw))['result'] != 'ok':
             raise ValueError('archive_storage_failed')
         if not summary:
             summary = dict(source_id=row['source_id'], merge_period=row['period'], channel='wechat',
                            conversation_id=row['conversation'], window_start=row['start'], window_end=row['end'])
-        emb.create_doc_info(app, uid, name, obj, doc, len(raw), '.md', 'file', '', info['vendor'], {})
+        url = summary.get('url', '')
+        fields = dict(source_kind='website' if url else 'im', source_summary=json.dumps(summary))
+        if generate_links and emb.is_in_lanying_link_white_list(url):
+            link = emb.generate_lanying_links(app, url)
+            if link['result'] == 'ok':
+                fields['lanying_link'] = link['link']
+        emb.create_doc_info(app, uid, name, obj, doc, len(raw), '.md', 'file', url, info['vendor'], {})
         with db.pipeline() as pipe:
             pipe.hset(emb.get_embedding_doc_info_key(uid, doc),
-                      mapping={'source_kind': 'im', 'source_summary': json.dumps(summary)})
+                      mapping=fields)
             pipe.rpush(emb.get_embedding_doc_list_key(uid), doc)
             pipe.hset(batch, 'stored', 1)
             pipe.execute()
@@ -348,9 +355,14 @@ def store(app, uid, name, raw, row, request, *, summary=None):
         return True
     if record.get('file_revision'):
         return True
-    if record.get('status') == 'error':
-        if not request or request == lanying_redis.redis_hget(db, batch, 'request'):
-            raise ValueError('archive_processing_failed')
+    status = record.get('status')
+    if status == 'error' and (not request or request == lanying_redis.redis_hget(db, batch, 'request')):
+        raise ValueError('archive_processing_failed')
+    # Interrupted before the first revision, possibly before indexing even started.
+    if stored and record.get('source_kind') == 'website' and status in ('wait', 'error'):
+        if put_object(obj, io.BytesIO(raw), len(raw))['result'] != 'ok':
+            raise ValueError('archive_storage_failed')
+    if status == 'error':
         with db.pipeline() as pipe:
             pipe.hset(emb.get_embedding_doc_info_key(uid, doc), mapping={'status': 'wait', 'reason': ''})
             pipe.hdel(batch, 'submitted')

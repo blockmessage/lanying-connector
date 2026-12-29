@@ -303,7 +303,7 @@ def replace_document(trace_id, app, uid, replacement, path, filename, ext, task_
             or lanying_file_storage.stat_object(obj).get('content_length') != os.path.getsize(path)):
         raise ValueError('replacement_upload_failed')
     old = lanying_embedding.get_doc(uid, doc)
-    if not lanying_embedding.get_task(uid, task_id):
+    if task_id is not None and not lanying_embedding.get_task(uid, task_id):
         return
     changed = intake.ready(app, uid, doc, filename, path, replacement=dict(replacement, object_name=obj))
     if changed:
@@ -319,7 +319,8 @@ def replace_document(trace_id, app, uid, replacement, path, filename, ext, task_
             lanying_embedding.update_doc_field(uid, doc, 'status', 'error')
             lanying_embedding.update_doc_field(uid, doc, 'reason', 'indexing_failed')
             logging.warning('Replacement indexing failed app=%s doc=%s', app, doc)
-    lanying_embedding.update_task_field(uid, task_id, 'status', 'add_finish')
+    if task_id is not None:
+        lanying_embedding.update_task_field(uid, task_id, 'status', 'add_finish')
 
 
 def prepare_embedding_file(trace_id, app_id, embedding_name, url, headers, origin_filename,
@@ -723,7 +724,7 @@ def process_embedding_file_internal(trace_id, app_id, embedding_uuid, object_nam
             lanying_embedding.increase_task_field(embedding_uuid, submission_task_id, 'processing_skip_num', 1)
             maybe_task_finish(embedding_uuid, submission_task_id)
         return
-    if not is_regenerate and doc_info.get('source_kind') == 'im':
+    if not is_regenerate and doc_info.get('source_kind') in ('im', 'website'):
         # Queue acknowledgement may be lost. Only one worker may charge and index this document.
         db = lanying_redis.get_redis_stack_connection()
         key = lanying_embedding.get_embedding_doc_info_key(embedding_uuid, doc_id)

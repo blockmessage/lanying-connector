@@ -411,7 +411,7 @@ def get_task_list():
     if enabled(app_id) and result['result'] == 'ok':
         result['data']['capabilities'] = dict(agent_task=1, task_prompt=1, session_notifications=1, title_action=1,
                                               knowledge_files=1, im_collection=1, wechat_source_sync=1, product_git=1,
-                                              rss_source=1, github_source=1)
+                                              rss_source=1, github_source=1, website_source=1)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:

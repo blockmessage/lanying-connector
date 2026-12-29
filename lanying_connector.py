@@ -939,6 +939,17 @@ def add_doc_to_embedding(service):
             resp = app.make_response({'code':400, 'message':'tags must be string dict'})
             return resp
         generate_lanying_links = data.get('generate_lanying_links', False)
+        if 'register_source' in data:
+            from lanying_intake_feeds import register_site
+            try:
+                uid = (lanying_embedding.get_embedding_name_info(app_id, embedding_name) or {}).get('embedding_uuid')
+                sid = register_site(app_id, uid, data)
+            except ValueError:
+                return app.make_response({'code': 400, 'message': 'Check the website settings and refresh the sources.'})
+            receipt = {'source_id': sid}
+            if type == 'url' and data.get('return_task_id') is True:
+                receipt['task_id'] = data['register_source']['request_id']
+            return app.make_response({'code': 200, 'data': receipt})
         replacement = {}
         if 'replace_doc_id' in data or 'expected_file_revision' in data or 'expected_tags' in data:
             import lanying_intake_library as intake

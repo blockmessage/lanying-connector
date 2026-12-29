@@ -391,7 +391,7 @@ class _PageMarkdown(MarkdownConverter):
         return '\n\n' + fence + '\n' + text.rstrip('\n') + '\n' + fence + '\n\n'
 
 
-def _page_text(body, content_type, url, deadline):
+def _page_text(body, content_type, url, deadline, limit=MAX_TEXT_CHARS):
     charset = content_type.get_content_charset()
     if content_type.get_content_type() == 'text/plain':
         try:
@@ -413,7 +413,7 @@ def _page_text(body, content_type, url, deadline):
         root = soup.body or soup
         converter = _PageMarkdown(url, deadline)
         text = converter.convert_soup(root)
-        if len(text.strip()) > MAX_TEXT_CHARS:
+        if len(text.strip()) > limit:
             # Preserve normal document order unless the output would truncate.
             # Only cross plain layout wrappers when identifying global chrome.
             # Semantic/custom containers own their headings and descriptions;
@@ -437,7 +437,7 @@ def _page_text(body, content_type, url, deadline):
     if not text:
         raise WebpageError('empty_page', 'No readable text was found. The page may require login or JavaScript.')
     return {'result': 'ok', 'url': url, 'title': title,
-            'content': text[:MAX_TEXT_CHARS], 'truncated': len(text) > MAX_TEXT_CHARS,
+            'content': text[:limit], 'truncated': len(text) > limit,
             'content_is_untrusted': True}
 
 

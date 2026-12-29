@@ -1,9 +1,12 @@
 """Read public feeds and static pages using the same pinned connections as the webpage tool."""
 import hashlib
 import json
+import posixpath
+import re
+from collections import deque
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from lxml import etree
@@ -119,3 +122,74 @@ def github(source):
                 break
         else:
             raise ValueError('github_page_limit')
+
+
+def within(url, prefixes):
+    target = urlsplit(url)
+    path = posixpath.normpath(unquote(target.path).replace('\\', '/'))
+    for prefix in prefixes:
+        root = urlsplit(prefix)
+        if target.netloc != root.netloc or (root.scheme == 'https' and target.scheme != 'https'):
+            continue
+        base = posixpath.normpath(unquote(root.path)).rstrip('/')
+        if path == base or path.startswith(base + '/'):
+            return True
+    return False
+
+
+def page_content(body, mime, url, deadline):
+    if mime.get_content_type() not in ('text/html', 'application/xhtml+xml', 'text/plain'):
+        return None
+    result = web._page_text(body, mime, url, deadline, limit=web.MAX_RESPONSE_BYTES)
+    if result['truncated']:
+        raise ValueError('page_too_large')
+    links = []
+    if mime.get_content_type() != 'text/plain':
+        for tag in BeautifulSoup(body, 'html.parser').find_all('a', href=True):
+            href = tag['href'].strip()
+            if not href or href.startswith('#'):
+                continue
+            try:
+                link = urljoin(url, href).split('#')[0]
+                if not re.search(r'\.(?:zip|pdf|mp[34]|jpg|png|gif|svg|webp)$', urlsplit(link).path, re.I):
+                    links.append(link)
+            except ValueError:
+                continue
+    return result, links
+
+
+def website(source):
+    roots = source['urls']
+    scope = source['website_scope']
+    prefixes = roots if scope == 'site' else source['filters'] or [
+        urljoin(root, '/') for root in roots]
+    pending = deque((root, 0) for root in roots)
+    visited = set()
+    failed = False
+    while pending:
+        url, depth = pending.popleft()
+        if url in visited:
+            continue
+        if len(visited) >= 500:
+            raise ValueError('website_page_limit')
+        visited.add(url)
+        def allowed(target):
+            return target in roots or (scope != 'page' and within(target, prefixes))
+        try:
+            page = read(url, 'text/html,text/plain', page_content, allowed)
+        except ValueError:
+            # One stale link must not hide later updates or remove any existing page.
+            failed = True
+            continue
+        if not page:
+            failed |= depth == 0
+            continue
+        result, links = page
+        if scope != 'custom' or within(result['url'], prefixes):
+            yield result
+        if depth < source['max_depth']:
+            for link in links:
+                if link not in visited and within(link, prefixes):
+                    pending.append((link, depth + 1))
+    if failed:
+        raise ValueError('website_incomplete')

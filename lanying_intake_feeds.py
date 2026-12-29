@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+import tempfile
 import time
 import uuid
 
@@ -42,28 +43,52 @@ def settings(source, change, now):
     name, enabled = change.get('name'), change.get('enabled')
     poll = change.get('poll_minutes')
     require(isinstance(name, str) and name.strip() and len(name) <= 2048 and type(enabled) is bool and type(poll) is int)
-    require(poll in (30, 60, 360, 1440))
-    period = change.get('merge_period')
-    require(period in ('batch', 'day'))
-    source['merge_period'] = period
-    events = ['rss']
-    if kind == 'github':
-        events = change.get('events')
-        require(isinstance(events, list) and events and
-                all(k in ('release', 'issue', 'pull_request') for k in events))
-        source['events'] = sorted(set(events))
-    else:
-        require(type(change.get('include_summary')) is bool)
-        source['include_summary'] = change['include_summary']
-    previous = {} if enabled and not source.get('enabled') else source.get('_since', {})
-    source['_since'] = {k: previous.get(k, now) for k in events}
-    if not previous:
-        source['_baseline'] = False
+    require(poll in ((60, 360, 1440, 10080) if kind == 'website' else (30, 60, 360, 1440)))
+    if kind != 'website':
+        period = change.get('merge_period')
+        require(period in ('batch', 'day'))
+        source['merge_period'] = period
+        events = ['rss']
+        if kind == 'github':
+            events = change.get('events')
+            require(isinstance(events, list) and events and
+                    all(k in ('release', 'issue', 'pull_request') for k in events))
+            source['events'] = sorted(set(events))
+        else:
+            require(type(change.get('include_summary')) is bool)
+            source['include_summary'] = change['include_summary']
+        previous = {} if enabled and not source.get('enabled') else source.get('_since', {})
+        source['_since'] = {k: previous.get(k, now) for k in events}
+        if not previous:
+            source['_baseline'] = False
     source.update(name=name.strip(), enabled=enabled, poll_minutes=poll, revision=source['revision'] + 1,
                   next_check_at=now if enabled else None)
 
 
-def configure(app, uid, change):
+def register_site(app, uid, data):
+    intake.library(app, uid)
+    options = data['register_source']
+    require(isinstance(options, dict) and data['type'] in ('url', 'site') and not data.get('tags')
+            and not {'replace_doc_id', 'expected_file_revision', 'expected_tags'}.intersection(data))
+    scope = options.get('website_scope')
+    require(scope in ('page', 'custom', 'site') and (scope == 'page' or data['type'] == 'site'))
+    urls = [data.get('url')] if data['type'] == 'url' else data.get('urls')
+    filters = data.get('filters') or []
+    depth = data.get('max_depth') or 0
+    links = data.get('generate_lanying_links', False)
+    require(isinstance(urls, list) and 0 < len(urls) <= 100 and isinstance(filters, list)
+            and len(filters) <= 100 and type(depth) is int and depth >= 0 and type(links) is bool)
+    urls = list(dict.fromkeys(reader.canonical(u) for u in urls))
+    filters = [reader.canonical(u) for u in filters]
+    if scope == 'page':
+        require(not filters and not depth)
+    elif scope == 'site':
+        require(filters == urls)
+    site = dict(website_scope=scope, urls=urls, filters=filters, max_depth=depth, generate_lanying_links=links)
+    return configure(app, uid, dict(options, kind='website', target=urls[0], op='create', name=urls[0]), site)
+
+
+def configure(app, uid, change, site=None):
     require(intake.library(app, uid)['embedding_name'] != '__seenical_session_materials__')
     db = lanying_redis.get_redis_stack_connection()
     name = key(app, uid)
@@ -80,20 +105,24 @@ def configure(app, uid, change):
             require(re.fullmatch('[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}', target)
                     and target.split('/')[1] not in ('.', '..'))
         else:
-            raise ValueError('invalid_source_settings')
+            require(kind == 'website' and site)
         sid = 'feed-' + uuid.uuid4().hex
         source = dict(source_id=sid, kind=kind, target=target, revision=0, last_checked_at=None,
-                      last_archived_at=None, last_error=None, status='idle')
+                      last_archived_at=None, last_error=None, status='idle', **(site or {}))
         settings(source, change, now)
-        intake.ensure_account(app, uid, 'collection_im_user_id')
+        if site:
+            source.update(_manual=rid, status='syncing')
+        else:
+            intake.ensure_account(app, uid, 'collection_im_user_id')
         with sync.locked(name):
             saved = lanying_redis.redis_hget(db, name + ':requests', rid)
             if saved:
                 previous = json.loads(db.hget(name, saved) or 'null')
-                require(previous and previous['kind'] == kind and previous['target'] == target)
+                require(previous and previous['kind'] == kind and previous['target'] == target
+                        and all(previous.get(k) == v for k, v in (site or {}).items()))
                 return saved
             for old in rows(db, name):
-                if old['kind'] == kind and old['target'] == target:
+                if old['kind'] == kind and (set(old['urls']) == set(site['urls']) if site else old['target'] == target):
                     raise ValueError('duplicate_source')
             with db.pipeline() as pipe:
                 pipe.hset(name, sid, json.dumps(source))
@@ -142,6 +171,34 @@ def schedule(app):
         for source in rows(db, key(app, uid)):
             if due(source, time.time()) and time.time() >= source.get('_checking_at', 0) + 300:
                 seenical_feed_check.delay(app, uid, source['source_id'])
+
+
+def save_page(app, uid, source, page):
+    from lanying_intake_wechat import store
+    from lanying_tasks import replace_document
+    sid = source['source_id']
+    url = page['url']
+    name = f"{sid}-{reader.digest(url)[:24]}.md"
+    db = lanying_redis.get_redis_stack_connection()
+    doc = lanying_redis.redis_hget(db, f'seenical:archive:{uid}:{name}', 'doc')
+    record = emb.get_doc(uid, doc) if doc else None
+    body = f"# {page['title'] or url}\n\n{page['content']}\n\n{url}\n"
+    if record and record.get('file_revision'):
+        # Only a successful crawl advances the website baseline. A manual edit must survive polling.
+        baseline = record.get('website_sha256')
+        if reader.digest(body) in (baseline, record['file_sha256']):
+            return
+        if baseline != record['file_sha256']:
+            return 'website_file_changed'
+        with tempfile.NamedTemporaryFile(suffix='.md') as tmp:
+            tmp.write(body.encode())
+            tmp.flush()
+            replace_document(uuid.uuid4().hex, app, uid, dict(doc=doc, revision=int(record['file_revision']), website_sync=True),
+                             tmp.name, name, '.md', None)
+    else:
+        store(app, uid, name, body.encode(), None, source.get('_manual'),
+              summary=dict(channel='website', source_id=sid, url=url), generate_links=source['generate_lanying_links'])
+    source['last_archived_at'] = int(time.time())
 
 
 def collect(app, uid, source, db, prefix, now):
@@ -256,11 +313,18 @@ def check(app, uid, sid):
         fetch = manual or (source['enabled'] and source['next_check_at'] <= now)
         db.hset(name, sid, json.dumps(dict(source, status='syncing', _checking_at=now)))
         try:
-            # Retry closed windows with their original receipts before collecting new ones.
-            archive(app, uid, source, db, prefix, now, manual)
-            if fetch:
-                collect(app, uid, source, db, prefix, now)
+            if source['kind'] == 'website':
+                conflict = None
+                for page in reader.website(source):
+                    conflict = save_page(app, uid, source, page) or conflict
+                if conflict:
+                    raise ValueError(conflict)
+            else:
+                # Retry closed windows with their original receipts before collecting new ones.
                 archive(app, uid, source, db, prefix, now, manual)
+                if fetch:
+                    collect(app, uid, source, db, prefix, now)
+                    archive(app, uid, source, db, prefix, now, manual)
             if db.exists(prefix + ':sending'):
                 raise ValueError('delivery_unknown')
             if fetch:

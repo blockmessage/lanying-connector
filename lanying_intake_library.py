@@ -126,7 +126,7 @@ def describe(app, rows):
         if info.get('collection_im_user_id'):
             row['im_collection'] = {'im_user_id': info['collection_im_user_id']}
     return {'capabilities': dict(knowledge_files=1, im_collection=1, wechat_source_sync=1,
-                                 session_notifications=1, rss_source=1, github_source=1)}
+                                 session_notifications=1, rss_source=1, github_source=1, website_source=1)}
 
 
 def grants_for(app, group, ids, previous):
@@ -304,6 +304,8 @@ def ready(app, uid, doc_id, filename, filename_on_disk, *, replacement=None):
             pipe.hset(key, mapping=dict(filename=filename, object_name=replacement['object_name'],
                       file_size=size, storage_file_size=size, ext=emb.parse_file_ext(filename),
                       status='processing', reason='', update_time=int(time.time())))
+        if old.get('source_kind') == 'website' and (not replacement or replacement.get('website_sync')):
+            pipe.hset(key, 'website_sha256', sha)
         pipe.hset(key, mapping=dict(file_revision=revision, file_sha256=sha, ready_seq=seq))
         if change['notification_im_user_id']:
             pipe.hset(pending(app), str(seq), json.dumps(change))
