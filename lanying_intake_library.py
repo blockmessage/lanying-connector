@@ -41,8 +41,9 @@ def validate(app, data):
         raise ValueError('invalid_vector_setting')
     if 'source_change' in data:
         change = data['source_change']
-        if (not isinstance(change, dict) or change.get('op') != 'sync'
-                or not change.get('source_id') or not change.get('request_id')
+        if (not isinstance(change, dict) or change.get('op') not in ('create', 'update', 'remove', 'sync')
+                or (change['op'] != 'create' and not change.get('source_id'))
+                or (change['op'] in ('create', 'sync') and not change.get('request_id'))
                 or set(data) - {'app_id', 'embedding_uuid', 'embedding_name', 'source_change'}):
             raise ValueError('invalid_source_sync')
 
@@ -102,7 +103,12 @@ def configure(app, uid, data):
             ensure_account(app, uid, field)
     if 'source_change' in data:
         import lanying_intake_wechat as wx
-        wx.request_sync(app, uid, data['source_change'])
+        change = data['source_change']
+        if change['op'] == 'sync' and str(change['source_id']).startswith('wx-'):
+            wx.request_sync(app, uid, change)
+        else:
+            import lanying_intake_feeds as feeds
+            feeds.configure(app, uid, change)
 
 
 def describe(app, rows):
@@ -112,13 +118,15 @@ def describe(app, rows):
         if row.get('type', 'text') != 'text':
             continue
         info = library(app, row['embedding_uuid'])
+        from lanying_intake_feeds import subscriptions
+        row['subscriptions'] = subscriptions(app, row['embedding_uuid'])
         row['vector_enabled'] = str(info.get('vector_enabled', 1)) != '0'
         if info.get('notification_im_user_id'):
             row['notification_im_user_id'] = info['notification_im_user_id']
         if info.get('collection_im_user_id'):
             row['im_collection'] = {'im_user_id': info['collection_im_user_id']}
     return {'capabilities': dict(knowledge_files=1, im_collection=1, wechat_source_sync=1,
-                                 session_notifications=1)}
+                                 session_notifications=1, rss_source=1, github_source=1)}
 
 
 def grants_for(app, group, ids, previous):
@@ -309,7 +317,8 @@ def tick():
         from lanying_intake_wechat import flush
         from lanying_intake_loops import dispatch
         from lanying_product_raw import periodic
-        for fn in (cleanup_accounts, flush, dispatch, periodic):
+        from lanying_intake_feeds import schedule
+        for fn in (cleanup_accounts, flush, dispatch, periodic, schedule):
             try:
                 fn(app)
             except Exception as error:

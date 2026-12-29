@@ -1,0 +1,285 @@
+"""Per-library public sources. Redis stores settings, delivery receipts and open archive windows."""
+import json
+import logging
+import re
+import time
+import uuid
+
+import lanying_embedding as emb
+import lanying_feed_reader as reader
+import lanying_intake_library as intake
+import lanying_redis
+from lanying_wechat_archive import window
+import lanying_workspace_sync as sync
+
+
+def key(app, uid):
+    return f'seenical:feeds:{app}:{uid}'
+
+
+def rows(db, name):
+    return [json.loads(data) for data in db.hvals(name)]
+
+
+def subscriptions(app, uid):
+    db = lanying_redis.get_redis_stack_connection()
+    return [{k: v for k, v in source.items() if not k.startswith('_')} for source in rows(db, key(app, uid))]
+
+
+def require(valid):
+    if not valid:
+        raise ValueError('invalid_source_settings')
+
+
+def request_id(data):
+    rid = data.get('request_id')
+    require(isinstance(rid, str) and re.fullmatch('[a-zA-Z0-9_-]{1,128}', rid))
+    return rid
+
+
+def settings(source, change, now):
+    kind = source['kind']
+    name, enabled = change.get('name'), change.get('enabled')
+    poll = change.get('poll_minutes')
+    require(isinstance(name, str) and name.strip() and len(name) <= 2048 and type(enabled) is bool and type(poll) is int)
+    require(poll in (30, 60, 360, 1440))
+    period = change.get('merge_period')
+    require(period in ('batch', 'day'))
+    source['merge_period'] = period
+    events = ['rss']
+    if kind == 'github':
+        events = change.get('events')
+        require(isinstance(events, list) and events and
+                all(k in ('release', 'issue', 'pull_request') for k in events))
+        source['events'] = sorted(set(events))
+    else:
+        require(type(change.get('include_summary')) is bool)
+        source['include_summary'] = change['include_summary']
+    previous = {} if enabled and not source.get('enabled') else source.get('_since', {})
+    source['_since'] = {k: previous.get(k, now) for k in events}
+    if not previous:
+        source['_baseline'] = False
+    source.update(name=name.strip(), enabled=enabled, poll_minutes=poll, revision=source['revision'] + 1,
+                  next_check_at=now if enabled else None)
+
+
+def configure(app, uid, change):
+    require(intake.library(app, uid)['embedding_name'] != '__seenical_session_materials__')
+    db = lanying_redis.get_redis_stack_connection()
+    name = key(app, uid)
+    op, sid = change['op'], change.get('source_id')
+    now = int(time.time())
+    if op == 'create':
+        rid = request_id(change)
+        kind, target = change.get('kind'), change.get('target')
+        require(change.get('enabled') is False and not sid and isinstance(target, str))
+        if kind == 'rss':
+            target = reader.canonical(target)
+        elif kind == 'github':
+            target = target.lower()
+            require(re.fullmatch('[a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100}', target)
+                    and target.split('/')[1] not in ('.', '..'))
+        else:
+            raise ValueError('invalid_source_settings')
+        sid = 'feed-' + uuid.uuid4().hex
+        source = dict(source_id=sid, kind=kind, target=target, revision=0, last_checked_at=None,
+                      last_archived_at=None, last_error=None, status='idle')
+        settings(source, change, now)
+        intake.ensure_account(app, uid, 'collection_im_user_id')
+        with sync.locked(name):
+            saved = lanying_redis.redis_hget(db, name + ':requests', rid)
+            if saved:
+                previous = json.loads(db.hget(name, saved) or 'null')
+                require(previous and previous['kind'] == kind and previous['target'] == target)
+                return saved
+            for old in rows(db, name):
+                if old['kind'] == kind and old['target'] == target:
+                    raise ValueError('duplicate_source')
+            with db.pipeline() as pipe:
+                pipe.hset(name, sid, json.dumps(source))
+                pipe.hset(name + ':requests', rid, sid)
+                pipe.execute()
+        return sid
+    require(isinstance(sid, str) and sid.startswith('feed-'))
+    with sync.locked(name + ':' + sid):
+        source = json.loads(db.hget(name, sid) or 'null')
+        require(source)
+        if op == 'sync':
+            rid = request_id(change)
+            if db.hexists(name + ':requests', rid):
+                require(db.hget(name + ':requests', rid) == sid.encode())
+                return sid
+            require(not source.get('_manual'))
+            source.update(_manual=rid, status='syncing', last_error=None)
+            with db.pipeline() as pipe:
+                pipe.hset(name + ':requests', rid, sid)
+                pipe.hset(name, sid, json.dumps(source))
+                pipe.execute()
+        else:
+            if change.get('expected_revision') != source['revision']:
+                raise ValueError('source_changed')
+            if op == 'remove':
+                db.hdel(name, sid)
+                prefix = name + ':' + sid
+                db.delete(prefix + ':pending', prefix + ':receipts', prefix + ':sending')
+            else:
+                require(op == 'update')
+                settings(source, change, now)
+                db.hset(name, sid, json.dumps(source))
+    return sid
+
+
+def due(source, now):
+    return source.get('_manual') or (source['enabled'] and source['next_check_at'] <= now) or (
+        source.get('_flush_at') and source['_flush_at'] <= now)
+
+
+def schedule(app):
+    from lanying_tasks import seenical_feed_check
+    db = lanying_redis.get_redis_stack_connection()
+    for library in emb.list_embeddings(app):
+        uid = library['embedding_uuid']
+        for source in rows(db, key(app, uid)):
+            if due(source, time.time()) and time.time() >= source.get('_checking_at', 0) + 300:
+                seenical_feed_check.delay(app, uid, source['source_id'])
+
+
+def collect(app, uid, source, db, prefix, now):
+    import lanying_config
+    import lanying_im_api as im
+    from services.wechat_service import get_or_register_user
+    sid, period = source['source_id'], source['merge_period']
+    start, end = window(now, 'day') if period == 'day' else (now, now)
+    batch = uuid.uuid4().hex
+    sender = None
+    seen = prefix + ':receipts'
+    fetch = reader.github if source['kind'] == 'github' else reader.rss
+    for kind, item in fetch(source):
+        ref, date = item['ref'], item['published']
+        if date is None and not source['_baseline']:
+            db.hsetnx(seen, ref, 'baseline')
+            continue
+        if date is not None and (date < source['_since'][kind] or date > now):
+            continue
+        if db.hexists(seen, ref):
+            continue
+        if db.hexists(prefix + ':sending', ref):
+            continue
+        if not sender:
+            sender = get_or_register_user(app, sid)
+            config = lanying_config.get_lanying_connector(app)
+            require(sender and config)
+        receiver = intake.library(app, uid)['collection_im_user_id']
+        extra = {'ext': dict(source_id=sid, ref=ref, batch=batch)}
+        pending = dict(text=item['text'], start=start, end=end, period=period, batch=batch, receiver=receiver)
+        # Keep an uncertain receipt separate. Never resend or archive it without a verified IM ID.
+        db.hset(prefix + ':sending', ref, json.dumps(pending))
+        try:
+            mid = im.send_intake_message(config, app, int(sender), int(receiver), 1, 0, item['text'], extra)
+        except im.IntakeRejected:
+            db.hdel(prefix + ':sending', ref)
+            raise
+        except Exception:
+            logging.warning('Feed receipt unknown app=%s source=%s ref=%s', app, sid, ref)
+            raise
+        record_receipt(db, prefix, ref, mid)
+    source['_baseline'] = True
+
+
+def record_receipt(db, prefix, ref, mid):
+    pending = json.loads(db.hget(prefix + ':sending', ref))
+    with db.pipeline() as pipe:
+        pipe.hset(prefix + ':receipts', ref, json.dumps(dict(mid=mid, batch=pending['batch'],
+                                                            receiver=pending['receiver'])))
+        pipe.hset(prefix + ':pending', ref, json.dumps(pending))
+        pipe.hdel(prefix + ':sending', ref)
+        pipe.execute()
+
+
+def reconcile_receipt(app, uid, sid, ref, *, verified_mid):
+    # As with WeChat, only an operator who checked IM history can supply a receipt.
+    require(type(verified_mid) is int and verified_mid >= 0)
+    db = lanying_redis.get_redis_stack_connection()
+    name = key(app, uid)
+    prefix = name + ':' + sid
+    with sync.locked(prefix):
+        source = json.loads(db.hget(name, sid) or 'null')
+        require(source and db.hexists(prefix + ':sending', ref))
+        pending = json.loads(db.hget(prefix + ':sending', ref))
+        require(intake.library(app, uid)['collection_im_user_id'] == pending['receiver'])
+        if verified_mid:
+            record_receipt(db, prefix, ref, str(verified_mid))
+            source['_flush_at'] = pending['end']
+            db.hset(name, sid, json.dumps(source))
+        else:
+            db.hdel(prefix + ':sending', ref)
+
+
+def archive(app, uid, source, db, prefix, now, manual):
+    from lanying_intake_wechat import store
+    groups = {}
+    pending = prefix + ':pending'
+    source['_flush_at'] = None
+    for ref, raw in db.hgetall(pending).items():
+        item = json.loads(raw)
+        end = item['end']
+        # Manual checks collect new entries without closing today's digest early.
+        if end > now:
+            source['_flush_at'] = end
+            continue
+        group = item['batch'] if item['period'] == 'batch' else item['start']
+        groups.setdefault((item['receiver'], group), {})[ref.decode()] = item
+    for items in groups.values():
+        refs = sorted(items)
+        item = items[refs[0]]
+        name = source['source_id'] + '-' + reader.digest(','.join(refs))[:24] + '.md'
+        summary = dict(source_id=source['source_id'], channel=source['kind'], merge_period=item['period'],
+                       window_start=item['start'], window_end=item['end'], conversation_id=item['receiver'])
+        body = '\n\n---\n\n'.join(items[k]['text'] for k in refs)
+        store(app, uid, name, body.encode(), None, manual, summary=summary)
+        db.hdel(pending, *refs)
+        source['last_archived_at'] = int(time.time())
+
+
+def check(app, uid, sid):
+    db = lanying_redis.get_redis_stack_connection()
+    name = key(app, uid)
+    prefix = name + ':' + sid
+    with sync.locked(prefix):
+        source = json.loads(db.hget(name, sid) or 'null')
+        now = int(time.time())
+        if not source or not intake.enabled(app) or not due(source, now):
+            return
+        intake.library(app, uid)
+        source.pop('_checking_at', None)
+        manual = source.get('_manual')
+        fetch = manual or (source['enabled'] and source['next_check_at'] <= now)
+        db.hset(name, sid, json.dumps(dict(source, status='syncing', _checking_at=now)))
+        try:
+            # Retry closed windows with their original receipts before collecting new ones.
+            archive(app, uid, source, db, prefix, now, manual)
+            if fetch:
+                collect(app, uid, source, db, prefix, now)
+                archive(app, uid, source, db, prefix, now, manual)
+            if db.exists(prefix + ':sending'):
+                raise ValueError('delivery_unknown')
+            if fetch:
+                source['last_checked_at'] = now
+                # Overlap one poll for late arrivals. Durable receipts handle duplicate rows.
+                for kind, start in source.get('_since', {}).items():
+                    source['_since'][kind] = max(start, now - source['poll_minutes'] * 60)
+            source.update(status='idle', last_error=None)
+        except Exception as exc:
+            logging.warning('Feed failed app=%s source=%s error=%s', app, sid, type(exc).__name__)
+            error = 'source_check_failed'
+            if db.exists(prefix + ':sending'):
+                error = 'delivery_unknown'
+            elif str(exc).startswith('archive_'):
+                error = 'archive_unavailable'
+            source.update(status='failed', last_error=error)
+            if db.exists(prefix + ':pending'):
+                source['_flush_at'] = now + 1800
+        source.pop('_manual', None)
+        if fetch and source['enabled']:
+            source['next_check_at'] = int(time.time()) + source['poll_minutes'] * 60
+        db.hset(name, sid, json.dumps(source))

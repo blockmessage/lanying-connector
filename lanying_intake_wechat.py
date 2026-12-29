@@ -314,7 +314,8 @@ def request_sync(app, uid, change):
     raise ValueError('wechat_source_unavailable')
 
 
-def store(app, uid, name, raw, row, request):
+def store(app, uid, name, raw, row, request, *, summary=None):
+    inline = summary is not None
     from lanying_file_storage import put_object
     from lanying_tasks import process_embedding_file
     info = intake.library(app, uid)
@@ -328,9 +329,10 @@ def store(app, uid, name, raw, row, request):
     if not db.hexists(batch, 'stored'):
         if put_object(obj, io.BytesIO(raw), len(raw))['result'] != 'ok':
             raise ValueError('archive_storage_failed')
+        if not summary:
+            summary = dict(source_id=row['source_id'], merge_period=row['period'], channel='wechat',
+                           conversation_id=row['conversation'], window_start=row['start'], window_end=row['end'])
         emb.create_doc_info(app, uid, name, obj, doc, len(raw), '.md', 'file', '', info['vendor'], {})
-        summary = dict(source_id=row['source_id'], merge_period=row['period'], channel='wechat',
-                       conversation_id=row['conversation'], window_start=row['start'], window_end=row['end'])
         with db.pipeline() as pipe:
             pipe.hset(emb.get_embedding_doc_info_key(uid, doc),
                       mapping={'source_kind': 'im', 'source_summary': json.dumps(summary)})
@@ -355,6 +357,12 @@ def store(app, uid, name, raw, row, request):
             pipe.execute()
     if not db.hexists(batch, 'submitted'):
         db.hset(batch, 'request', request or '')
+        if inline:
+            from lanying_tasks import process_embedding_file_internal
+            process_embedding_file_internal(uuid.uuid4().hex, app, uid, obj, name, doc)
+            if not (emb.get_doc(uid, doc) or {}).get('file_revision'):
+                raise ValueError('archive_processing_failed')
+            return True
         process_embedding_file.delay(uuid.uuid4().hex, app, uid, obj, name, doc, False)
         db.hset(batch, 'submitted', 1)
     return False

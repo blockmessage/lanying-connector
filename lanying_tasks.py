@@ -209,6 +209,12 @@ def seenical_intake_tick():
 
 
 @slow_queue.task
+def seenical_feed_check(app, uid, source_id):
+    import lanying_intake_feeds
+    lanying_intake_feeds.check(app, uid, source_id)
+
+
+@slow_queue.task
 def provision_product_raw(app_id):
     import lanying_product_raw
     lanying_product_raw.provision(app_id)

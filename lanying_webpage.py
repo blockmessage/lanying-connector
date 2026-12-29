@@ -443,17 +443,25 @@ def _page_text(body, content_type, url, deadline):
 
 def read_webpage(url):
     """Return bounded text only; never persist, execute scripts or fetch assets."""
+    return read_public(url, 'text/html,text/plain', _page_text,
+                       types={'text/html', 'text/plain', 'application/xhtml+xml'})
+
+
+def read_public(url, accept, parse, allowed=None, *, types=None):
+    # Data sources share the same address pinning, redirect checks and read limits.
     deadline = time.monotonic() + READ_BUDGET_SECONDS
     try:
         for redirect_count in range(MAX_REDIRECTS + 1):
             scheme, host, port, address, authority, target, normalized = _target(url)
+            if allowed and not allowed(normalized):
+                raise WebpageError('outside_scope', 'The URL is outside the configured source.')
             if time.monotonic() >= deadline:
                 raise WebpageError('timeout', 'The webpage took too long to respond.')
             pool = _pool(scheme, host, port, address, deadline)
             response = None
             try:
                 response = pool.urlopen(
-                    'GET', target, headers={'Host': authority, 'Accept': 'text/html,text/plain',
+                    'GET', target, headers={'Host': authority, 'Accept': accept,
                                            'Accept-Encoding': 'identity', 'User-Agent': 'Lanying-Webpage-Reader/1.0'},
                     redirect=False, retries=False, preload_content=False,
                     decode_content=False, assert_same_host=False)
@@ -473,7 +481,7 @@ def read_webpage(url):
                     raise WebpageError('http_error', f'The webpage returned HTTP {response.status}.')
                 content_type = Message()
                 content_type['content-type'] = response.headers.get('Content-Type', 'application/octet-stream')
-                if content_type.get_content_type() not in {'text/html', 'text/plain', 'application/xhtml+xml'}:
+                if types and content_type.get_content_type() not in types:
                     raise WebpageError('unsupported_content', 'Only HTML and plain-text webpages are supported.')
                 # Do not decompress untrusted payloads (including compression bombs).
                 if response.headers.get('Content-Encoding', 'identity').lower() not in ('', 'identity'):
@@ -491,7 +499,7 @@ def read_webpage(url):
                     body.extend(chunk)
                     if len(body) > MAX_RESPONSE_BYTES:
                         raise WebpageError('page_too_large', 'The webpage exceeds the download size limit.')
-                return _page_text(bytes(body), content_type, normalized, deadline)
+                return parse(bytes(body), content_type, normalized, deadline)
             finally:
                 if response is not None:
                     response.close()

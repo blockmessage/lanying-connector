@@ -103,6 +103,10 @@ def export(app, workspace, catalog, tree, changes):
     for kb in catalog['knowledge_bases']:
         uid = kb['embedding_uuid']
         info = intake.library(app, uid)
+        from lanying_intake_feeds import subscriptions
+        for source in subscriptions(app, uid):
+            kb['sources'].append(dict(id=source['source_id'], type=source['kind'], name=source['name'],
+                state='active' if source['enabled'] else 'manual', last_archived_at=source['last_archived_at']))
         for source in sources:
             if source.get('bind_type') == 'im_user' and source['im_user_id'] == info.get('collection_im_user_id'):
                 kb['sources'].append(dict(id=source['source_id'], type='wechat', name=source.get('note') or '微信',

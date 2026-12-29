@@ -1353,3 +1353,171 @@ class Flow(unittest.TestCase):
         self.assertEqual(plan['keywords'], 'B\nA\nC')
         self.assertEqual(plan['revision'], 3)
         self.assertTrue(json.loads(plan['git_pool'])['custom_order'])
+
+    def test_feed_settings_and_delivery(self):
+        import lanying_intake_feeds as feeds
+        self.stub('lanying_feed_reader.canonical').side_effect = lambda url: url
+        data = dict(op='create', kind='rss', name='News', target='https://news.example/feed', enabled=False,
+                    request_id='r1', poll_minutes=60, merge_period='batch', include_summary=False)
+        def configure(**changes):
+            lib.configure('app', '11', {'source_change': changes})
+        configure(**data)
+        configure(**data)
+        row = dict(embedding_uuid='11')
+        lib.describe('app', [row])
+        source, = row['subscriptions']
+        self.assertFalse(source['enabled'])
+        self.assertNotIn('_since', source)
+        sid = source['source_id']
+        with self.assertRaises(ValueError):
+            configure(**dict(data, request_id='r2'))
+        with self.assertRaises(ValueError):
+            feeds.configure('other', '11', dict(op='remove', source_id=sid, expected_revision=1))
+        store = self.stub('lanying_intake_wechat.store', True)
+        enqueue = self.stub('lanying_tasks.seenical_feed_check.delay')
+        feeds.schedule('app')
+        enqueue.assert_not_called()
+        feed = self.stub('lanying_feed_reader.rss', [
+            ('rss', dict(published=50, ref='old', text='history')),
+            ('rss', dict(published=None, ref='unknown', text='undated')),
+            ('rss', dict(published=2000000001, ref='new', text='new content'))])
+        for rid in ('check1', 'check1', 'check2'):
+            configure(op='sync', request_id=rid, source_id=sid)
+            with patch('time.time', return_value=2000000002):
+                feeds.check('app', '11', sid)
+        self.assertEqual(feed.call_count, 2)
+        self.im_forward.assert_called_once()
+        self.assertEqual(self.im_forward.call_args.args[3], 33)
+        store.assert_called_once()
+        self.assertEqual(store.call_args.args[3], b'new content')
+        configure(op='update', expected_revision=1, source_id=sid, enabled=True, name='News',
+                  poll_minutes=30, merge_period='day', include_summary=True)
+        feeds.schedule('app')
+        enqueue.assert_called_once_with('app', '11', sid)
+        with self.assertRaises(ValueError):
+            configure(op='remove', source_id=sid, expected_revision=1)
+        configure(op='remove', source_id=sid, expected_revision=2)
+        feeds.check('app', '11', sid)
+        self.assertFalse(feeds.subscriptions('app', '11'))
+        self.assertEqual(feed.call_count, 2)
+
+    def test_feed_readers(self):
+        import lanying_feed_reader as reader
+        xml = b'<rss><channel><item><title>News</title><guid>1</guid><description>summary</description></item></channel></rss>'
+        self.assertEqual(reader.xml_page(xml, None, 'https://example.org/', None, False)[0][0]['text'], 'News')
+        xml = b'<feed xmlns="urn:atom"><entry><title>A</title><id>1</id><published>2026-12-25T11:00:00Z</published></entry></feed>'
+        self.assertTrue(reader.xml_page(xml, None, 'https://example.org/', None)[0][0]['published'])
+        with self.assertRaises(ValueError):
+            reader.xml_page(b'<!DOCTYPE rss><rss/>', None, '', None)
+        for link in ['http://127.0.0.1', 'https://user@example.org', 'http://[::1]/']:
+            with self.assertRaises(ValueError):
+                reader.canonical(link)
+        roots = ['https://example.org/docs/']
+        item = dict(id=12, html_url=roots[0], number=2, created_at='2026-12-25T11:00:00Z')
+        fetch = self.stub('lanying_feed_reader.read', [item, dict(item, id=13, pull_request={})])
+        data = dict(target='org/repo', events=['issue','pull_request'], _since={'issue': 1, 'pull_request': 1})
+        self.assertEqual([kind for kind, _ in reader.github(data)], ['issue', 'pull_request'])
+        self.assertTrue(fetch.call_args.args[0].startswith('https://api.github.com/repos/org/repo/issues?'))
+
+    def test_feed_receipt_unknown_does_not_redeliver(self):
+        import lanying_intake_feeds as feeds
+        data = dict(op='create', kind='github', name='Code', target='Owner/Repo', enabled=False,
+                    request_id='repo', poll_minutes=30, merge_period='batch', events=['issue'])
+        sid = feeds.configure('app', '11', data)
+        self.assertEqual(feeds.subscriptions('app','11')[0]['target'], 'owner/repo')
+        self.stub('lanying_feed_reader.github', [('issue', dict(text='one', published=2000000000, ref='ref'))])
+        self.im_forward.side_effect = TimeoutError
+        store = self.stub('lanying_intake_wechat.store')
+        with patch('time.time', return_value=2000000002):
+            for request in ['a','b']:
+                feeds.configure('app','11',dict(op='sync',request_id=request,source_id=sid))
+                feeds.check('app','11',sid)
+                self.assertEqual(feeds.subscriptions('app','11')[0]['last_error'], 'delivery_unknown')
+            store.assert_not_called()
+            feeds.reconcile_receipt('app','11',sid,'ref',verified_mid=555)
+            feeds.check('app','11',sid)
+            store.assert_called_once()
+            self.im_forward.assert_called_once()
+
+    def test_feed_day_manual_update_combines_pending_and_new_entries(self):
+        import lanying_intake_feeds as feeds
+        data = dict(op='create', kind='github', name='Code', target='Owner/Repo', enabled=False,
+                    request_id='repo', poll_minutes=60, merge_period='day', events=['issue'])
+        sid = feeds.configure('app', '11', data)
+        now = 2000000000
+        items = [('issue', dict(text='A', published=now, ref='a'))]
+        self.stub('lanying_feed_reader.github', items)
+        store = self.stub('lanying_intake_wechat.store')
+        with patch('time.time', return_value=now):
+            feeds.configure('app','11',dict(op='update', source_id=sid, expected_revision=1, name='Code',
+                            enabled=True, poll_minutes=60, merge_period='day', events=['issue']))
+            feeds.check('app','11',sid)
+            store.assert_not_called()
+            items.append(('issue', dict(text='B', published=now, ref='b')))
+            feeds.configure('app','11',dict(op='sync',request_id='manual',source_id=sid))
+            feeds.check('app','11',sid)
+            items.append(('issue', dict(text='C', published=now, ref='c')))
+            feeds.configure('app','11',dict(op='sync',request_id='manual2',source_id=sid))
+            feeds.check('app','11',sid)
+            store.assert_not_called()
+        with patch('time.time', return_value=feeds.window(now, 'day')[1]):
+            feeds.check('app','11',sid)
+        store.assert_called_once()
+        self.assertEqual(store.call_args.args[3], b'A\n\n---\n\nB\n\n---\n\nC')
+
+    def test_feed_day_retry_finishes_previous_window_before_new_rss_entries(self):
+        import lanying_intake_feeds as feeds
+        self.stub('lanying_feed_reader.canonical').side_effect = lambda url: url
+        now = 2000000000
+        end = feeds.window(now, 'day')[1]
+        items = [('rss', dict(text='A', published=now, ref='a'))]
+        self.stub('lanying_feed_reader.rss', items)
+        put = self.stub('lanying_file_storage.put_object', {'result':'ok'})
+        def index(trace, app, uid, obj, name, doc):
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(put.call_args.args[1].getvalue())
+                f.flush()
+                lib.ready(app, uid, doc, name, f.name)
+            if put.call_count == 1:
+                emb.update_doc_field(uid, doc, 'status', 'error')
+                raise ValueError('indexing failed after file was saved')
+        self.stub('lanying_tasks.process_embedding_file_internal').side_effect = index
+        with patch('time.time', return_value=now):
+            sid = feeds.configure('app','11',dict(op='create',kind='rss',name='News',target='https://news.example/',
+                enabled=False,request_id='rss',poll_minutes=60,merge_period='day',include_summary=False))
+            feeds.configure('app','11',dict(op='sync',request_id='one',source_id=sid))
+            feeds.check('app','11',sid)
+            put.assert_not_called()
+        with patch('time.time', return_value=end):
+            feeds.check('app','11',sid)
+            self.assertEqual(feeds.subscriptions('app','11')[0]['status'],'failed')
+            items.append(('rss', dict(text='B', published=end, ref='b')))
+            feeds.configure('app','11',dict(op='sync',request_id='two',source_id=sid))
+            feeds.check('app','11',sid)
+            self.assertEqual(feeds.subscriptions('app','11')[0]['status'],'idle')
+            put.assert_called_once()
+            self.assertEqual(self.db.hlen(lib.pending('app')), 1)
+        with patch('time.time', return_value=feeds.window(end, 'day')[1]):
+            feeds.check('app','11',sid)
+        self.assertEqual([c.args[1].getvalue() for c in put.call_args_list], [b'A', b'B'])
+        self.assertEqual(self.db.hlen(lib.pending('app')), 2)
+
+    def test_feed_day_boundary_archives_once(self):
+        import lanying_intake_feeds as feeds
+        data = dict(op='create', kind='github', name='Code', target='Owner/Repo', enabled=False,
+                    request_id='repo', poll_minutes=30, merge_period='day', events=['release'])
+        sid = feeds.configure('app','11',data)
+        now = 2000000000
+        self.stub('lanying_feed_reader.github', [('release', dict(text='one', published=now, ref='ref'))])
+        store = self.stub('lanying_intake_wechat.store')
+        with patch('time.time', return_value=now):
+            feeds.configure('app','11',dict(op='update', source_id=sid, expected_revision=1, name='Code',
+                            enabled=True, poll_minutes=1440, merge_period='day', events=['release']))
+            feeds.check('app','11',sid)
+        self.im_forward.assert_called_once()
+        store.assert_not_called()
+        with patch('time.time', return_value=feeds.window(now,'day')[1]):
+            feeds.check('app','11',sid)
+            feeds.check('app','11',sid)
+        store.assert_called_once()
+        self.assertEqual(store.call_args.kwargs['summary']['merge_period'],'day')

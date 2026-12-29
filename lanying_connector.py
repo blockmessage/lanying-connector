@@ -659,6 +659,8 @@ def create_embedding(service):
         model = data.get('model', '')
         service_module = get_service_module(service)
         import lanying_intake_library as intake
+        if 'source_change' in data:
+            return app.make_response({'code': 400, 'message': 'Create a library before adding sources.'})
         if intake.OPTIONS.intersection(data):
             try:
                 intake.validate(app_id, data)
