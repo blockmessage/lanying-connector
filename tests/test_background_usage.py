@@ -1,8 +1,9 @@
-"""Use in-memory Redis."""
+"""Use in-memory Redis and mock both Slack routes, including the failure paths."""
 import json
+import os
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import lanying_background_usage as monitor
 
@@ -20,6 +21,102 @@ class BackgroundUsage(unittest.TestCase):
         self.db = fakeredis.FakeRedis()
         self.redis = stack.enter_context(patch.object(monitor.lanying_redis, 'get_redis_connection',
                                                       return_value=self.db))
+        self.submit_alert = monitor.lanying_slack.submit_alert
+        self.slack = stack.enter_context(patch.object(monitor.lanying_slack, 'submit_alert'))
+        self.slack.side_effect = lambda text, channel, delivered, pool: delivered()
+        stack.enter_context(patch.dict(os.environ, LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL='mock',
+                                      LANYING_CONNECTOR_SLACK_NOTIFY_URL='fallback'))
+        self.clock = stack.enter_context(patch.object(monitor, 'time'))
+        self.clock.time.return_value = 1199
+        self.entry = dict(app_id='app', model='test', api_key_type='share', model_type='chat',
+                          quota=10, total_tokens=3200,
+                          extra_metadata={'background': {'kind': 'writing', 'task_id': '7', 'run_id': 'r'}})
+
+    def test_window_covers_clock_boundary_and_escalates_only_on_doubling(self):
+        monitor.usage(self.entry)
+        self.clock.time.return_value += 2
+        monitor.usage(self.entry)
+        self.slack.assert_not_called()
+        monitor.usage(self.entry)
+        self.assertIn('LOOP 7 用量', self.slack.call_args.args[0])
+        self.assertIn('30.0000 点，9600 Token', self.slack.call_args.args[0])
+        monitor.usage(dict(self.entry, quota=1))
+        self.slack.assert_called_once()
+        monitor.usage(self.entry)
+        self.assertEqual(self.slack.call_count, 2)
+        self.clock.time.return_value += 600
+        monitor.usage(dict(self.entry, quota=20))
+        self.assertEqual(self.slack.call_count, 2)
+        self.assertTrue(all(self.db.ttl(k) > 0 for k in self.db.keys()))
+
+    def test_app_loop_embedding_and_platform_scopes(self):
+        monitor.usage(dict(self.entry, quota=20))
+        monitor.usage(dict(self.entry, app_id='two', quota=20))
+        self.slack.assert_not_called()
+        monitor.usage(dict(self.entry, quota=31, model_type='embedding',
+                           extra_metadata={'background': {'kind': 'index', 'source': 'wechat'}}))
+        self.assertEqual(self.slack.call_count, 2)
+        self.assertIn('后台向量用量', str(self.slack.call_args_list))
+        self.assertIn('APP app 后台用量', str(self.slack.call_args_list))
+        monitor.usage(dict(self.entry, quota=131, app_id='three', api_key_type='self', model='secret-name'))
+        self.assertIn('全平台后台用量', str(self.slack.call_args_list))
+        self.assertNotIn('secret-name', str(self.slack.call_args_list))
+
+    def test_triggers_and_streaks_are_independent(self):
+        for i in range(50):
+            monitor.triggered('app', i, str(i))
+        self.slack.assert_not_called()
+        monitor.triggered('app', '7', 'r')
+        self.assertIn('51 次', self.slack.call_args.args[0])
+        for success in (False, False, True, False, False):
+            monitor.outcome('app', 'LOOP', '7', success)
+        monitor.outcome('other', 'LOOP', '7', False)
+        self.slack.assert_called_once()
+        for _ in range(2):
+            monitor.outcome('app', 'LOOP', '7', False)
+        self.assertEqual(self.slack.call_count, 2)
+        self.assertIn('连续失败 3 次', self.slack.call_args.args[0])
+
+    def test_stopped_beat_and_recovery_with_multiple_workers(self):
+        os.environ['LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL'] = ''
+        monitor.check_heartbeat()
+        self.clock.time.return_value += 300
+        monitor.check_heartbeat()
+        self.slack.assert_not_called()
+        self.clock.time.return_value += 1
+        monitor.check_heartbeat()
+        monitor.check_heartbeat()
+        self.slack.assert_called_once()
+        self.assertEqual(self.slack.call_args.args[1], 'LANYING_CONNECTOR_SLACK_NOTIFY_URL')
+        self.assertIs(self.slack.call_args.args[3], monitor.heartbeat_pool)
+        monitor.heartbeat()
+        self.db.delete(monitor.PREFIX + 'sent:intake:0')
+        monitor.check_heartbeat()
+        self.slack.assert_called_once()
+
+    def test_only_confirmed_alerts_suppress_other_workers_for_ten_minutes(self):
+        key = monitor.PREFIX + 'sent:intake:0'
+        self.db.set(monitor.HEARTBEAT, 1)
+        with patch.dict(os.environ, LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL='',
+                        LANYING_CONNECTOR_SLACK_NOTIFY_URL=''):
+            monitor.check_heartbeat()
+        self.assertFalse(self.db.exists(key))
+        self.slack.side_effect = self.submit_alert
+        with patch.object(monitor.lanying_slack.requests, 'post') as post, \
+                patch.object(monitor.lanying_slack.executor, 'submit') as shared, \
+                patch.object(monitor.heartbeat_pool, 'submit', side_effect=lambda fn, *args: fn(*args)):
+            post.side_effect = [Mock(status_code=s) for s in (429, 503, 200)]
+            with self.assertLogs(level='WARNING'):
+                monitor.check_heartbeat()
+            monitor.check_heartbeat()
+            post.assert_called_once()
+            self.assertIn(self.db.ttl(key), (59, 60))
+            self.db.delete(key)  # Expire the short in-flight reservation.
+            monitor.check_heartbeat()
+            monitor.check_heartbeat()
+            self.assertEqual(post.call_count, 3)
+            self.assertIn(self.db.ttl(key), (599, 600))
+            shared.assert_not_called()
 
     def test_only_known_source_and_task_fields_cross_nodes(self):
         config = {}
@@ -38,3 +135,16 @@ class BackgroundUsage(unittest.TestCase):
         monitor.attach_run(config, dict(task_id='9', task_run_id='r2', task_kind='agent_task',
                                         trigger_kind='interval', checklist_end=3), {})
         self.assertEqual(config['_background_usage']['kind'], 'checklist')
+
+    def test_monitor_failure_does_not_escape_or_log_payload(self):
+        self.slack.side_effect = RuntimeError('secret')
+        with self.assertLogs(level='WARNING') as logs:
+            monitor.usage(dict(self.entry, quota=30))
+            self.redis.side_effect = TimeoutError('secret')
+            monitor.usage(self.entry)
+            monitor.outcome('app', 'LOOP', 1, False)
+            monitor.triggered('app', 1, 'r')
+            monitor.heartbeat()
+            monitor.check_heartbeat()
+        self.assertEqual(len(logs.output), 6)
+        self.assertNotIn('secret', str(logs.output))

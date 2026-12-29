@@ -3885,7 +3885,11 @@ def add_message_quota_usage_log_internal(entry):
     try:
         if not isinstance(entry, dict):
             return
-        append_result = lanying_operational_storage.append_message_quota_usage_log(entry)
+        try:
+            append_result = lanying_operational_storage.append_message_quota_usage_log(entry)
+        finally:
+            if (entry.get('extra_metadata') or {}).get('background'):
+                monitor.usage(entry)
         if isinstance(append_result, dict) and append_result.get('result') not in ['ok', 'ignored']:
             logging.info(f"add_message_quota_usage_log_internal got unexpected result: {append_result}")
     except Exception as e:

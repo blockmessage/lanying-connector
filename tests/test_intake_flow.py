@@ -569,7 +569,10 @@ class Flow(unittest.TestCase):
         model.assert_called_once()
         queued.assert_called_once()
 
+        key = 'seenical:monitor:failed:app:LOOP:' + str(grow.get_task_run('app', run_id)['task_id'])
+        self.assertEqual(self.db.get(key), b'1')
         loops.retry('app', run_id, verified_mid=321)
+        self.assertFalse(self.db.exists(key))
         run = grow.get_task_run('app', run_id)
         self.assertEqual((run['status'], run['message_id']), ('finish', '321'))
         self.assertNotIn('agent_input', run)
@@ -842,7 +845,10 @@ class Flow(unittest.TestCase):
         loops.dispatch('app')
         run_id = queued.call_args.args[1]
         self.assertEqual(grow.get_task_run('app', run_id)['error_code'], 'queue_unavailable')
+        key = 'seenical:monitor:failed:app:notification:triage'
+        self.assertEqual(self.db.get(key), b'1')
         loops.reconcile_delivery('app', 1, 'triage', verified_mid=123)
+        self.assertFalse(self.db.exists(key))
         self.assertEqual(queued.call_count, 2)
         self.assertEqual(queued.call_args.args[1], run_id)
         self.assertEqual(send.call_count, 1)
@@ -852,22 +858,40 @@ class Flow(unittest.TestCase):
         self.assertEqual(grow.get_task_run('app', run_id)['status'], 'finish')
         self.assertFalse(self.db.hlen(lib.pending('app') + ':failed'))
 
+    def test_manual_queue_retry_clears_only_the_source_notification(self):
+        queued, _, _ = self.prepare_notification()
+        queued.side_effect = [TimeoutError(), None]
+        loops.dispatch('app')
+        run_id = queued.call_args.args[1]
+        key = 'seenical:monitor:failed:app:notification:'
+        self.assertEqual(self.db.get(key + 'triage'), b'1')
+        loops.monitor.outcome('app', 'notification', 'writer', False)
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'ok')
+        self.assertFalse(self.db.exists(key + 'triage'))
+        self.assertEqual(self.db.get(key + 'writer'), b'1')
+
     def test_queue_timeout_after_worker_claim_cannot_overwrite_result(self):
         queued, send, model = self.prepare_notification()
         def timeout(*args):
             loops.execute(*args)
             raise TimeoutError()
         queued.side_effect = timeout
-        loops.dispatch('app')
-        loops.reconcile_delivery('app', 1, 'triage', verified_mid=123)
+        with patch.object(loops.monitor, 'triggered') as counted:
+            loops.dispatch('app')
+            self.assertFalse(self.db.hlen(lib.pending('app') + ':failed'))
+            self.assertFalse(self.db.exists('seenical:monitor:failed:app:notification:triage'))
+            loops.reconcile_delivery('app', 1, 'triage', verified_mid=123)
+            counted.assert_called_once()
         queued.assert_called_once()
         model.assert_called_once()
         self.assertEqual(grow.get_task_run('app', queued.call_args.args[1])['status'], 'finish')
 
     def test_archive_trigger_delivery_and_repeated_decision(self):
         queued, send, model = self.prepare_notification()
-        loops.dispatch('app')
-        loops.dispatch('app')
+        with patch.object(loops.monitor, 'triggered') as triggered:
+            loops.dispatch('app')
+            loops.dispatch('app')
+            triggered.assert_called_once()
         self.assertEqual(queued.call_count, 1)
         run = grow.get_task_run('app', queued.call_args.args[1])
         self.assertEqual(json.loads(run['material_input_snapshot'])['usage_source'], 'wechat')
@@ -1183,7 +1207,11 @@ class Flow(unittest.TestCase):
         loops.dispatch('app')
         loops.dispatch('app')
         self.assertEqual(self.db.hlen(lib.pending('app') + ':failed'), 1)
+        key = 'seenical:monitor:failed:app:notification:triage'
+        loops.notify('app', session, dict(embedding_uuid='other'))
+        self.assertEqual(self.db.get(key), b'1')
         loops.reconcile_delivery('app', 1, 'triage', verified_mid=55)
+        self.assertFalse(self.db.exists(key))
         self.assertEqual(send.call_count, 1)
         self.assertFalse(self.db.hlen(lib.pending('app') + ':failed'))
 
@@ -2210,6 +2238,89 @@ class Flow(unittest.TestCase):
         self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],2)
         self.assertEqual(model.call_count,2)
 
+    def test_interval_submission_failure_is_separate_from_agent_execution(self):
+        queued, _, _ = self.checklist(interval=True)
+        loops.api('schedule', 'app', dict(task_id=self.tid, expected_revision=self.edit['expected_revision'],
+                                          schedule='on'))
+        self.db.hset(grow.get_task_key('app', self.tid), 'next_at', 1)
+        key = 'seenical:monitor:failed:app:schedule:' + str(self.tid)
+        loops.monitor.outcome('app', 'LOOP', self.tid, False)
+        with patch.object(loops, 'enqueue', side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            loops.dispatch('app')
+        with patch.object(loops, 'enqueue', side_effect=ValueError('checklist_busy')):
+            loops.dispatch('app')
+        self.assertEqual(self.db.get(key), b'1')
+        with patch.object(grow, 'is_deduct_failed', return_value=True), patch.object(loops.monitor, 'notify') as alert:
+            for _ in range(2):
+                loops.dispatch('app')
+            alert.assert_called_once()
+            self.assertEqual(self.db.get(key), b'3')
+        queued.assert_not_called()
+        loops.dispatch('app')
+        queued.assert_called_once()
+        self.assertFalse(self.db.exists(key))
+        self.assertEqual(self.db.get('seenical:monitor:failed:app:LOOP:' + str(self.tid)), b'1')
+
+    def test_interval_queue_retry_clears_only_after_dispatch(self):
+        queued, _, _ = self.checklist(interval=True)
+        loops.api('schedule', 'app', dict(task_id=self.tid, expected_revision=self.edit['expected_revision'],
+                                          schedule='on'))
+        self.db.hset(grow.get_task_key('app', self.tid), 'next_at', 1)
+        key = 'seenical:monitor:failed:app:schedule:' + str(self.tid)
+        queued.side_effect = [TimeoutError(), TimeoutError(), None]
+        with self.assertRaises(TimeoutError):
+            loops.dispatch('app')
+        run_id = queued.call_args.args[1]
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'error')
+        self.assertEqual(self.db.get(key), b'1')
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'ok')
+        self.assertFalse(self.db.exists(key))
+        self.assertEqual(queued.call_count, 3)
+
+    def test_scheduled_writing_queue_alert_and_retry(self):
+        task = grow.get_task_key('app', '7')
+        self.db.hset(task, mapping=dict(schedule='on', cycle_type='cycle', article_count=1))
+        self.stub('lanying_grow_ai.loop_ontology_site')
+        self.stub('lanying_grow_ai._task_run_notification_route', {})
+        self.stub('lanying_seenical_materials.set_references', [])
+        self.stub('lanying_seenical_materials.release_owner')
+        queue = self.stub('lanying_tasks.grow_ai_run_task.apply_async')
+        queue.side_effect = [TimeoutError(), TimeoutError(), TimeoutError(), None, None]
+        key = 'seenical:monitor:failed:app:schedule:7'
+        with patch.object(loops.monitor, 'notify') as alert:
+            for _ in range(3):
+                grow.handle_schedule(dict(module='lanying_grow_ai', args=dict(app_id='app', task_id='7')))
+            alert.assert_called_once()
+            self.assertEqual(self.db.get(key), b'3')
+        run_id = queue.call_args.kwargs['args'][1]
+        self.assertEqual(grow.get_task_run('app', run_id)['dispatch_state'], 'cancelled')
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'ok')
+        self.assertFalse(self.db.exists(key))
+        loops.monitor.outcome('app', 'schedule', '7', False)
+        grow.handle_schedule(dict(module='lanying_grow_ai', args=dict(app_id='app', task_id='7')))
+        self.assertFalse(self.db.exists(key))
+        self.assertEqual(queue.call_count, 5)
+
+    def test_scheduled_writing_lost_ack_counts_confirmed_dispatch_once(self):
+        self.db.hset(grow.get_task_key('app', '7'), mapping=dict(schedule='on', cycle_type='cycle', article_count=1))
+        self.stub('lanying_grow_ai.loop_ontology_site')
+        self.stub('lanying_grow_ai._task_run_notification_route', {})
+        self.stub('lanying_seenical_materials.set_references', [])
+        queue = self.stub('lanying_tasks.grow_ai_run_task.apply_async')
+
+        def timeout(args, countdown):
+            self.assertTrue(grow.transition_run_dispatch(*args))
+            raise TimeoutError()
+
+        queue.side_effect = timeout
+        loops.monitor.outcome('app', 'schedule', '7', False)
+        with patch.object(loops.monitor, 'triggered') as counted:
+            result = grow.run_task('app', '7', scheduled=True, adopt_seenical=True)
+            self.assertEqual(result['result'], 'ok')
+            counted.assert_called_once_with('app', '7', result['data']['task_run_id'])
+        self.assertFalse(self.db.exists('seenical:monitor:failed:app:schedule:7'))
+        queue.assert_called_once()
+
     def test_checklist_interval_exhaustion(self):
         queued, send, model = self.checklist(interval=True)
         revision=loops.api('schedule','app',dict(task_id=self.tid,expected_revision=self.edit['expected_revision'],
@@ -2335,6 +2446,67 @@ class Flow(unittest.TestCase):
         self.roster.side_effect = lambda *args: []
         loops.execute(*queued.call_args.args)
         model.assert_called_once()
+
+    def test_message_queue_lost_ack_after_worker_claim_is_not_a_failure(self):
+        queued, _, model = self.collaboration('current')
+        key = 'seenical:monitor:failed:app:message:' + str(self.tid)
+
+        def timeout(*args):
+            loops.execute(*args)
+            raise TimeoutError()
+
+        queued.side_effect = timeout
+        with patch.object(loops.monitor, 'notify') as alert, patch.object(loops.monitor, 'triggered') as counted:
+            for mid in (111, 112, 113, 113):
+                self.assertTrue(loops.sessions.on_message(dict(self.msg, msgId=mid)))
+            self.assertFalse(self.db.exists(key))
+            alert.assert_not_called()
+            self.assertEqual(counted.call_count, 3)
+        self.assertEqual(queued.call_count, 3)
+        self.assertEqual(model.call_count, 3)
+        for call in queued.call_args_list:
+            self.assertEqual(grow.get_task_run('app', call.args[1])['status'], 'finish')
+
+    def test_message_queue_alert_ignores_duplicates_and_clears_on_retry(self):
+        queued, _, model = self.collaboration('current')
+        key = 'seenical:monitor:failed:app:message:' + str(self.tid)
+        self.assertTrue(loops.sessions.on_message(self.msg))
+        queued.side_effect = [TimeoutError(), TimeoutError(), TimeoutError(), None]
+        with patch.object(loops.monitor, 'notify') as alert:
+            for mid in (112, 113, 114):
+                self.assertTrue(loops.sessions.on_message(dict(self.msg, msgId=mid)))
+                self.assertTrue(loops.sessions.on_message(self.msg))
+            alert.assert_called_once()
+            self.assertEqual(self.db.get(key), b'3')
+        run_id = queued.call_args.args[1]
+        self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'ok')
+        self.assertFalse(self.db.exists(key))
+        self.assertEqual(queued.call_count, 5)
+        model.assert_not_called()
+
+    def test_writing_message_queue_ignores_replay_and_recovers_on_new_message(self):
+        self.prepare_writing_event('off')
+        task = grow.get_task_key('app', '7')
+        rule = dict(sources=['current'], chat_types=['group'], messages=['text'])
+        trigger = dict(kind='event', session=dict(message_rules=[rule]))
+        self.db.hset(task, 'task_config', json.dumps(dict(trigger=trigger)))
+        session = loops.bound('app', grow.get_task('app', '7'))
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings', [session])
+        self.stub('lanying_im_api.filter_group_member_ids', ['55'])
+        self.stub('lanying_chatbot.get_user_chatbot_id')
+        msg = dict(appId='app', type='GROUPCHAT', ctype='TEXT', content='Topic',
+                   to=dict(uid=session['conversation_id']), metaTimestamp=str(int(time.time()*1000)+10),
+                   **{'from': dict(uid='55')})
+        ok = dict(result='ok', data=dict(task_run_id='r'))
+        run = self.stub('lanying_grow_ai.run_task')
+        run.side_effect = [ok, dict(result='error'), ok]
+        key = 'seenical:monitor:failed:app:message:7'
+        for mid in (101, 102, 101):
+            self.assertTrue(loops.sessions.on_message(dict(msg, msgId=mid)))
+        self.assertEqual(self.db.get(key), b'1')
+        self.assertTrue(loops.sessions.on_message(dict(msg, msgId=103)))
+        self.assertFalse(self.db.exists(key))
+        self.assertEqual(run.call_count, 3)
 
     def test_console_message_context_and_original_time(self):
         queued, _, _ = self.collaboration('admin')
@@ -2548,6 +2720,21 @@ class Flow(unittest.TestCase):
             self.assertEqual(caps['session_collection'], 1)
             self.assertEqual(caps['task_delivery_mentions'], 1)
             self.assertEqual(caps['writing_library_only'], 0)
+
+    def test_intake_probe_is_independent_of_beat_and_only_records_completed_ticks(self):
+        import lanying_tasks as tasks
+        from celery.worker.heartbeat import Heart
+        sender = Heart(MagicMock(), MagicMock())
+        self.assertIsNot(tasks.monitor.heartbeat_pool, grow.executor)
+        with patch.object(tasks.monitor.heartbeat_pool, 'submit') as submit:
+            sender.start()
+            sender.start()
+            submit.assert_called_once_with(tasks.monitor.check_heartbeat)
+        with patch.object(lib, 'tick', side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            tasks.seenical_intake_tick()
+        self.assertFalse(self.db.exists(tasks.monitor.HEARTBEAT))
+        tasks.seenical_intake_tick()
+        self.assertTrue(self.db.exists(tasks.monitor.HEARTBEAT))
 
     def test_tick_discovers_products_once_and_continues_after_errors(self):
         self.prepare_notification()

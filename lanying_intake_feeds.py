@@ -10,6 +10,7 @@ import lanying_embedding as emb
 import lanying_feed_reader as reader
 import lanying_intake_library as intake
 import lanying_redis
+import lanying_background_usage as monitor
 from lanying_wechat_archive import window
 import lanying_workspace_sync as sync
 
@@ -355,6 +356,7 @@ def check(app, uid, sid):
             source.update(status='failed', last_error=error)
             if db.exists(prefix + ':pending'):
                 source['_flush_at'] = now + 1800
+        monitor.outcome(app, source['kind'], sid, source['status'] == 'idle')
         source.pop('_manual', None)
         if fetch and source['enabled']:
             source['next_check_at'] = int(time.time()) + source['poll_minutes'] * 60

@@ -1,4 +1,5 @@
 import lanying_redis
+import lanying_background_usage as monitor
 import lanying_github_hosting as hosting
 import lanying_site_languages as site_languages
 import lanying_site_template as site_template
@@ -1631,6 +1632,8 @@ def send_task_run_notification(app_id, task_run_id, event):
             return int(task_run.get(
                 'notification_started_message_id' if event == 'started'
                 else 'notification_result_message_id', 0) or 0)
+        if event in ('success', 'failed'):
+            monitor.outcome(app_id, 'LOOP', task_run['task_id'], event == 'success')
         conversation_type = str(task_run.get('notification_conversation_type', ''))
         conversation_id = str(task_run.get('notification_conversation_id', ''))
         from_user_id = str(task_run.get('notification_from_user_id', ''))
@@ -1851,24 +1854,26 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
         set_admin_token(app_id)
         from lanying_tasks import grow_ai_run_task
         grow_ai_run_task.apply_async(args=[app_id, task_run_id, dispatch_id], countdown=countdown)
-        logging.info(f"run task finish | app_id:{app_id}, task_id:{task_id}, task_run_id:{task_run_id}")
-        return {
-            'result': 'ok',
-            'data':{
-                'task_run_id': task_run_id
-            }
-        }
     except materials.MaterialError as e:
         if task_run_id:
             cancel_unclaimed_run(app_id, task_run_id, dispatch_id)
         return {'result': 'error', 'message': str(e)}
     except Exception as e:
         logging.exception(e)
-        if task_run_id and not cancel_unclaimed_run(app_id, task_run_id, dispatch_id):
-            run = get_task_run(app_id, task_run_id) or {}
-            if run.get('dispatch_id') == dispatch_id and run.get('dispatch_state') == 'claimed':
-                return {'result': 'ok', 'data': {'task_run_id': task_run_id}}
-        return {'result': 'error', 'message': 'internal error'}
+        if not task_run_id or cancel_unclaimed_run(app_id, task_run_id, dispatch_id):
+            if task_run_id and scheduled and not writing_change:
+                monitor.outcome(app_id, 'schedule', task_id, False)
+            return {'result': 'error', 'message': 'internal error'}
+        run = get_task_run(app_id, task_run_id) or {}
+        if run.get('dispatch_id') != dispatch_id or run.get('dispatch_state') != 'claimed':
+            return {'result': 'error', 'message': 'internal error'}
+
+    if scheduled:
+        if not writing_change:
+            monitor.outcome(app_id, 'schedule', task_id, True)
+        monitor.triggered(app_id, task_id, task_run_id)
+    logging.info(f"run task finish | app_id:{app_id}, task_id:{task_id}, task_run_id:{task_run_id}")
+    return {'result': 'ok', 'data': {'task_run_id': task_run_id}}
 
 def run_cycle_task(app_id, task_id):
     logging.info(f"run_cycle_task run | app_id:{app_id}, task_id:{task_id}")
@@ -4281,6 +4286,8 @@ def task_run_retry(app_id, task_run_id):
         latest = get_task_run(app_id, task_run_id) or {}
         if latest.get('dispatch_id') != dispatch_id or latest.get('dispatch_state') != 'claimed':
             return {'result': 'error', 'message': 'task queue unavailable'}
+    if not change and snapshot.get('usage_trigger') == 'interval' and task_run.get('dispatch_state') == 'cancelled':
+        monitor.outcome(app_id, 'schedule', task_run['task_id'], True)
     return {'result': 'ok', 'data':{'success': True}}
 
 def get_download_file(file_sign):

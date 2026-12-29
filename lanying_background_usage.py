@@ -1,13 +1,21 @@
 """Best-effort operational alerts. Never settle quota or change a task from here."""
 import json
 import logging
+import math
+import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 
 import lanying_redis
+import lanying_slack
 
 PREFIX = 'seenical:monitor:'
 CHANNELS = ('wechat', 'rss', 'github', 'website', 'session', 'library', 'message', 'materials')
+HEARTBEAT = PREFIX + 'intake:last'
+# Celery's prefork parent must not start threads in the pool used by children.
+heartbeat_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='intake-heartbeat')
 
 
 def best_effort(fn):
@@ -18,6 +26,11 @@ def best_effort(fn):
         except Exception as exc:
             logging.warning('Background monitor unavailable operation=%s error=%s', fn.__name__, type(exc).__name__)
     return guarded
+
+
+def label(value):
+    # Do not put custom model names, message bodies, URLs or Slack markup in alerts.
+    return str(value) if re.fullmatch(r'[a-zA-Z0-9_.-]{1,96}', str(value)) else '-'
 
 
 def channel(doc):
@@ -68,3 +81,101 @@ def trace(config, app, trace_id, *, save=False):
         raw = lanying_redis.get_redis_connection().get(key)
         if raw:
             config['_background_usage'] = json.loads(raw)
+
+
+def notify(db, scope, text, level=0, *, pool=None):
+    channel = 'LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL'
+    if not os.getenv(channel):
+        channel = 'LANYING_CONNECTOR_SLACK_NOTIFY_URL'
+    key = f'{PREFIX}sent:{scope}:{level}'
+    if not os.getenv(channel) or not db.set(key, 1, nx=True, ex=60):
+        return
+
+    @best_effort
+    def delivered():
+        db.set(key, 1, ex=600)
+
+    lanying_slack.submit_alert(text, channel, delivered, pool)
+
+
+def windows(scopes, amount, tokens, context):
+    """Current minute and previous nine. Buckets expire even for one-off tasks."""
+    db = lanying_redis.get_redis_connection()
+    minute = int(time.time() // 60)
+    fields = [('value', amount)]
+    if tokens is not None:
+        fields.append(('tokens', tokens))
+    with db.pipeline(transaction=False) as pipe:
+        for scope, _, _ in scopes:
+            key = PREFIX + scope
+            for field, value in fields:
+                keys = [f'{key}:{field}:{minute-i}' for i in range(10)]
+                pipe.incrbyfloat(keys[0], value)
+                pipe.expire(keys[0], 660)
+                pipe.mget(keys)
+        # Only sum the MGET replies, skipping the increment and TTL acknowledgements.
+        totals = iter(sum(float(v or 0) for v in values) for values in pipe.execute()[2::3])
+    for scope, name, threshold in scopes:
+        total = round(next(totals), 6)
+        used = int(next(totals)) if tokens is not None else None
+        if total <= threshold:
+            continue
+        detail = f'{total:.4f} 点，{used} Token' if used is not None else f'{int(total)} 次'
+        notify(db, scope, f'【Seenical】{name} 近 10 分钟 {detail}，阈值 {threshold}。'
+                          f'本次触发 {context}', int(math.log2(total / threshold)))
+
+
+@best_effort
+def usage(entry):
+    info = entry['extra_metadata']['background']
+    app = label(entry['app_id'])
+    task = label(info.get('task_id', ''))
+    scopes = [('all', '全平台后台用量', 200), (f'app:{app}', f'APP {app} 后台用量', 50)]
+    if task != '-':
+        scopes.append((f'loop:{app}:{task}', f'APP {app} LOOP {task} 用量', 20))
+    if entry['model_type'] == 'embedding':
+        scopes.append((f'index:{app}', f'APP {app} 后台向量用量', 30))
+    model = label(entry['model']) if entry['api_key_type'] == 'share' else '自有密钥'
+    context = (f"APP {app}，LOOP {task}，运行 {label(info.get('run_id', ''))}，"
+               f"{label(info['kind'])}/{label(info.get('trigger', ''))}/{label(info.get('source', ''))}，"
+               f"模型 {model}")
+    windows(scopes, entry['quota'], entry['total_tokens'], context)
+
+
+@best_effort
+def triggered(app, task, run_id):
+    app = label(app)
+    windows([(f'runs:{app}', f'APP {app} 自动触发', 50)], 1, None,
+            f'LOOP {label(task)}，运行 {label(run_id)}')
+
+
+@best_effort
+def outcome(app, kind, identifier, success):
+    db = lanying_redis.get_redis_connection()
+    scope = f'failed:{app}:{kind}:{identifier}'
+    key = PREFIX + scope
+    if success:
+        db.delete(key)
+        return
+    with db.pipeline() as pipe:
+        pipe.incr(key)
+        pipe.expire(key, 7 * 86400)
+        count = pipe.execute()[0]
+    if count >= 3:
+        notify(db, scope, f'【Seenical】APP {label(app)} {kind} {label(identifier)} 连续失败 {count} 次')
+
+
+@best_effort
+def heartbeat():
+    lanying_redis.get_redis_connection().set(HEARTBEAT, int(time.time()))
+
+
+@best_effort
+def check_heartbeat():
+    db = lanying_redis.get_redis_connection()
+    now = int(time.time())
+    last = db.get(HEARTBEAT)
+    if last is None:
+        db.set(HEARTBEAT, now, nx=True)  # Allow five minutes for first deployment.
+    elif now - int(last) > 300:
+        notify(db, 'intake', f'【Seenical】资料巡检已 {now - int(last)} 秒未完成，请检查 Beat 和慢队列', pool=heartbeat_pool)

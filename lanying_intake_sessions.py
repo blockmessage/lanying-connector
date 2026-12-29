@@ -9,6 +9,7 @@ import time
 import lanying_agent_tools_storage as storage
 import lanying_im_api as im
 import lanying_redis
+import lanying_background_usage as monitor
 import lanying_seenical_materials as materials
 
 
@@ -204,6 +205,8 @@ def dispatch(app, session, change):
         else:
             submit_writing(app, plan, sid, change)
     except Exception as error:
+        if str(error) not in ('task_changed', 'checklist_busy'):
+            monitor.outcome(app, change['origin'], plan['task_id'], False)
         if change['origin'] != 'message':
             raise
         # A verified message belongs to the LOOP even if the queue receipt is lost.

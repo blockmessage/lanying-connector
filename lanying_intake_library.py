@@ -372,9 +372,12 @@ def tick():
     db = lanying_redis.get_redis_stack_connection()
     for product in db.smembers(PRODUCTS):
         app = product.decode()
+        completed = True
         for fn in (cleanup_accounts, flush, dispatch, periodic, schedule):
             try:
                 fn(app)
             except Exception as error:
+                completed = False
                 logging.warning('Seenical intake deferred app=%s stage=%s error=%s',
                                 app, fn.__name__, type(error).__name__)
+        monitor.outcome(app, 'intake', 'tick', completed)

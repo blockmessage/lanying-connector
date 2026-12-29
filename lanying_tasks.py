@@ -8,12 +8,12 @@ if _SERVICES_DIR not in sys.path:
     sys.path.append(_SERVICES_DIR)
 
 from flask import Flask
-from concurrent.futures import ThreadPoolExecutor
 import lanying_config
 import time
 import lanying_redis
+import lanying_background_usage as monitor
 from celery import Celery
-from celery.signals import worker_process_init
+from celery.signals import worker_process_init, heartbeat_sent
 import logging
 import lanying_file_storage
 import lanying_embedding
@@ -73,6 +73,15 @@ slow_queue.conf.beat_schedule = {
         'schedule': crontab(minute='*/10')
     }
 }
+
+
+@heartbeat_sent.connect
+def watch_intake(sender=None, **kwargs):
+    # Independent of Beat and the slow queue. Only throttle this worker's probe locally.
+    now = time.monotonic()
+    if now >= getattr(sender, '_intake_probe_at', 0):
+        sender._intake_probe_at = now + 60
+        monitor.heartbeat_pool.submit(monitor.check_heartbeat)
 
 
 @worker_process_init.connect
@@ -206,6 +215,7 @@ def seenical_agent_run(app, run_id, body, change):
 def seenical_intake_tick():
     import lanying_intake_library
     lanying_intake_library.tick()
+    monitor.heartbeat()
 
 
 @slow_queue.task

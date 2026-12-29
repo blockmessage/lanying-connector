@@ -11,6 +11,7 @@ from redis.exceptions import WatchError
 import lanying_embedding as emb
 import lanying_intake_library as intake
 import lanying_redis
+import lanying_background_usage as monitor
 import lanying_wechat_archive as archive
 import lanying_wechat_chatbot as wx
 
@@ -449,7 +450,9 @@ def flush(app):
                     pipe.hset(key, mapping={'last_checked_at': now, 'sync_status': status,
                                             **({'last_archived_at': now, 'last_batch_id': name[:-3]} if groups else {})})
                     pipe.execute()
+                monitor.outcome(app, 'wechat', bid, True)
         except Exception as error:
             if str(error) != 'workspace_busy' and db.exists(key):
+                monitor.outcome(app, 'wechat', bid, False)
                 db.hset(key, mapping={'sync_status': 'failed', 'last_error': 'archive_unavailable'})
             logging.warning('Archive deferred app=%s binding=%s error=%s', app, bid, type(error).__name__)

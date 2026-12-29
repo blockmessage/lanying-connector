@@ -15,6 +15,7 @@ import lanying_intake_library as library
 import lanying_intake_checklist as checklist
 import lanying_intake_sessions as sessions
 import lanying_redis
+import lanying_background_usage as monitor
 import lanying_seenical_intake as intake
 
 
@@ -183,6 +184,8 @@ def submit_writing(app, plan, sid, change):
         db.hdel(key, field)
         raise ValueError('writing_queue_failed')
     db.hset(key, field, result['data']['task_run_id'])
+    if change.get('origin'):
+        monitor.outcome(app, change['origin'], tid, True)
 
 
 def validate(config):
@@ -403,6 +406,12 @@ def enqueue(app, plan, kind, token, body='', change=None, request=None):
             new_run(pipe, app, plan, run_id, kind, body, change, **progress)
         pipe.execute()
     dispatch_run(app, run_id, body, change)
+    if kind == 'interval':
+        monitor.outcome(app, 'schedule', tid, True)
+    elif change and change.get('origin'):
+        monitor.outcome(app, change['origin'], tid, True)
+    if kind != 'manual':
+        monitor.triggered(app, tid, run_id)
     return {'task_run_id': run_id}
 
 
@@ -415,7 +424,10 @@ def dispatch_run(app, run_id, body, change):
     except Exception:
         with db.pipeline() as pipe:
             pipe.watch(run_key)
-            if pipe.hget(run_key, 'status') == b'wait' and not pipe.hexists(run_key, 'claimed'):
+            status, claimed = pipe.hmget(run_key, 'status', 'claimed')
+            if claimed:
+                return  # The worker accepted the job even though the producer lost the receipt.
+            if status == b'wait':
                 pipe.multi()
                 pipe.hset(run_key, mapping={'status': 'error', 'error_code': 'queue_unavailable'})
                 pipe.execute()
@@ -440,7 +452,7 @@ def check_plan(app, plan, run, change):
     if (not plan or plan.get('task_kind') != 'agent_task' or plan['revision'] != int(run['task_revision'])
             or (run['trigger_kind'] != 'manual' and plan['schedule'] != 'on')):
         raise ValueError('task_changed')
-    dst, target, _ = destination(app, plan, change)
+    dst, target, access = destination(app, plan, change)
     if 'checklist_end' in run:
         if (plan.get('checklist_run_id') != run['task_run_id'] or
                 checklist.progress(plan) != int(run['checklist_completed'])):
@@ -450,7 +462,7 @@ def check_plan(app, plan, run, change):
         verify_file(app, change)
     if run.get('destination_id') and dst['conversation_id'] != run['destination_id']:
         raise ValueError('target_changed')
-    return dst, target
+    return dst, target, access
 
 
 def retry(app, run_id, *, verified_mid=None):
@@ -475,12 +487,13 @@ def retry(app, run_id, *, verified_mid=None):
                 pipe.hset(key, mapping=dict(status='finish', delivery_status='sent', message_id=verified_mid))
                 pipe.hdel(key, 'error_code', 'agent_input')
                 pipe.execute()
+                monitor.outcome(app, 'LOOP', run['task_id'], True)
                 return {'result': 'ok', 'data': {'success': True, 'task_run_id': run_id}}
         elif not can_retry(run):
             raise ValueError('retry_unavailable')
         body, change = json.loads(run['agent_input'])
         plan = grow.get_task(app, run['task_id'])
-        check_plan(app, plan, run, change)
+        _, _, access = check_plan(app, plan, run, change)
         if not run.get('proposal') and (grow.is_deduct_failed(app) or grow.loop_violation(app, plan, plan['task_id'])):
             raise ValueError('loop_unavailable')
         pipe.multi()
@@ -488,6 +501,13 @@ def retry(app, run_id, *, verified_mid=None):
         pipe.hset(key, mapping={'status': 'wait', 'delivery_status': 'pending'})
         pipe.execute()
     dispatch_run(app, run_id, body, change)
+    if run.get('error_code') == 'queue_unavailable':
+        if run['trigger_kind'] == 'interval':
+            monitor.outcome(app, 'schedule', run['task_id'], True)
+        elif change and change.get('origin'):
+            monitor.outcome(app, change['origin'], run['task_id'], True)
+        elif access:
+            monitor.outcome(app, 'notification', access[0]['seenical_session_id'], True)
     return {'result': 'ok', 'data': {'success': True, 'task_run_id': run_id}}
 
 
@@ -537,6 +557,18 @@ def verify_file(app, change):
 
 
 def notify(app, session, change):
+    # A pending recipient covers both notification and any resulting LOOP submission.
+    sid = session['seenical_session_id']
+    try:
+        delivered = _notify(app, session, change)
+    except Exception:
+        monitor.outcome(app, 'notification', sid, False)
+        raise
+    if delivered:
+        monitor.outcome(app, 'notification', sid, True)
+
+
+def _notify(app, session, change):
     uid = change['embedding_uuid']
     if session['conversation_type'] != 'GROUPCHAT' or session['app_id'] != str(app):
         return
@@ -570,17 +602,16 @@ def notify(app, session, change):
     event = intake.library_event(dict(session, configuration={'knowledgeNotifications': [uid]}), change, receipt, msg)
     plan = grow.get_task(app, session['task_id']) if session.get('task_id') else None
     if not event or not plan or plan['schedule'] != 'on':
-        return
+        return True
     trigger = (plan.get('task_config') or {}).get('trigger')
-    if not trigger:
-        return
-    if (trigger['kind'] == 'event' and float(plan.get('enabled_since', 0)) <= change['created_at']
+    if (trigger and trigger['kind'] == 'event' and float(plan.get('enabled_since', 0)) <= change['created_at']
             and any(event['source'] in sessions.sources(rule) for rule in sessions.rules(trigger))
             and can_read_library(app, plan, uid)):
         if plan.get('task_kind') == 'agent_task':
             enqueue(app, plan, 'notification', change['ready_seq'], change=change)
         else:
             submit_writing(app, plan, sid, change)
+    return True
 
 
 def reconcile_delivery(app, seq, sid, *, verified_mid):
@@ -650,7 +681,11 @@ def dispatch(app):
                     pipe.multi()
                     pipe.hset(task_key, 'next_at', int(time.time()) + plan['cycle_interval'])
                     pipe.execute()
-            except ValueError:
+            except Exception as error:
+                if str(error) not in ('checklist_busy', 'task_changed'):
+                    monitor.outcome(app, 'schedule', tid, False)
+                if not isinstance(error, ValueError):
+                    raise  # Preserve the existing product-level recovery path.
                 logging.warning('Scheduled agent task unavailable app=%s task=%s', app, tid)
 
 
@@ -708,6 +743,7 @@ def finish(app, plan, key, status, mid=None, *, reconcile=False):
     if 'checklist' not in plan['task_config']:
         db.hset(key, mapping=fields)
         db.hdel(key, 'agent_input')
+        monitor.outcome(app, 'LOOP', plan['task_id'], True)
         return
     tid = plan['task_id']
     task_key = grow.get_task_key(app, tid)
@@ -739,6 +775,7 @@ def finish(app, plan, key, status, mid=None, *, reconcile=False):
         else:
             pipe.hdel(task_key, 'checklist_run_id')
         pipe.execute()
+    monitor.outcome(app, 'LOOP', tid, True)
     if next_id:
         dispatch_run(app, next_id, '', None)
 
@@ -759,7 +796,7 @@ def execute(app, run_id, body, change):
         if 'agent_input' in run:
             body, change = json.loads(run['agent_input'])
         plan = grow.get_task(app, run['task_id'])
-        dst, target = check_plan(app, plan, run, change)
+        dst, target, _ = check_plan(app, plan, run, change)
         if run.get('proposal'):
             return deliver(app, plan, dst, change, key, run['result_summary'], json.loads(run['proposal']))
         refs = []
@@ -840,6 +877,7 @@ def execute(app, run_id, body, change):
             error_code = 'delivery_unknown'
         db.hset(key, mapping={'status': 'error', 'error_code': error_code,
                               'delivery_status': 'unknown' if error_code == 'delivery_unknown' else 'failed'})
+        monitor.outcome(app, 'LOOP', run['task_id'], False)
         logging.warning('Agent task failed app=%s run=%s type=%s', app, run_id, type(error).__name__)
 
 

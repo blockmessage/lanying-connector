@@ -4355,6 +4355,47 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
         self.assertEqual('chat', captured[0]['model_type'])
         self.assertEqual('openai', captured[0]['vendor'])
 
+    def test_background_alerts_only_follow_settled_calls_and_preserve_amounts(self):
+        m = importlib.import_module('openai_service')
+        context = dict(kind='writing', task_id='215', run_id='215_20261225_1', trigger='interval')
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(m, 'executor', None))
+            stack.enter_context(mock.patch.object(m.lanying_redis, 'get_redis_connection', return_value=object(), create=True))
+            settle = stack.enter_context(mock.patch.object(m, '_record_quota_statistics', return_value=True))
+            for name in ('add_quota_used_statistic', 'maybe_trace_message_quota_usage', 'maybe_statistic_ai_capsule'):
+                stack.enter_context(mock.patch.object(m, name))
+            saved = stack.enter_context(mock.patch.object(m.lanying_operational_storage,
+                                         'append_message_quota_usage_log', return_value={'result': 'ok'}, create=True))
+            alerts = stack.enter_context(mock.patch.object(m.monitor, 'usage'))
+            def bill(config, kind='chat'):
+                m.add_message_statistic('app', config, {'model': 'actual', 'messages': []},
+                    {'usage': {'total_tokens': 2772, 'prompt_tokens': 2700, 'completion_tokens': 72}},
+                    {'api_key_type': 'share', 'type': kind, 'vendor': 'openai', 'quota': 0.43,
+                     'requested_model': 'previous', 'model': 'actual'})
+            bill({'product_id': 1})
+            ordinary = saved.call_args.args[0]
+            self.assertNotIn('background', ordinary['extra_metadata'])
+            alerts.assert_not_called()
+            config = dict(product_id=1, _background_usage=context)
+            bill(config)
+            row = saved.call_args.args[0]
+            self.assertEqual(row['quota'], 0.43)
+            self.assertEqual(row['extra_metadata'].pop('background'), context)
+            self.assertEqual(row, ordinary)
+            alerts.assert_called_once()
+            self.assertEqual(settle.call_count, 2)
+            settle.return_value = False
+            bill(config)
+            self.assertEqual(saved.call_count, 2)
+            alerts.assert_called_once()
+            settle.return_value = True
+            saved.side_effect = TimeoutError()
+            with mock.patch.object(m.logging, 'exception'):
+                bill(config, 'embedding')
+            self.assertEqual(alerts.call_count, 2)
+            self.assertEqual(alerts.call_args.args[0]['model_type'], 'embedding')
+            self.assertEqual(settle.call_count, 4)
+
     def test_ai_usage_attribution_reaches_existing_mysql_log_for_each_model_type(self):
         m = importlib.import_module('openai_service')
         attribution = {'feature': 'message_assist', 'call_id': 'call-1', 'user_id': '16',
