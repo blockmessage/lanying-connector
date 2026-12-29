@@ -1,4 +1,5 @@
 """Workspace/partition persistence. Every locator is scoped to its authenticated App."""
+import hashlib
 import json
 from sqlalchemy import text
 import lanying_seenical_materials as materials
@@ -96,7 +97,13 @@ def connections(app_id):
     return rows
 
 
-def public_view(app_id, workspace_id, skill_id=None):
+def file_revision(row):
+    # A decision is valid only for the two copies and conflict the admin reviewed.
+    fields = ('path_hash', 'source_id', 'base_sha', 'server_sha', 'remote_sha', 'status', 'error_code', 'removed')
+    return hashlib.sha256(json.dumps([row[k] for k in fields]).encode()).hexdigest()
+
+
+def public_view(app_id, workspace_id, skill_id=None, *, include_revision=False):
     row = load(app_id, workspace_id)
     result = _workspace_summary(row)
     result.update(configured=bool(row['repository_id']), files=[], warnings=json.loads(row.get('warnings_json') or '[]'))
@@ -108,6 +115,9 @@ def public_view(app_id, workspace_id, skill_id=None):
         result['binding'] = next((p for p in result['partitions'] if p['skill_id'] == skill_id), None)
         if binding:
             result['warnings'] = json.loads(binding.get('warnings_json') or '[]')
-            result['files'] = [{k: r[k] for k in ('path_hash', 'path', 'source_type', 'doc_id', 'status', 'error_code', 'removed')}
-                               for r in file_rows(app_id, binding)]
+            for row in file_rows(app_id, binding):
+                item = {k: row[k] for k in ('path_hash', 'path', 'source_type', 'doc_id', 'status', 'error_code', 'removed')}
+                if include_revision:
+                    item['file_revision'] = file_revision(row)
+                result['files'].append(item)
     return result

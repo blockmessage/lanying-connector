@@ -23,7 +23,7 @@ import lanying_writing_materials as exports
 from lanying_workspace_github import Repository, SyncError, blob_sha, decision, relative_path
 
 from lanying_workspace_store import (load, update, public_view, params, partitions, partition_view,
-                                     file_rows, connections)
+                                     file_rows, connections, file_revision)
 
 MAX_SCOPES = 20
 MAX_CYCLE_FILES = 20
@@ -234,18 +234,35 @@ def scheduled_candidates(after=''):
         return {'list': claimed}
 
 
+def check_product_partition(app_id, workspace):
+    """Use current grants, even if the caller opened the dialog before a scope edit."""
+    import lanying_product_raw as raw
+    if workspace.get('creation_key') != raw.creation_key(app_id):
+        return False
+    current = load(app_id, workspace['workspace_id'])
+    binding = next((p for p in partitions(app_id, current) if p['skill_id'] == workspace['skill_id']), None)
+    if (not raw.intake.collaboration(app_id) or not raw.active(current)
+            or current['repository_type'] != 'managed' or not binding or not binding['active']
+            or not raw.selected(raw.scope_view(current)['sync_scope'], 'sessions', binding['seenical_session_id'])):
+        raise SyncError('workspace_scope_unavailable')
+    return True
+
+
 def resolve(app_id, actor, data, workspace):
     """Re-admit a current reference, or confirm content against both current hashes."""
     action = data.get('choice')
     if action not in {'server', 'github', 'delete', 'retry', 'restore', 'relink'}:
         raise SyncError('invalid_workspace_choice')
     with locked(workspace['workspace_id']):
+        product = check_product_partition(app_id, workspace)
         entries = collect(app_id, actor, workspace)
         with materials._engine().connect() as conn:
             row = conn.execute(text('SELECT * FROM seenical_workspace_file WHERE app_id=:a AND workspace_id=:w AND skill_id=:s AND path_hash=:h'),
                                params(app_id, workspace, h=data.get('path_hash'))).mappings().first()
         if not row:
             raise SyncError('workspace_file_unavailable')
+        if product and data.get('expected_file_revision') != file_revision(row):
+            raise SyncError('workspace_preview_changed')
         current = entries.get((row['source_type'], row['doc_id']))
         if action in {'restore', 'relink'}:
             # Explicitly re-admit an authorized, current reference, not a retained
@@ -904,7 +921,8 @@ def operation(app_id, actor, name, data):
     workspace = load(app_id, data.get('workspace_id'))
     skill = data.get('skill_id')
     if name == 'status':
-        return public_view(app_id, workspace['workspace_id'], skill)
+        product = skill and check_product_partition(app_id, dict(workspace, skill_id=skill))
+        return public_view(app_id, workspace['workspace_id'], skill, include_revision=bool(product))
     if not workspace['repository_id']:
         raise SyncError('workspace_hosting_incomplete')
     if name == 'invite':

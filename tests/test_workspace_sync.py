@@ -668,6 +668,53 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(self.data['d'], b'original')
         self.assertEqual(self.row('d')['base_sha'], blob_sha(b'original'))
 
+    def test_product_delete_requires_confirmation_again_after_server_edit(self):
+        self.run_cycle()
+        del self.repo.files[self.remote_path(('conversation', 'd'))]
+        self.run_cycle()
+        row = self.row('d')
+        self.assertEqual(row['status'], 'confirm_delete_server')
+        decision = dict(choice='delete', path_hash=row['path_hash'], expected_file_revision=sync.file_revision(row))
+        self.data['d'] = b'edited'
+        self.run_cycle()
+        with mock.patch.object(sync, 'check_product_partition', return_value=True), \
+                self.assertRaisesRegex(SyncError, 'workspace_preview_changed'):
+            sync.resolve('a', {}, decision, self.partition())
+        self.assertFalse(self.row('d')['decision_json'])
+        self.remove.assert_not_called()
+
+    def test_product_decision_cannot_apply_to_a_later_sync(self):
+        import lanying_product_raw as raw
+        self.run_cycle()
+        path = self.remote_path(('conversation', 'd'))
+        self.data['d'] = b'server'
+        self.repo.files[path] = b'github'
+        self.run_cycle()
+        target = dict(workspace_id=WORKSPACE_ID, skill_id='writing-1')
+        workspace = dict(sync.load('a', WORKSPACE_ID), creation_key=raw.creation_key('a'),
+                         scopes_json=raw.GRANT, repository_type='managed')
+
+        def preview():
+            state = sync.operation('a', {}, 'status', target)
+            return next(f['file_revision'] for f in state['files'] if f['doc_id'] == 'd')
+
+        with mock.patch.object(raw.intake, 'collaboration', return_value=True), \
+                mock.patch.object(sync, 'load', return_value=workspace):
+            first = preview()
+        self.repo.files[path] = b'changed while reviewing'
+        self.run_cycle()
+        decision = dict(target, path_hash=self.row('d')['path_hash'], choice='server')
+        with mock.patch.object(raw.intake, 'collaboration', return_value=True), \
+                mock.patch.object(sync, 'load', return_value=workspace):
+            for stale in (decision, dict(decision, expected_file_revision=first)):
+                with self.assertRaisesRegex(SyncError, 'workspace_preview_changed'):
+                    sync.operation('a', {}, 'resolve', stale)
+            self.assertFalse(self.row('d')['decision_json'])
+            self.assertEqual(self.repo.files[path], b'changed while reviewing')
+            sync.operation('a', {}, 'resolve', dict(decision, expected_file_revision=preview()))
+        self.run_cycle()
+        self.assertEqual(self.repo.files[path], b'server')
+
     def test_two_sided_conflict_requires_fresh_confirmation(self):
         self.run_cycle()
         self.data['d'] = b'server'
@@ -1049,6 +1096,26 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(self.row('d')['status'], 'synced')
         self.assertEqual(sync.load('a', WORKSPACE_ID)['completed_generation'], 1)
         self.start.assert_not_called()
+
+
+class ProductPartitionAccessTest(unittest.TestCase):
+    def test_dialog_does_not_restore_a_withdrawn_grant(self):
+        import lanying_product_raw as raw
+        workspace = dict(workspace_id=WORKSPACE_ID, skill_id='skill', creation_key=raw.creation_key('a'),
+                         repository_id='123', repository_type='managed', scopes_json=raw.GRANT)
+        binding = dict(active=1, skill_id='skill', seenical_session_id='s')
+        with mock.patch.object(raw.intake, 'collaboration', return_value=True), \
+                mock.patch.object(sync, 'partitions', return_value=[binding]), \
+                mock.patch.object(sync, 'load', return_value=workspace):
+            sync.check_product_partition('a', workspace)
+            binding['active'] = 0
+            with self.assertRaisesRegex(SyncError, 'workspace_scope_unavailable'):
+                sync.operation('a', {}, 'status', dict(workspace_id=WORKSPACE_ID, skill_id='skill'))
+            with mock.patch.object(sync, 'locked', return_value=contextlib.nullcontext()), \
+                    mock.patch.object(sync, 'collect') as collect:
+                with self.assertRaisesRegex(SyncError, 'workspace_scope_unavailable'):
+                    sync.resolve('a', {}, dict(choice='github'), workspace)
+                collect.assert_not_called()
 
 
 if __name__ == '__main__':
