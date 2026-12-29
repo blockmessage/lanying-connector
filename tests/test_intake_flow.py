@@ -1872,6 +1872,230 @@ class Flow(unittest.TestCase):
                         to=dict(uid='88'), **{'from': dict(uid='55')})
         return queued, send, model
 
+    def checklist(self, items=None, interval=False):
+        queued, send, model = self.collaboration()
+        self.todo = items or [dict(kind='text', text='first'),dict(kind='text', text='second')]
+        self.spec = dict(delivery=dict(mode='notify',session_id='triage'), input=dict(kind='none'),
+                         trigger=dict(kind='interval' if interval else 'manual'),
+                         checklist=dict(items=self.todo,batch_size=2 if interval else 1))
+        plan = grow.get_task('app',self.tid)
+        self.edit = dict(task_id=self.tid, task_config=self.spec, task_prompt='Review',
+                         expected_revision=plan['revision'])
+        self.edit['expected_revision'] = loops.api('edit','app',self.edit)['revision']
+        self.go = dict(task_id=self.tid, submission_id='once', expected_run_revision=self.edit['expected_revision'],
+                       checklist_run='next' if interval else 'all', expected_checklist_completed=0)
+        return queued, send, model
+
+    def test_checklist_create_read_and_reject_bad_input(self):
+        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
+        config = dict(delivery=dict(mode='notify',session_id='s'), input=dict(kind='none'),
+                      trigger=dict(kind='manual'),checklist=dict(items=[dict(kind='text',text='one')],batch_size=1))
+        data = dict(name='review', chatbot_id='bot',task_prompt='review',task_kind='agent_task',
+                    cycle_type='none',task_config=config)
+        tid = str(loops.api('create','app',data)['task_id'])
+        plan = grow.get_task('app',tid)
+        self.assertEqual((plan['checklist_completed'],plan['schedule']),(0,'off'))
+        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='off'):
+            with self.assertRaises(ValueError):
+                loops.api('create','app',data)
+        for spec in (dict(items=[],batch_size=1),dict(config['checklist'],batch_size=True),
+                     dict(items=[dict(kind='text',text='one',url='private')],batch_size=1)):
+            with self.assertRaises(ValueError):
+                loops.api('create','app',dict(data,task_config=dict(config,checklist=spec)))
+        with self.assertRaises(ValueError):
+            loops.api('create','app',dict(data,task_config=dict(config,input={'kind':'message'})))
+
+    def test_checklist_one_claim_per_item_and_immutable_history(self):
+        queued, send, model = self.checklist()
+        result = loops.api('run','app',self.go)
+        self.assertEqual(loops.api('run','app',self.go),result)
+        for op, req in [('run',dict(self.go, submission_id='twice')),('edit',self.edit)]:
+            with self.assertRaises(ValueError):
+                loops.api(op,'app',req)
+        first = queued.call_args.args
+        loops.execute(*first)
+        loops.execute(*first)
+        self.assertEqual(queued.call_count,2)
+        self.assertEqual(model.call_count,1)
+        self.assertIn('first',model.call_args.args[3])
+        loops.execute(*queued.call_args.args)
+        self.assertIn('second',model.call_args.args[3])
+        self.assertEqual(send.call_count,2)
+        self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],2)
+        rows = grow.get_task_run_list('app', self.tid)['data']['list']
+        self.assertEqual([row['checklist_completed'] for row in rows],[2,1])
+        self.assertEqual([row['text_message_quota_usage'] for row in rows],[0.5,0.5])
+        self.assertEqual(loops.api('run','app',self.go),result)
+        self.todo[0]['text']='replace'
+        with self.assertRaises(ValueError):
+            loops.api('edit','app',self.edit)
+        self.todo[0]['text']='first'
+        self.todo.append(dict(kind='text',text='third'))
+        loops.api('edit','app',self.edit)
+        self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],2)
+
+    def test_failed_checklist_unlock_is_explicit_and_preserves_progress(self):
+        queued, send, model = self.checklist()
+        loops.api('run', 'app', self.go)
+        loops.execute(*queued.call_args.args)
+        args = queued.call_args.args
+        rid = args[1]
+        release = dict(task_id=self.tid, schedule='off', release_checklist_run_id=rid,
+                       expected_revision=self.edit['expected_revision'])
+        with self.assertRaises(ValueError):
+            loops.api('schedule', 'app', release)
+        answer = model.return_value['data']['messages'][0]
+        answer['content'] = 'invalid'
+        loops.execute(*args)
+        run = grow.get_task_run_list('app', self.tid)['data']['list'][0]
+        self.assertTrue(run['can_release_checklist'])
+        self.assertFalse(run['retryable'])
+        self.assertEqual(run['text_message_quota_usage'], 0.5)
+        with self.assertRaises(ValueError):
+            loops.retry('app', rid)
+        with self.assertRaises(ValueError):
+            loops.api('schedule', 'app', dict(release, release_checklist_run_id='stale'))
+        revision = loops.api('schedule', 'app', release)['revision']
+        self.assertNotIn('can_release_checklist', grow.get_task_run_list('app', self.tid)['data']['list'][0])
+        loops.execute(*args)
+        self.assertEqual((queued.call_count, model.call_count, send.call_count), (2, 2, 1))
+        self.assertEqual(grow.get_task('app', self.tid)['checklist_completed'], 1)
+        revision = loops.api('edit', 'app', dict(self.edit, expected_revision=revision))['revision']
+        answer['content'] = '{"no_action":true}'
+        loops.api('run', 'app', dict(self.go, submission_id='again', expected_run_revision=revision,
+                                    expected_checklist_completed=1))
+        loops.execute(*queued.call_args.args)
+        self.assertIn('second', model.call_args.args[3])
+        self.assertEqual(grow.get_task('app', self.tid)['checklist_completed'], 2)
+
+    def test_unlock_unknown_generation_pauses_interval_without_resubmitting(self):
+        queued, send, model = self.checklist(interval=True)
+        revision = loops.api('schedule', 'app', dict(task_id=self.tid, schedule='on',
+                             expected_revision=self.edit['expected_revision']))['revision']
+        plan = grow.get_task('app', self.tid)
+        rid = loops.enqueue('app', plan, 'interval', plan['next_at'])['task_run_id']
+        model.side_effect = TimeoutError()
+        loops.execute(*queued.call_args.args)
+        release = dict(task_id=self.tid, schedule='off', expected_revision=revision, release_checklist_run_id=rid)
+        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='other'):
+            with self.assertRaises(ValueError):
+                loops.api('schedule', 'app', release)
+        loops.api('schedule', 'app', release)
+        plan = grow.get_task('app', self.tid)
+        self.assertEqual((plan['schedule'], plan['checklist_completed']), ('off', 0))
+        self.assertNotIn('checklist_run_id', plan)
+        self.assertEqual((queued.call_count, model.call_count), (1, 1))
+        send.assert_not_called()
+
+    def test_checklist_retry_only_resends_and_stops_at_unknown_receipt(self):
+        queued, send, model = self.checklist()
+        rid = loops.api('run','app',self.go)['task_run_id']
+        send.side_effect=loops.im.IntakeRejected()
+        loops.execute(*queued.call_args.args)
+        self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],0)
+        loops.retry('app',rid)
+        send.side_effect=None
+        loops.execute(*queued.call_args.args)
+        self.assertEqual(model.call_count,1)
+        send.side_effect=TimeoutError()
+        args=queued.call_args.args
+        loops.execute(*args)
+        self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],1)
+        with self.assertRaises(ValueError):
+            loops.retry('app',args[1])
+        with self.assertRaises(ValueError):
+            loops.api('run','app',dict(self.go,submission_id='again', expected_checklist_completed=1))
+        with self.assertRaises(ValueError):
+            loops.api('schedule', 'app', dict(task_id=self.tid, schedule='off',
+                      release_checklist_run_id=args[1], expected_revision=self.edit['expected_revision']))
+        loops.retry('app',args[1],verified_mid=123)
+        self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],2)
+        self.assertEqual(model.call_count,2)
+
+    def test_checklist_interval_exhaustion_and_gate(self):
+        queued, send, model = self.checklist(interval=True)
+        revision=loops.api('schedule','app',dict(task_id=self.tid,expected_revision=self.edit['expected_revision'],
+                                                    schedule='on'))['revision']
+        self.go['expected_run_revision']=revision
+        for bad in [dict(checklist_run='all'),dict(input_text='x'),dict(expected_checklist_completed=1)]:
+            with self.assertRaises(ValueError):
+                loops.api('run','app',dict(self.go,**bad))
+        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='other'):
+            with self.assertRaises(ValueError):
+                loops.api('run','app',self.go)
+        plan=grow.get_task('app',self.tid)
+        loops.enqueue('app',plan,'interval',plan['next_at'])
+        with self.assertRaises(ValueError):
+            loops.api('run','app',self.go)
+        model.return_value['data']['messages'][0]['content']='{"no_action":true}'
+        loops.execute(*queued.call_args.args)
+        loops.execute(*queued.call_args.args)
+        plan=grow.get_task('app',self.tid)
+        self.assertEqual((plan['schedule'], plan['checklist_completed']),('off',2))
+        send.assert_not_called()
+
+    def test_checklist_pause_then_resume_preserves_paid_result(self):
+        queued,send,model = self.checklist(interval=True)
+        def schedule(mode):
+            rev = grow.get_task('app',self.tid)['revision']
+            loops.api('schedule','app',dict(task_id=self.tid,schedule=mode,expected_revision=rev))
+        schedule('on')
+        plan = grow.get_task('app',self.tid)
+        rid = loops.enqueue('app',plan,'interval',plan['next_at'])['task_run_id']
+        answer = model.return_value
+        def pause(*args):
+            schedule('off')
+            return answer
+        model.side_effect = pause
+        loops.execute(*queued.call_args.args)
+        send.assert_not_called()
+        with self.assertRaises(ValueError):
+            loops.retry('app',rid)
+        schedule('on')
+        model.side_effect = None
+        loops.retry('app',rid)
+        loops.execute(*queued.call_args.args)
+        self.assertEqual(model.call_count,1)
+        self.assertEqual(send.call_count,1)
+        self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],1)
+        loops.execute(*queued.call_args.args)
+        self.assertEqual(grow.get_task('app',self.tid)['schedule'],'off')
+
+    def test_checklist_version_and_revocation(self):
+        file=dict(kind='file',file_scope='library',embedding_uuid='11',doc_id='11-1',name='test')
+        queued, send, model=self.checklist([file])
+        self.assertTrue(file['file_revision'])
+        with self.assertRaises(ValueError):
+            self.todo.append(dict(file))
+            loops.api('edit','app',self.edit)
+        self.todo.pop()
+        rid=loops.api('run','app',self.go)['task_run_id']
+        self.mounts.return_value={}
+        loops.execute(*queued.call_args.args)
+        model.assert_not_called()
+        self.mounts.return_value=dict(embeddings={'Paige':['11']})
+        loops.retry('app',rid)
+        self.db.hincrby(emb.get_embedding_doc_info_key('11','11-1'),'file_revision',1)
+        loops.execute(*queued.call_args.args)
+        model.assert_not_called()
+        self.assertEqual(grow.get_task('app',self.tid)['checklist_completed'],0)
+
+    def test_checklist_session_version_and_scope(self):
+        file=dict(kind='file',file_scope='session',seenical_session_id='triage',doc_id='d',name='file.md')
+        self.stub('lanying_seenical_materials.reference_ids',['d'])
+        self.stub('lanying_seenical_materials.stored_document_metadata',
+                  dict(doc_id='d',index_doc_id='rev1',object_name='file'))
+        queued,send,model=self.checklist([file])
+        self.assertEqual(file['file_revision'],'rev1')
+        with self.assertRaises(ValueError):
+            loops.checklist.check_binding(grow.get_task('app',self.tid),'other')
+        self.source.return_value={'object':'file'}
+        self.reader.return_value=b'actual session text'
+        loops.api('run','app',self.go)
+        loops.execute(*queued.call_args.args)
+        self.assertIn('actual session text',model.call_args.args[3])
+        send.assert_called_once()
+
     def test_collaboration_collection_members_and_service_identities(self):
         self.collaboration()
         msg = dict(self.msg, ctype='FILE')

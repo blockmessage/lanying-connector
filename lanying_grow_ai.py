@@ -565,6 +565,8 @@ def create_task(task_setting: TaskSetting, run_immediately=True, *, adopt_seenic
     if writing_config is not None:
         fields.update(task_config=json.dumps(writing_config), schedule='off')
     if agent_config is not None:
+        if 'checklist' in agent_config:
+            fields['checklist_completed'] = 0
         fields.update(task_kind='agent_task', task_config=json.dumps(agent_config),
                       task_prompt=task_setting.prompt, schedule='off')
     fields['schedule_template'] = 'seenical' if adopt_seenical else 'growai'
@@ -1287,6 +1289,7 @@ def get_task_list(app_id):
             continue
         task_info = get_task(app_id, task_id)
         if task_info:
+            task_info.pop('checklist_run_id', None)
             if task_info.pop('git_pool', None):
                 task_info['git_titles'] = True
             if len(task_info['site_id_list']) > 0:
@@ -1322,7 +1325,7 @@ def get_task(app_id, task_id):
         dto = {}
         for key,value in info.items():
             if key in ['word_count_min', 'word_count_max', 'image_count', 'article_count',
-                       'cycle_interval', 'create_time', 'update_time', 'revision',
+                       'cycle_interval', 'create_time', 'update_time', 'revision', 'checklist_completed',
                        'article_cursor', "total_article_num"] \
                     or key.startswith('article_cursor_'):
                 dto[key] = int(value)
@@ -4843,7 +4846,12 @@ def get_task_run_list(app_id, task_id):
             if task_run_info.get('task_kind') == 'agent_task':
                 task_run_info['files'] = json.loads(task_run_info.get('files', '[]'))
                 task_run_info['input_count'] = int(task_run_info.get('input_count', 0))
-                from lanying_intake_loops import can_retry
+                from lanying_intake_loops import can_release, can_retry
+                if 'checklist_completed' in task_run_info:
+                    if task and task.get('checklist_run_id') == task_run_id and can_release(task_run_info):
+                        task_run_info['can_release_checklist'] = True
+                    task_run_info['checklist_completed'] = int(task_run_info['checklist_completed'])
+                    task_run_info.pop('checklist_end', None)
                 task_run_info['retryable'] = bool(task and can_retry(task_run_info)
                     and str(task['revision']) == task_run_info.get('task_revision'))
                 if task_run_info.get('effective_model'):

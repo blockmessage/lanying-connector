@@ -422,7 +422,7 @@ def get_task_list():
                                               writing_event=1, writing_library_only=1)
         from lanying_intake_library import collaboration
         if collaboration(app_id):
-            result['data']['capabilities'].update(session_collection=1, task_delivery_mentions=1,
+            result['data']['capabilities'].update(session_collection=1, task_checklist=1, task_delivery_mentions=1,
                                                   writing_library_only=0)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})

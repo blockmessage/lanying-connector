@@ -3104,6 +3104,12 @@ def bind_loop_conversation(app_id, actor, data):
     if validated.get('result') != 'ok':
         return validated
     value = validated['data']
+    if task.get('task_kind') == 'agent_task' and 'checklist' in (task.get('task_config') or {}):
+        from lanying_intake_checklist import check_binding
+        try:
+            check_binding(task, value['seenical_session_id'])
+        except ValueError:
+            return {'result':'error', 'message':'Check the task file scope and reload.'}
     saved = lanying_grow_ai.set_loop_conversation_binding(
         app_id, task_id, value)
     if saved.get('result') != 'ok':

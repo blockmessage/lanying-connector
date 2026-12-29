@@ -12,6 +12,7 @@ import lanying_config
 import lanying_grow_ai as grow
 import lanying_im_api as im
 import lanying_intake_library as library
+import lanying_intake_checklist as checklist
 import lanying_intake_sessions as sessions
 import lanying_redis
 import lanying_seenical_intake as intake
@@ -211,7 +212,7 @@ def submit_writing(app, plan, sid, change):
 
 
 def validate(config, app=None):
-    if not isinstance(config, dict) or set(config) - {'delivery', 'trigger', 'allowed_actions', 'input'}:
+    if not isinstance(config, dict) or set(config) - {'delivery', 'trigger', 'allowed_actions', 'input', 'checklist'}:
         raise ValueError('unsupported_task_config')
     delivery, trigger = config['delivery'], config['trigger']
     extra = set()
@@ -241,6 +242,10 @@ def validate(config, app=None):
 def save(app, data, current=None):
     config = data.get('task_config', (current or {}).get('task_config'))
     validate(config, app)
+    if 'checklist_completed' in data or 'checklist_run_id' in data:
+        raise ValueError('server_progress_only')
+    if 'checklist' in config or (current and 'checklist' in current['task_config']):
+        checklist.validate(app, config, data, current)
     if library.collaboration(app) and 'task_config' in data:
         sessions.validate_targets(app, data, current, config)
     prompt = data['task_prompt']
@@ -280,8 +285,55 @@ def update(app, plan, data, fields):
     expected = data.get('expected_revision')
     if type(expected) is not int or expected != plan['revision']:
         raise ValueError('reload_task')
-    grow._write_task_fields(lanying_redis.get_redis_connection(), grow.get_task_key(app, plan['task_id']),
-                            dict(fields, update_time=int(time.time())), expected)
+    db = lanying_redis.get_redis_connection()
+    key = grow.get_task_key(app, plan['task_id'])
+    old = plan['task_config'].get('checklist')
+    new = json.loads(fields['task_config']).get('checklist') if 'task_config' in fields else old
+    fields['update_time'] = int(time.time())
+    release = data.get('release_checklist_run_id')
+    if 'release_checklist_run_id' in data and not (old and library.collaboration(app)
+            and fields.get('schedule') == 'off' and 'enabled_since' in fields and release):
+        raise ValueError('invalid_checklist_release')
+    if old or new:
+        # Claim, edit and progress use the same watched task hash.
+        with db.pipeline() as pipe:
+            pipe.watch(key)
+            if (pipe.hget(key, 'revision') != str(expected).encode() or
+                    (old and pipe.hget(key, 'checklist_completed') != str(checklist.progress(plan)).encode())):
+                raise ValueError('reload_checklist')
+            active = lanying_redis.redis_hget(pipe, key, 'checklist_run_id')
+            pause = fields.get('schedule') == 'off' and 'enabled_since' in fields
+            resume = fields.get('schedule') == 'on' and 'enabled_since' in fields
+            if release and active != release:
+                raise ValueError('reload_checklist')
+            if active and (release or not pause):
+                run_key = grow.get_task_run_key(app, active)
+                pipe.watch(run_key)
+                run = grow.get_task_run(app, active)
+                if release:
+                    if not can_release(run):
+                        raise ValueError('checklist_busy')
+                elif (not run or not can_retry(run) or (run.get('proposal') and not resume)
+                        or (resume and plan['schedule'] != 'off')):
+                    raise ValueError('checklist_busy')
+            if new and not old:
+                fields['checklist_completed'] = 0
+            if new and len(new['items']) == plan.get('checklist_completed'):
+                fields['schedule'] = 'off'
+            pipe.multi()
+            if active and resume:
+                # Pause changed only the schedule. Keep the failed item reserved for
+                # explicit retry, including any already paid result.
+                pipe.hset(run_key, 'task_revision', expected + 1)
+            elif active and (release or not pause):
+                pipe.hdel(key, 'checklist_run_id')
+            if not new:
+                pipe.hdel(key, 'checklist_completed')
+            pipe.hset(key, mapping=fields)
+            pipe.hincrby(key, 'revision', 1)
+            pipe.execute()
+    else:
+        grow._write_task_fields(db, key, fields, expected)
     return {'task_id': plan['task_id'], 'revision': expected + 1}
 
 
@@ -307,6 +359,8 @@ def api(op, app, data):
             if plan['task_config']['trigger']['kind'] == 'manual':
                 raise ValueError('manual_only')
             destination(app, plan)
+            if 'checklist' in plan['task_config']:
+                checklist.limit(app, plan, 'interval', {})
         elif schedule != 'off':
             raise ValueError('invalid_schedule')
         return update(app, plan, data, dict(schedule=schedule, enabled_since=time.time(),
@@ -314,10 +368,24 @@ def api(op, app, data):
     if op != 'run' or data.get('expected_run_revision') != plan['revision'] or not data.get('submission_id'):
         raise ValueError('reload_task')
     destination(app, plan)
-    return enqueue(app, plan, 'manual', data['submission_id'], data.get('input_text', ''))
+    if 'checklist' not in plan['task_config'] and ('checklist_run' in data or 'expected_checklist_completed' in data):
+        raise ValueError('invalid_checklist_run')
+    return enqueue(app, plan, 'manual', data['submission_id'], data.get('input_text', ''), request=data)
 
 
-def enqueue(app, plan, kind, token, body='', change=None):
+def new_run(pipe, app, plan, run_id, kind, body, change, **progress):
+    tid = plan['task_id']
+    pipe.hset(grow.get_task_run_key(app, run_id), mapping=dict(task_id=tid, task_run_id=run_id,
+              task_kind='agent_task', chatbot_id=plan['chatbot_id'], trigger_kind=kind, status='wait',
+              create_time=int(time.time()), task_revision=plan['revision'], article_count=0,
+              deploy_status='none', user_id=grow.generate_dummy_user_id(),
+              agent_input=json.dumps([body, change]),
+              material_input_snapshot=json.dumps(dict(chatbot_id=plan['chatbot_id'],
+                  loop_model=plan.get('loop_model', {}), reference_document_ids=[])), **progress))
+    pipe.rpush(grow.get_task_run_list_key(app, tid), run_id)
+
+
+def enqueue(app, plan, kind, token, body='', change=None, request=None):
     if not isinstance(body, str) or len(body) > 60000:
         raise ValueError('invalid_task_input')
     if grow.is_deduct_failed(app) or grow.loop_violation(app, plan, plan['task_id']):
@@ -346,16 +414,19 @@ def enqueue(app, plan, kind, token, body='', change=None):
             pipe.hdel(run_key, 'error_code')
             pipe.hset(run_key, 'status', 'wait')
         else:
+            progress = {}
+            if 'checklist' in plan['task_config']:
+                end = checklist.limit(app, plan, kind, request or {})
+                done = checklist.progress(plan)
+                if (pipe.hexists(task_key, 'checklist_run_id') or
+                        pipe.hget(task_key, 'checklist_completed') != str(done).encode()):
+                    raise ValueError('checklist_busy')
+                progress = dict(checklist_completed=done, checklist_end=end)
             pipe.multi()
             pipe.hset(key, identity, run_id)
-            pipe.hset(run_key, mapping=dict(task_id=tid, task_run_id=run_id,
-                      task_kind='agent_task', chatbot_id=plan['chatbot_id'], trigger_kind=kind, status='wait',
-                      create_time=int(time.time()), task_revision=plan['revision'], article_count=0,
-                      deploy_status='none', user_id=grow.generate_dummy_user_id(),
-                      agent_input=json.dumps([body, change]),
-                      material_input_snapshot=json.dumps(dict(chatbot_id=plan['chatbot_id'],
-                          loop_model=plan.get('loop_model', {}), reference_document_ids=[]))))
-            pipe.rpush(grow.get_task_run_list_key(app, tid), run_id)
+            if progress:
+                pipe.hset(task_key, 'checklist_run_id', run_id)
+            new_run(pipe, app, plan, run_id, kind, body, change, **progress)
         pipe.execute()
     dispatch_run(app, run_id, body, change)
     return {'task_run_id': run_id}
@@ -377,6 +448,13 @@ def dispatch_run(app, run_id, body, change):
         raise
 
 
+def can_release(run):
+    # A failed generation has no delivery to reconcile. Never discard a paid proposal.
+    return bool(run and 'checklist_end' in run and run.get('status') == 'error'
+                and run.get('error_code') in ('invalid_result', 'generation_unknown')
+                and run.get('delivery_status') == 'failed' and not run.get('proposal'))
+
+
 def can_retry(run):
     return (run.get('status') == 'error' and 'agent_input' in run
             and run.get('error_code') in {'queue_unavailable', 'input_unavailable',
@@ -389,6 +467,11 @@ def check_plan(app, plan, run, change):
             or (run['trigger_kind'] != 'manual' and plan['schedule'] != 'on')):
         raise ValueError('task_changed')
     dst, target, _ = destination(app, plan, change)
+    if 'checklist_end' in run:
+        if (plan.get('checklist_run_id') != run['task_run_id'] or
+                checklist.progress(plan) != int(run['checklist_completed'])):
+            raise ValueError('checklist_changed')
+        checklist.verify(app, plan, bound(app, plan)['seenical_session_id'])
     if change and not change.get('origin'):
         verify_file(app, change)
     if run.get('destination_id') and dst['conversation_id'] != run['destination_id']:
@@ -410,6 +493,10 @@ def retry(app, run_id, *, verified_mid=None):
                     or run.get('error_code') != 'delivery_unknown' or run.get('delivery_status') != 'unknown'):
                 raise ValueError('invalid_receipt')
             if verified_mid:
+                if 'checklist_end' in run:
+                    pipe.unwatch()
+                    finish(app, grow.get_task(app, run['task_id']), key, 'sent', verified_mid, reconcile=True)
+                    return {'result':'ok', 'data':{'success':True, 'task_run_id':run_id}}
                 pipe.multi()
                 pipe.hset(key, mapping=dict(status='finish', delivery_status='sent', message_id=verified_mid))
                 pipe.hdel(key, 'error_code', 'agent_input')
@@ -605,6 +692,8 @@ def verify_revision(app, plan):
 
 def verify_delivery(app, plan, dst, change):
     current, _, access = destination(app, plan, change)
+    if 'checklist' in plan['task_config']:
+        checklist.verify(app, plan, bound(app, plan)['seenical_session_id'])
     if current != dst:
         raise ValueError('delivery_changed')
     doc = verify_file(app, change)[1] if change and not change.get('origin') else None
@@ -636,8 +725,50 @@ def deliver(app, plan, dst, change, key, content, ext):
         else:
             db.hset(key, 'delivery_status', 'sending')
             mid = send(config, app, dst, dst['agent_user_id'], content, ext)
-    db.hset(key, mapping={'delivery_status': 'sent', 'message_id': mid, 'status': 'finish'})
-    db.hdel(key, 'agent_input')
+    finish(app, plan, key, 'sent', mid)
+
+
+def finish(app, plan, key, status, mid=None, *, reconcile=False):
+    db = lanying_redis.get_redis_connection()
+    fields = {'delivery_status': status, 'status': 'finish'}
+    if mid is not None:
+        fields['message_id'] = mid
+    if 'checklist' not in plan['task_config']:
+        db.hset(key, mapping=fields)
+        db.hdel(key, 'agent_input')
+        return
+    tid = plan['task_id']
+    task_key = grow.get_task_key(app, tid)
+    next_id = None
+    # A separate ordinary run preserves each item's receipt, usage and approval card.
+    with db.pipeline() as pipe:
+        pipe.watch(task_key, key)
+        run = lanying_redis.redis_hgetall(pipe, key)
+        if reconcile and run.get('delivery_status') != 'unknown':
+            raise ValueError('invalid_receipt')
+        done = int(run['checklist_completed'])
+        if (pipe.hget(task_key, 'checklist_run_id') != run['task_run_id'].encode()
+                or pipe.hget(task_key, 'checklist_completed') != str(done).encode()):
+            raise ValueError('checklist_changed')
+        done += 1
+        fields['checklist_completed'] = done
+        same = pipe.hget(task_key, 'revision') == run['task_revision'].encode()
+        pipe.multi()
+        pipe.hset(key, mapping=fields)
+        pipe.hdel(key, 'agent_input', 'error_code')
+        pipe.hset(task_key, 'checklist_completed', done)
+        if done >= len(plan['task_config']['checklist']['items']):
+            pipe.hset(task_key, 'schedule', 'off')
+        if same and done < int(run['checklist_end']):
+            next_id = grow.generate_task_run_id(tid)
+            new_run(pipe, app, plan, next_id, run['trigger_kind'], '', None,
+                    checklist_completed=done, checklist_end=run['checklist_end'])
+            pipe.hset(task_key, 'checklist_run_id', next_id)
+        else:
+            pipe.hdel(task_key, 'checklist_run_id')
+        pipe.execute()
+    if next_id:
+        dispatch_run(app, next_id, '', None)
 
 
 def execute(app, run_id, body, change):
@@ -660,7 +791,16 @@ def execute(app, run_id, body, change):
         if run.get('proposal'):
             return deliver(app, plan, dst, change, key, run['result_summary'], json.loads(run['proposal']))
         refs = []
-        if change and change.get('origin'):
+        if 'checklist_end' in run:
+            if grow.is_deduct_failed(app) or grow.loop_violation(app, plan, plan['task_id']):
+                raise ValueError('loop_unavailable')
+            body, item = checklist.read(app, plan, bound(app, plan)['seenical_session_id'])
+            if item:
+                refs.append(item['doc_id'])
+                db.hset(key, 'files', json.dumps([item]))
+            verify_delivery(app, plan, dst, None)
+            verify_revision(app, plan)
+        elif change and change.get('origin'):
             body = sessions.read(app, change)
             check_plan(app, plan, run, change)
             verify_revision(app, plan)
@@ -710,9 +850,7 @@ def execute(app, run_id, body, change):
             loop_id=target['task_id'] if target else '', revision=target['revision'] if target else 0,
             run_id=run_id, action_id=uuid.uuid4().hex)
         if not result:
-            db.hset(key, mapping={'status': 'finish', 'delivery_status': 'no_action'})
-            db.hdel(key, 'agent_input')
-            return
+            return finish(app, plan, key, 'no_action')
         ext = {'ai': {'role': 'ai'}}
         if 'seenical_action_card' in result:
             ext['seenical_action_card'] = result['seenical_action_card']
@@ -722,7 +860,7 @@ def execute(app, run_id, body, change):
         deliver(app, plan, dst, change, key, result['content'], ext)
     except Exception as error:
         state = db.hget(key, 'delivery_status')
-        if state == b'sent':
+        if state in (b'sent', b'no_action'):
             return
         if isinstance(error, im.IntakeRejected):
             error_code = 'delivery_rejected'
