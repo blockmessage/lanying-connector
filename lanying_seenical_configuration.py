@@ -17,6 +17,7 @@ def validate_configuration(value):
     if not isinstance(value, dict):
         raise ValueError('Invalid conversation configuration fields')
     value = dict(value)
+    collection = {k: value.pop(k) for k in COLLECTION if k in value}
     notifications = value.pop('knowledgeNotifications', None)
     strings['taskPrompt'] = 20000
     numbers = {'articleCount': (1, 1000), 'wordMin': (1, 1000000), 'wordMax': (1, 1000000)}
@@ -33,7 +34,11 @@ def validate_configuration(value):
         raise ValueError('Minimum word count exceeds maximum')
     if notifications is not None:
         value['knowledgeNotifications'] = notifications
+    value.update(collection)
     return value
+
+
+COLLECTION = {'collectImFileAdmin', 'collectImFileSenderIds', 'collectImFiles'}
 
 
 def locked_configuration(conn, params):
@@ -55,7 +60,7 @@ def handle(app_id, actor, data, save=False):
             raise RuntimeError('Configuration storage is disabled')
         if save:
             if set(data) - {'seenical_session_id', 'configuration', 'initial_configuration',
-                            'create_only', 'expected_session_prompt', 'expected_knowledge_notifications'}:
+                            'create_only', 'expected_session_prompt', 'expected_knowledge_notifications', 'expected_collection'}:
                 raise ValueError('Invalid conversation configuration fields')
             create_only = data.get('create_only', False)
             if type(create_only) is not bool or (create_only and 'initial_configuration' in data):
@@ -70,6 +75,16 @@ def handle(app_id, actor, data, save=False):
                     or '_grants' in initial or '_grants' in changes):
                 raise ValueError('Invalid conversation configuration fields')
             import lanying_intake_library as intake
+            if COLLECTION.intersection(initial):
+                raise ValueError('Invalid initial collection settings')
+            collecting = bool(COLLECTION.intersection(changes))
+            if collecting != ('expected_collection' in data):
+                raise ValueError('Reload the collection settings.')
+            if collecting:
+                from lanying_intake_sessions import validate_collection
+                if create_only or not intake.collaboration(app_id):
+                    raise ValueError('Collection unavailable')
+                validate_collection(app_id, binding, changes)
             subscribed = 'knowledgeNotifications' in changes
             if ('knowledgeNotifications' in initial or subscribed != ('expected_knowledge_notifications' in data)
                     or (subscribed and (create_only or not intake.enabled(app_id)
@@ -109,6 +124,9 @@ def handle(app_id, actor, data, save=False):
                 # Initial values are only used for the first save. Compare the
                 # previous preference before applying any fields in this update.
                 current = json.loads(row['configuration']) if row else initial
+                if collecting and (current.get('collectImFiles') is False or
+                                   data['expected_collection'] != {k: current[k] for k in COLLECTION if k in current}):
+                    raise ValueError('Collection settings changed. Reload and try again.')
                 if expected_prompt is not None and current.get('sessionPrompt', '') != expected_prompt:
                     raise ValueError(WRITING_PREFERENCES_CONFLICT)
                 grants = current.pop('_grants', {})
@@ -124,10 +142,12 @@ def handle(app_id, actor, data, save=False):
                     (app_id, seenical_session_id, bound_im_user_id, configuration)
                     VALUES (:app_id, :seenical_session_id, :bound_im_user_id, :configuration)'''
                 try:
-                    if (expected_prompt is None and not subscribed) or row is not None:
+                    if (expected_prompt is None and not subscribed and not collecting) or row is not None:
                         insert += ' ON DUPLICATE KEY UPDATE configuration=VALUES(configuration)'
                     conn.execute(text(insert), params)
                 except IntegrityError:
+                    if collecting:
+                        raise ValueError('Collection settings changed. Reload and try again.')
                     if subscribed:
                         raise ValueError('Knowledge subscriptions changed. Reload and try again.')
                     if expected_prompt is not None:

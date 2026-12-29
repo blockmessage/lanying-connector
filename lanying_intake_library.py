@@ -17,6 +17,12 @@ def enabled(app):
     return str(app) in apps()
 
 
+def collaboration(app):
+    # A separate, single test product. Enabling ingestion alone must not collect chats.
+    test_app = os.getenv('SEENICAL_COLLAB_TEST_APP', '').strip()
+    return bool(test_app and str(app) == test_app and enabled(app))
+
+
 def library(app, uid):
     import lanying_embedding as emb
     info = emb.get_app_embedding_uuid_info(str(app), str(uid)) if enabled(app) else None

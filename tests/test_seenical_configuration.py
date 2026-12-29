@@ -57,6 +57,31 @@ class ConfigurationTest(unittest.TestCase):
         return configuration.handle(app, actor or self.actor, {
             'seenical_session_id': session, 'configuration': value or {'prompt': '产品介绍', 'sessionPrompt': '不编造事实'}}, True)
 
+    def test_collection_is_opt_in_and_does_not_replace_session_settings(self):
+        self.tools.list_seenical_conversations.side_effect = None
+        self.tools.list_seenical_conversations.return_value = {'result':'ok','data':{'list':[
+            dict(seenical_session_id='child',bound_im_user_id='123',conversation_type='GROUPCHAT',
+                 conversation_id='5',agent_user_id='9')]}}
+        fields = dict(collectImFileAdmin=False, collectImFileSenderIds=['10'])
+        self.assertEqual('ok', self.save('child')['result'])
+        self.assertEqual('error', self.save('child', fields)['result'])
+        with mock.patch.dict('os.environ', SEENICAL_INTAKE_APPS='app', SEENICAL_COLLAB_TEST_APP='app'), \
+                mock.patch('lanying_intake_sessions.members') as members:
+            def change(value, expected):
+                return configuration.handle('app',self.actor,dict(seenical_session_id='child',
+                    configuration=value,expected_collection=expected),True)['result']
+            self.assertEqual('error',self.save('child',fields)['result'])
+            self.assertEqual('ok',change(fields,{}))
+            members.assert_called_once()
+            revoked = dict(fields,collectImFileSenderIds=[])
+            self.assertEqual('ok',change(revoked,fields))
+            self.assertEqual('error',change(dict(fields,collectImFileSenderIds=['10','11']),fields))
+            self.assertEqual('ok',change(fields,revoked))
+            self.assertEqual('error', self.save('child', dict(fields,collectImFiles=True))['result'])
+            self.assertEqual('ok', self.save('child', {'taskPrompt':'task'})['result'])
+            saved = configuration.handle('app', self.actor, {})['data']['list'][0]['configuration']
+            self.assertEqual(saved, dict(fields, sessionPrompt='不编造事实', prompt='产品介绍', taskPrompt='task'))
+
     def test_main_and_child_restore_and_replace(self):
         self.assertEqual('ok', self.save()['result'])
         self.assertEqual('ok', self.save('child')['result'])

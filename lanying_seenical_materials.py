@@ -324,11 +324,26 @@ def message_conversation(msg):
 
 def ingest_message(msg):
     marker = message_ext(msg).get('seenical', {})
-    if msg.get('ctype') != 'FILE' or not isinstance(marker, dict) or marker.get('material_version') != 1:
+    if msg.get('ctype') != 'FILE':
         return False
-    conversation = message_conversation(msg)
-    if not conversation:
-        raise MaterialError('material_conversation_unavailable')
+    if 'seenical' in message_ext(msg):
+        if not isinstance(marker, dict) or marker.get('material_version') != 1:
+            return False
+        conversation = message_conversation(msg)
+        if not conversation:
+            raise MaterialError('material_conversation_unavailable')
+    else:
+        from lanying_intake_library import collaboration
+        if not collaboration(msg.get('appId')):
+            return False
+        from lanying_intake_sessions import collect_target
+        try:
+            conversation = collect_target(msg)
+        except Exception as error:
+            logging.warning('Cannot verify file collection app=%s type=%s', msg['appId'], type(error).__name__)
+            return False
+        if not conversation:
+            return False
     attachment = msg.get('attachment', {})
     if isinstance(attachment, str):
         try:

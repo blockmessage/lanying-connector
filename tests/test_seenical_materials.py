@@ -690,6 +690,26 @@ class MaterialReferencesTest(unittest.TestCase):
         self.assertEqual(m.reference_ids('a', 'session', 'other'), ['1-1'])
         self.assertEqual(m.reference_ids('a', 'plan', 'p'), ['1-1'])
 
+    def test_collection_fanout_uses_each_target_message_once(self):
+        msg = dict(appId='a', ctype='FILE', type='GROUPCHAT', msgId='101',
+                   attachment=dict(dName='brief.md', fLen=10, url='https://api.maximtop.com/file'))
+        with mock.patch.dict('os.environ', SEENICAL_INTAKE_APPS='a', SEENICAL_COLLAB_TEST_APP='a'), \
+                mock.patch.dict('sys.modules', {'lanying_embedding': types.SimpleNamespace(allow_exts=lambda: ['.md'])}), \
+                mock.patch('lanying_intake_sessions.collect_target') as target, \
+                mock.patch('lanying_intake_sessions.remember_upload') as record, \
+                mock.patch.object(m, 'validate_source'), mock.patch.object(m, 'validate_attachment_identity'):
+            self.assertFalse(m.ingest_message(dict(msg, ext={'seenical': {'material_version': 2}})))
+            target.assert_not_called()
+            for name, mid in [('qa','101'), ('wiki','102')]:
+                target.return_value = {'seenical_session_id':name}
+                self.assertTrue(m.ingest_message(dict(msg, msgId=mid)))
+                self.assertTrue(m.ingest_message(dict(msg, msgId=mid)))
+            self.assertEqual(record.call_count, 2)
+            qa, wiki = [m.reference_ids('a','session',sid) for sid in ('qa','wiki')]
+            self.assertEqual((len(qa),len(wiki)),(1,1))
+            self.assertNotEqual(qa, wiki)
+            self.assertEqual(self.queue.call_count, 2)
+
     def test_failed_validation_is_persisted_and_does_not_require_model(self):
         embedding = types.SimpleNamespace(allow_exts=lambda: ['.txt'])
         msg = {'appId': 'a', 'ctype': 'FILE', 'msgId': 'new-file',

@@ -420,6 +420,9 @@ def get_task_list():
                                               knowledge_files=1, im_collection=1, wechat_source_sync=1, product_git=1,
                                               rss_source=1, github_source=1, website_source=1,
                                               writing_event=1, writing_library_only=1)
+        from lanying_intake_library import collaboration
+        if collaboration(app_id):
+            result['data']['capabilities'].update(session_collection=1)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
