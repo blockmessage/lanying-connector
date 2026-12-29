@@ -268,6 +268,15 @@ def finalize(source, destination, default, site_url, sitemap_url=None, layout=No
              if (source / code / 'assets/logo.png').is_file()}
     known_paths = set(files) | rendered_paths | page_aliases.keys()
     pages = {}
+    feeds = {}
+    base = (site_url or sitemap_url or '').rstrip('/')
+    if project is not None and layout and base and urlsplit(base).scheme in ('https', 'http') and urlsplit(base).hostname:
+        occupied = {name.casefold() for name in files}
+        for lang in layout.get('languages', {}):
+            path = mapped(lang + '/rss.xml', root_language)
+            if (re.fullmatch(r'[a-zA-Z][a-zA-Z0-9-]*', lang) and path.casefold() not in occupied
+                    and not any(name.startswith(path.casefold() + '/') for name in occupied)):
+                feeds[lang] = path
     outputs = {}
     for number, (new, old) in enumerate(files.items()):
         src = native_files[old]
@@ -304,10 +313,13 @@ def finalize(source, destination, default, site_url, sitemap_url=None, layout=No
                 if canonical_path.endswith('/index.html'):
                     canonical_path = canonical_path[:-len('index.html')]
                 page = set_canonical_url(page, canonical_path, site_url)
+                language = old.split('/', 1)[0]
+                if language in feeds and '</head>' in page:
+                    href = html.escape(base + '/' + feeds[language], quote=True)
+                    page = page.replace('</head>', f'<link rel="alternate" type="application/rss+xml" href="{href}">\n</head>', 1)
                 if origin:
                     pages[canonical_path] = origin
                     if project is not None:
-                        base = (site_url or sitemap_url or '').rstrip('/')
                         fields = articles.get(origin.as_posix(), {})
                         page = add_article_jsonld(page, project / origin, origin.parts[0],
                                                   base + '/' + quote(canonical_path) if base else '', fields)
@@ -335,7 +347,7 @@ def finalize(source, destination, default, site_url, sitemap_url=None, layout=No
         if split_output and 'llms.txt' in outputs:
             shutil.copyfile(outputs['llms.txt'], machine_output / 'llms.txt')
         publish_machine_files(project.resolve(), machine_output, site_url or sitemap_url or '', pages, articles,
-                              routes.get('navigation', ()))
+                              routes.get('navigation', ()), feeds=feeds)
         if split_output:
             outputs.update((file.relative_to(machine_output).as_posix(), file)
                            for file in machine_output.rglob('*') if file.is_file())

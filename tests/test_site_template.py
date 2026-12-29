@@ -1,5 +1,10 @@
 import hashlib
 import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -16,7 +21,31 @@ class TemplateBundleTest(unittest.TestCase):
         digest = hashlib.sha256()
         for path, content in sorted(files.items()):
             digest.update(path.encode() + b'\0' + content.encode() + b'\0')
-        self.assertEqual('02b323286a5f9c209406834094918f49ad71d758556359174930386406dd887c', digest.hexdigest())
+        self.assertEqual(kb.KB_REVISION, digest.hexdigest())
+
+    def test_upgrade_publishes_only_rendered_articles_in_the_legacy_root_feed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'book.json').write_text('{}')
+            (root / 'site-layout.json').write_text(json.dumps(dict(
+                version=2, default_language='en', legacy_root_language='en',
+                languages={'en': dict(source_dir='en', public_path='/')})))
+            (root / 'en').mkdir()
+            (root / 'en/post.md').write_text('Post')
+            native = root / '_book'
+            (native / 'en').mkdir(parents=True)
+            (native / 'en/index.html').write_text('<head></head>')
+            (native / 'en/post.html').write_text('<head></head><header class="kb-header" data-kb-source="post.md"></header>')
+            (native / '.kb-page-routes.json').write_text(json.dumps({
+                'articles': {'en/post.md': {'title': 'A & B'}, 'en/draft.md': {'title': 'Draft'}}}))
+            base = 'https://kb.example.org/docs/'
+            subprocess.run([sys.executable, '-B', str(kb.KB_TEMPLATE / kb.LAYOUT), '--site-url', base],
+                           cwd=root, check=True, stdout=subprocess.PIPE)
+            out = root / '.build/_book'
+            feed = ET.parse(out / 'rss.xml')
+            self.assertEqual([item.text for item in feed.findall('channel/item/title')], ['A & B'])
+            self.assertEqual(feed.findtext('channel/item/link'), base + 'post.html')
+            self.assertIn(base + 'rss.xml', (out / 'post.html').read_text())
 
     def test_migrated_site_can_upgrade_on_either_default_branch(self):
         repo = MagicMock()
@@ -379,6 +408,8 @@ class TemplateUpgradeTest(unittest.TestCase):
 
     def test_requires_fresh_confirmation(self):
         rev = self.run_action()['revision']
+        with patch.object(kb, 'KB_REVISION', 'different-bundle'):
+            self.assertEqual('changed', self.run_action(rev)['status'])
         self.site['commit_type'] = 'pull_request'
         self.assertEqual('changed', self.run_action(rev)['status'])
         self.site['commit_type'] = 'branch'

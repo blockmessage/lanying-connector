@@ -9,8 +9,8 @@ from lanying_workspace_github import blob_sha
 
 
 KB_TEMPLATE = Path(__file__).resolve().parent / 'templates' / 'seenical-kb-v1'
-# Keep outstanding upgrade confirmations valid for the same bundle. No GitHub lookup.
-KB_REVISION = '74d1c3cfac4ad35c015c94deb0624006ce89f610'
+# SHA-256 of the reviewed bundle. A changed bundle requires fresh confirmation.
+KB_REVISION = 'faf50a4ee9612f49b4120b9aa453f986d32d2b878e5e05db51d9184bc7cd75ca'
 UPGRADE_MESSAGE = 'Upgrade Seenical knowledge base template to v1'
 WORKFLOW = '.github/workflows/build.yml'
 LAYOUT = 'scripts/language_layout.py'

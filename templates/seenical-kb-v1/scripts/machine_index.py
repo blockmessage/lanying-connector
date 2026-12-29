@@ -1,6 +1,8 @@
 """Publish the crawler index and machine files alongside the rendered GitBook."""
 from datetime import datetime, timezone
+from email.utils import format_datetime
 import hashlib
+import html
 import json
 from pathlib import Path
 import posixpath
@@ -132,7 +134,29 @@ def updated_at(project, paths):
     return datetime.fromtimestamp(modified, timezone.utc).isoformat(timespec='seconds')
 
 
-def publish_machine_files(project, destination, site_url, pages, articles=None, navigation=()):
+def write_feed(destination, base, language, path, items):
+    feed = ET.Element('rss', version='2.0')
+    channel = ET.SubElement(feed, 'channel')
+    home = base + '/' + path[:-len('rss.xml')]
+    ET.SubElement(channel, 'title').text = f'{urlsplit(base).hostname} ({language})'
+    ET.SubElement(channel, 'link').text = home
+    ET.SubElement(channel, 'language').text = language
+    ET.SubElement(channel, 'description').text = home
+    for date, url, fields in sorted(items, key=lambda item: item[:2], reverse=True):
+        item = ET.SubElement(channel, 'item')
+        ET.SubElement(item, 'title').text = fields['title']
+        ET.SubElement(item, 'link').text = url
+        ET.SubElement(item, 'guid', isPermaLink='true').text = url
+        ET.SubElement(item, 'pubDate').text = format_datetime(date.astimezone(timezone.utc), usegmt=True)
+        # Readers may render description as HTML even though the summary is plain text.
+        if fields.get('description'):
+            ET.SubElement(item, 'description').text = html.escape(fields['description'])
+    target = destination / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(feed).write(target, encoding='utf-8', xml_declaration=True)
+
+
+def publish_machine_files(project, destination, site_url, pages, articles=None, navigation=(), feeds=None):
     articles = articles or {}
     for path in MACHINE_FILES:
         source = project / path
@@ -150,17 +174,25 @@ def publish_machine_files(project, destination, site_url, pages, articles=None, 
     llms = destination / 'llms.txt'
     generate_llms = not llms.exists()
     urls = {}
+    entries = {lang: [] for lang in feeds or {}}
     for canonical, source in sorted(pages.items()):
         url = base + '/' + quote(canonical)
         if base:
             entry = ET.SubElement(sitemap, 'url')
             ET.SubElement(entry, 'loc').text = url
-            inputs = articles.get(source.as_posix(), {}).get('inputs', [source])
-            ET.SubElement(entry, 'lastmod').text = updated_at(project, inputs)
+            fields = articles.get(source.as_posix(), {})
+            modified = updated_at(project, fields.get('inputs', [source]))
+            ET.SubElement(entry, 'lastmod').text = modified
+            lang = source.parts[0]
+            if (lang in entries and fields.get('title') and 'inputs' not in fields
+                    and not is_directory_index(source)):
+                entries[lang].append((datetime.fromisoformat(modified), url, fields))
         urls[source.as_posix()] = url
 
     if base:
         ET.ElementTree(sitemap).write(destination / 'sitemap.xml', encoding='utf-8', xml_declaration=True)
+        for language, items in entries.items():
+            write_feed(destination, base, language, feeds[language], items)
     if generate_llms:
         lines = ['# Knowledge base', '', '## Documentation', '']
         for source, title, anchor in navigation:
