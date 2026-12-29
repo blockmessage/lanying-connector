@@ -90,6 +90,97 @@ def destination(app, plan, change=None):
     return dst, target, access
 
 
+def library_rules(trigger):
+    if not isinstance(trigger, dict) or trigger.get('kind') != 'event' or not isinstance(trigger.get('session'), dict):
+        raise ValueError('select_library_notifications')
+    rules = trigger.get('session', {}).get('message_rules')
+    if (set(trigger) != {'kind', 'session'} or set(trigger['session']) != {'message_rules'}
+            or not isinstance(rules, list) or not rules
+            or not all(isinstance(r, dict) and r.get('chat_types') == ['group']
+                       and 'attachment' in r.get('messages', []) and not r.get('prefix')
+                       and isinstance(r.get('sources'), list) and r['sources']
+                       and all(isinstance(s, str) and s.startswith('library:') for s in r['sources'])
+                       for r in rules)):
+        raise ValueError('select_library_notifications')
+    return rules
+
+
+def writing_config_valid(app, config):
+    if not library.enabled(app) or not isinstance(config, dict) or set(config) != {'trigger'}:
+        return False
+    try:
+        rules = library_rules(config['trigger'])
+        return all(rule['messages'] == ['attachment'] and all(s[8:] for s in rule['sources']) for rule in rules)
+    except (TypeError, ValueError):
+        return False
+
+
+def verify_writing(app, plan, change=None):
+    if not library.enabled(app) or not grow.writing_event(plan):
+        raise ValueError('disabled')
+    session = bound(app, plan)
+    config = session_config(session)
+    rules = library_rules(plan['task_config']['trigger'])
+    ids = {s[8:] for rule in rules for s in rule['sources']}
+    if change:
+        uid = change['embedding_uuid']
+        grant = subscription(app, session, change, config)
+        if (plan['schedule'] != 'on' or uid not in ids or not grant or plan['revision'] != change['plan_revision']
+                or session['seenical_session_id'] != change['session_id']):
+            raise ValueError('subscription_removed')
+        ids = [uid]
+    for uid in ids:
+        if (uid not in config.get('knowledgeNotifications', []) or uid not in config.get('_grants', {})
+                or not can_read_library(app, plan, uid)):
+            raise ValueError('library_access_removed')
+    verify_revision(app, plan)
+    if change:
+        if not grant_matches(session_config(session), uid, grant):
+            raise ValueError('subscription_removed')
+        return verify_file(app, change)[1]
+
+
+def writing_body(app, plan, change):
+    from lanying_workspace_sync import source, read_source
+    doc = verify_writing(app, plan, change)
+    item = source(dict(source_type='knowledge_base', source_id=change['embedding_uuid'], doc_id=change['doc_id']))
+    if item['object'] != doc['object_name']:
+        raise ValueError('source_changed')
+    raw = read_source(item)
+    doc = verify_writing(app, plan, change)
+    if hashlib.sha256(raw).hexdigest() != doc['file_sha256']:
+        raise ValueError('source_changed')
+    body = raw.decode('utf-8-sig')
+    if not body.strip() or len(body) > 60000 or '\x00' in body:
+        raise ValueError('unsupported_source')
+    return body
+
+
+def writing_key(app, tid):
+    return f'seenical:writing:{app}:{tid}'
+
+
+def submit_writing(app, plan, sid, change):
+    db = lanying_redis.get_redis_connection()
+    tid = plan['task_id']
+    key = writing_key(app, tid)
+    field = str(change['ready_seq'])
+    if db.hexists(key, field):
+        return
+    if grow.is_deduct_failed(app) or grow.loop_violation(app, plan, tid):
+        raise ValueError('loop_unavailable')
+    change = dict(change, plan_revision=plan['revision'], session_id=sid)
+    verify_writing(app, plan, change)
+    if not db.hsetnx(key, field, 'sending'):
+        return
+    result = grow.run_task(app, tid, adopt_seenical=True, scheduled=True,
+                           expected_run_revision=plan['revision'], writing_change=change)
+    if result['result'] != 'ok':
+        db.hdel(key, field)
+        raise ValueError('writing_queue_failed')
+    db.hset(key, field, result['data']['task_run_id'])
+
+
 def validate(config):
     if not isinstance(config, dict) or set(config) - {'delivery', 'trigger', 'allowed_actions', 'input'}:
         raise ValueError('unsupported_task_config')
@@ -99,15 +190,7 @@ def validate(config):
             or config.get('allowed_actions', []) != (['append_loop_titles'] if delivery.get('target_task_id') else [])):
         raise ValueError('unsupported_delivery')
     if trigger['kind'] == 'event':
-        rules = trigger.get('session', {}).get('message_rules')
-        if (set(trigger) != {'kind', 'session'} or set(trigger['session']) != {'message_rules'}
-                or not isinstance(rules, list) or not rules
-                or not all(isinstance(r, dict) and r.get('chat_types') == ['group']
-                           and 'attachment' in r.get('messages', []) and not r.get('prefix')
-                           and isinstance(r.get('sources'), list) and r['sources']
-                           and all(isinstance(s, str) and s.startswith('library:') for s in r['sources'])
-                           for r in rules)):
-            raise ValueError('select_library_notifications')
+        library_rules(trigger)
     elif trigger['kind'] not in ('manual', 'interval') or config['input']['kind'] not in ('none', 'message'):
         raise ValueError('unsupported_task_input')
 
@@ -380,13 +463,18 @@ def notify(app, session, change):
     msg = {'from': sender, 'gid': session['conversation_id'], 'id': mid}
     event = intake.library_event(dict(session, configuration={'knowledgeNotifications': [uid]}), change, receipt, msg)
     plan = grow.get_task(app, session['task_id']) if session.get('task_id') else None
-    if not event or not plan or plan.get('task_kind') != 'agent_task' or plan['schedule'] != 'on':
+    if not event or not plan or plan['schedule'] != 'on':
         return
-    trigger = plan['task_config']['trigger']
+    trigger = (plan.get('task_config') or {}).get('trigger')
+    if not trigger:
+        return
     if (trigger['kind'] == 'event' and float(plan.get('enabled_since', 0)) <= change['created_at']
             and any(event['source'] in rule['sources'] for rule in trigger['session']['message_rules'])
             and can_read_library(app, plan, uid)):
-        enqueue(app, plan, 'notification', change['ready_seq'], change=change)
+        if plan.get('task_kind') == 'agent_task':
+            enqueue(app, plan, 'notification', change['ready_seq'], change=change)
+        else:
+            submit_writing(app, plan, sid, change)
 
 
 def reconcile_delivery(app, seq, sid, *, verified_mid):

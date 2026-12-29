@@ -218,7 +218,14 @@ def create_task():
     # out. Seenical and conversational tools send false because they expose a
     # separate, confirmed run action.
     run_immediately = data.get('run_immediately', True) is True
-    result = lanying_grow_ai.create_task(task_setting, run_immediately=run_immediately, adopt_seenical=seenical)
+    options = {}
+    if 'task_config' in data:
+        from lanying_intake_loops import writing_config_valid
+        if (not seenical or data.get('schedule') != 'off' or cycle_type != 'none' or run_immediately
+                or keywords or file_list or not writing_config_valid(app_id, data['task_config'])):
+            return make_response({'code': 400, 'message': 'Choose knowledge notifications and save paused.'})
+        options['writing_config'] = data['task_config']
+    result = lanying_grow_ai.create_task(task_setting, run_immediately=run_immediately, adopt_seenical=seenical, **options)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:
@@ -255,7 +262,7 @@ def configure_task():
     }
     guard_fields = ('expected_article_prompt', 'expected_keywords', 'expected_publication', 'expected_plan_revision')
     guards = {key: data.pop(key) for key in guard_fields if key in data}
-    if (not legacy_required.issubset(data) or 'reference_document_ids' in data or 'loop_model' in data
+    if ('task_config' in data or not legacy_required.issubset(data) or 'reference_document_ids' in data or 'loop_model' in data
             or guards or 'conversation_language' in data or 'publish_language' in data):
         changes = {key: value for key, value in data.items() if key not in ('app_id', 'task_id')}
         result = lanying_grow_ai.patch_task(app_id, task_id, changes, adopt_seenical=adopt_seenical, **guards)
@@ -411,7 +418,8 @@ def get_task_list():
     if enabled(app_id) and result['result'] == 'ok':
         result['data']['capabilities'] = dict(agent_task=1, task_prompt=1, session_notifications=1, title_action=1,
                                               knowledge_files=1, im_collection=1, wechat_source_sync=1, product_git=1,
-                                              rss_source=1, github_source=1, website_source=1)
+                                              rss_source=1, github_source=1, website_source=1,
+                                              writing_event=1, writing_library_only=1)
     if result['result'] == 'error':
         resp = make_response({'code':400, 'message':result['message']})
     else:

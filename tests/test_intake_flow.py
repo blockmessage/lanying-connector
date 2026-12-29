@@ -1518,6 +1518,170 @@ class Flow(unittest.TestCase):
         self.assertEqual(emb.get_doc('11', doc)['object_name'], 'edited')
         self.assertEqual(self.db.hlen(lib.pending('app')), 3)
 
+    def prepare_writing_event(self, auto_deploy):
+        self.prepare_notification()
+        plan = grow.get_task('app', '7')
+        binding = loops.bound('app', plan)
+        self.config.return_value = self.config.return_value.replace('"88"', '"89"')
+        rule = dict(sources=['library:11'], chat_types=['group'], messages=['attachment'])
+        config = dict(trigger=dict(kind='event', session=dict(message_rules=[rule])))
+        self.assertTrue(loops.writing_config_valid('app', config))
+        rule['sources'].append('current')
+        self.assertFalse(loops.writing_config_valid('app', config))
+        rule['sources'].pop()
+        self.stub('lanying_grow_ai._save_task_revision')
+        self.stub('lanying_grow_ai.loop_ontology_site')
+        self.stub('lanying_grow_ai._task_run_notification_route', {})
+        self.stub('lanying_seenical_materials.set_references', [])
+        queue = self.stub('lanying_tasks.grow_ai_run_task.apply_async')
+        sync = self.stub('lanying_product_raw.current_pool', True)
+        key = grow.get_task_key('app','7')
+        self.db.hset(key, mapping=dict(git_pool='{}', article_count=4, auto_deploy=auto_deploy,
+                                      image_count=0, word_count_min=100, word_count_max=500, prompt='topic',
+                                      site_id_list='["64"]'))
+        patch_data = dict(task_config=config, cycle_type='none', schedule='off')
+        self.assertEqual(grow.patch_task('app','7',patch_data,expected_plan_revision=2,adopt_seenical=True)['result'],'ok')
+        self.assertEqual(grow.run_task('app','7')['result'],'error')
+        self.assertEqual(grow.set_task_schedule('app','7','on',expected_revision=3,adopt_seenical=True)['result'],'ok')
+        change = json.loads(self.db.hvals(lib.pending('app'))[0])
+        loops.notify('app',binding,change)
+        queue.assert_not_called()
+        change['created_at'] = 2100000000
+        for _ in range(2):
+            loops.notify('app',binding,change)
+        queue.assert_called_once()
+        sync.assert_not_called()
+        run_id = queue.call_args.kwargs['args'][1]
+        run = grow.get_task_run('app',run_id)
+        self.assertEqual(run['article_count'],1)
+        self.assertEqual(grow.get_task('app','7')['keywords'],'existing')
+        self.stub('lanying_chatbot.get_chatbot',dict(name='Paige',user_id=66))
+        self.stub('lanying_grow_ai.find_title').side_effect = AssertionError
+        return run_id
+
+    def test_writing_event_auto_publish_rechecks_access(self):
+        run_id = self.prepare_writing_event('on')
+        article = self.stub('lanying_grow_ai.do_run_task_article', dict(result='ok', article_info={'title': 'article'}))
+        self.stub('lanying_grow_ai.make_task_run_result_zip_file').side_effect = [
+            dict(result='error', message='packaging failed'), dict(result='ok')]
+        self.stub('lanying_grow_ai.incrby_service_usage')
+        self.stub('lanying_grow_ai.get_task_site_list', [{'site_id': '64'}])
+        self.stub('lanying_grow_ai.get_site', {'site_id': '64'})
+        publish = self.stub('lanying_grow_ai.enqueue_task_run_publication')
+        self.assertEqual(grow.do_run_task_internal('app', run_id, True)['message'], 'packaging failed')
+        publish.assert_not_called()
+        self.assertEqual(grow.do_run_task_internal('app', run_id, 0)['result'], 'ok')
+        article.assert_called_once()
+        publish.assert_called_once()
+        self.assertEqual(publish.call_args.kwargs['kwargs']['auto_upgrade_site_id'], '64')
+        grow.update_task_run_field('app', run_id, 'zip_file', 'batch.zip')
+        self.mounts.return_value = {}
+        result = grow.do_deploy_task_run_internal('app', run_id, 0, auto_upgrade_site_id='64')
+        self.assertEqual(result['result'], 'error')
+        self.assertIn('knowledge source', result['message'])
+
+    def test_writing_event_uses_one_verified_file_not_titles(self):
+        run_id = self.prepare_writing_event('off')
+        self.assertEqual(grow.get_task_run('app', run_id)['auto_publish_site_ids'], [])
+        model = self.stub('lanying_grow_ai.do_run_task_article',dict(result='error',message='test',retry=False))
+        self.stub('lanying_grow_ai.make_task_run_result_zip_file',dict(result='error',message='file not exist'))
+        grow.do_run_task_internal('app',run_id,0)
+        model.assert_called_once()
+        self.assertIn('verified record',model.call_args.args[2]['event_body'])
+        self.mounts.return_value = {}
+        self.assertFalse(grow.do_run_task_internal('app',run_id,0)['retry'])
+        model.assert_called_once()
+
+    def test_writing_event_upload_failure_requires_verified_manual_retry(self):
+        run = self.prepare_writing_event('off')
+        self.stub('lanying_grow_ai.get_task_site_list', [])
+        self.stub('lanying_grow_ai.clean_user_message_count')
+        self.stub('lanying_grow_ai.send_task_run_notification')
+        model = self.stub('lanying_grow_ai.generate_article', dict(result='ok', article_url_prefix='',
+                          article_text='# Article\nBody', message_quota_usage=1))
+        upload = self.stub('lanying_file_storage.upload', dict(result='error', message='fail to upload file'))
+        queue = self.stub('lanying_tasks.grow_ai_run_task.apply_async')
+        with tempfile.TemporaryDirectory() as folder:
+            self.stub('lanying_utils.get_temp_filename', os.path.join(folder, 'article.md'))
+            result = grow.do_run_task('app', run, True)
+            self.assertFalse(result['retry'])
+            self.assertEqual(grow.get_task_run('app', run)['status'], 'error')
+            model.assert_called_once()
+            mounts = self.mounts.return_value
+            self.mounts.return_value = {}
+            self.assertEqual(grow.task_run_retry('app', run)['result'], 'error')
+            queue.assert_not_called()
+            self.mounts.return_value = mounts
+            self.assertEqual(grow.task_run_retry('app', run)['result'], 'ok')
+            queue.assert_called_once()
+            self.assertEqual(queue.call_args.kwargs['args'][1], run)
+            upload.side_effect = TimeoutError
+            self.assertFalse(grow.do_run_task('app', run, True)['retry'])
+            self.assertEqual(model.call_count, 2)
+        self.assertEqual(grow.get_task('app','7')['keywords'], 'existing')
+
+    def test_writing_event_timeout_after_upload_stops_queue_retry(self):
+        import lanying_tasks as tasks
+        from redis.exceptions import TimeoutError as RedisTimeout
+        run = self.prepare_writing_event('on')
+        dispatch = grow.get_task_run('app', run)['dispatch_id']
+        self.stub('lanying_grow_ai.send_task_run_notification')
+        publish = self.stub('lanying_grow_ai.enqueue_task_run_publication')
+        article = self.stub('lanying_grow_ai.do_run_task_article', dict(result='ok', article_info={'title':'saved'}))
+        read = grow.get_task_run
+        def read_run(app, run_id):
+            if article.called:
+                raise RedisTimeout('read after upload')
+            return read(app, run_id)
+        with patch.object(grow, 'get_task_run', side_effect=read_run), patch.object(
+                tasks.grow_ai_run_task, 'retry', side_effect=AssertionError) as retry:
+            tasks.grow_ai_run_task.run('app', run, dispatch)
+        retry.assert_not_called()
+        publish.assert_not_called()
+        article.assert_called_once()
+        self.assertEqual(read('app', run)['status'], 'error')
+
+    def test_writing_event_redis_outage_does_not_replay_paid_generation(self):
+        import lanying_tasks as tasks
+        from redis.exceptions import TimeoutError as RedisTimeout
+        run = self.prepare_writing_event('off')
+        dispatch = grow.get_task_run('app', run)['dispatch_id']
+        self.stub('lanying_grow_ai.send_task_run_notification')
+        self.stub('lanying_grow_ai.get_task_site_list', [])
+        self.stub('lanying_grow_ai.clean_user_message_count')
+        self.stub('lanying_grow_ai.make_task_run_result_zip_file', dict(result='ok'))
+        self.stub('lanying_grow_ai.incrby_service_usage')
+        model = self.stub('lanying_grow_ai.generate_article', dict(result='ok', article_url_prefix='',
+                          article_text='# Article\nBody', message_quota_usage=1))
+        upload = self.stub('lanying_file_storage.upload', dict(result='ok'))
+        execute = self.db.execute_command
+        def outage(*args, **kwargs):
+            if upload.called:
+                raise RedisTimeout('result and error status unavailable')
+            return execute(*args, **kwargs)
+        worker = tasks.grow_ai_run_task
+        with tempfile.TemporaryDirectory() as folder:
+            self.stub('lanying_utils.get_temp_filename', os.path.join(folder, 'article.md'))
+            with patch.object(self.db, 'execute_command', side_effect=outage), patch.object(
+                    worker, 'retry', side_effect=RuntimeError('queued again')) as retry:
+                with self.assertRaisesRegex(RuntimeError, 'queued again'):
+                    worker.run('app', run, dispatch)
+                retry.assert_called_once()
+            worker.run('app', run, dispatch)
+            self.assertEqual(grow.get_task_run('app', run)['status'], 'error')
+            model.assert_called_once()
+            upload.assert_called_once()
+            # Only a verified manual retry gives the run a new dispatch ID.
+            with patch.object(worker, 'apply_async') as queue:
+                self.assertEqual(grow.task_run_retry('app', run)['result'], 'ok')
+                new_dispatch = queue.call_args.kwargs['args'][2]
+            self.assertNotEqual(new_dispatch, dispatch)
+            worker.run('app', run, dispatch)
+            model.assert_called_once()
+            worker.run('app', run, new_dispatch)
+            self.assertEqual(grow.get_task_run('app', run)['status'], 'success')
+            self.assertEqual(model.call_count, 2)
+
     def test_feed_receipt_unknown_does_not_redeliver(self):
         import lanying_intake_feeds as feeds
         data = dict(op='create', kind='github', name='Code', target='Owner/Repo', enabled=False,
@@ -1620,6 +1784,50 @@ class Flow(unittest.TestCase):
             feeds.check('app','11',sid)
         store.assert_called_once()
         self.assertEqual(store.call_args.kwargs['summary']['merge_period'],'day')
+
+    def test_writing_event_create_is_paused_and_scope_limited(self):
+        from flask import Flask
+        from services import grow_ai_service as service
+        app = Flask(__name__)
+        self.stub('services.grow_ai_service.check_access_token_valid', True)
+        queue = self.stub('lanying_grow_ai.executor.submit')
+        rule = dict(sources=['library:11'], messages=['attachment'], chat_types=['group'])
+        config = dict(trigger=dict(kind='event', session=dict(message_rules=[rule])))
+        data = dict(app_id='app', chatbot_id='bot', name='News', prompt='Topic', site_template='seenical',
+                    schedule='off', run_immediately=False, task_config=config, cycle_type='none')
+        def create(**changes):
+            with app.test_request_context(json=dict(data, **changes)):
+                return service.create_task().get_json()
+        for changes in [dict(schedule='on'), dict(run_immediately=True), dict(keywords='topic'),
+                        dict(app_id='disabled'),dict(task_config={'trigger': None})]:
+            self.assertEqual(create(**changes)['code'],400)
+        result = create()
+        self.assertEqual(result['code'],200)
+        tid = str(result['data']['task_id'])
+        saved = grow.get_task('app',tid)
+        self.assertEqual(saved['task_config'],config)
+        self.assertEqual(saved['schedule'],'off')
+        self.assertEqual(grow.run_task('app',tid)['result'],'error')
+        queue.assert_not_called()
+        changes = dict(schedule='off',cycle_type='none',task_config={'trigger':None})
+        self.assertEqual(grow.patch_task('app',tid,changes,expected_plan_revision=1,adopt_seenical=True)['result'],'error')
+        self.assertEqual(grow.patch_task('app',tid,changes,expected_plan_revision=0,adopt_seenical=True)['result'],'ok')
+        self.assertFalse(grow.writing_event(grow.get_task('app',tid)))
+
+    def test_writing_event_prompt_and_failure_leave_title_statistics_alone(self):
+        self.stub('lanying_grow_ai.get_task_site_list', [])
+        self.stub('lanying_grow_ai.clean_user_message_count')
+        use = self.stub('lanying_grow_ai.incr_article_title_statistic')
+        release = self.stub('lanying_grow_ai.del_article_title_used')
+        model = self.stub('lanying_grow_ai.generate_article', dict(result='error', message='no_quota'))
+        task = dict(task_id='7', article_language='en', image_count=0, word_count_min=100,
+                    word_count_max=500, prompt='topic', event_body='verified article text')
+        grow.do_run_task_article('app', dict(task_run_id='run',user_id='actor'), task, 'article', 'bot', 'archive.md')
+        prompt = model.call_args.args[6]
+        self.assertIn('verified article text',prompt)
+        self.assertNotIn('archive.md',prompt)
+        release.assert_not_called()
+        use.assert_not_called()
 
     def test_feed_crawl_stays_in_scope_and_continues_after_broken_page(self):
         import lanying_feed_reader as reader
