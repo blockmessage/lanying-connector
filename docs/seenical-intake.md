@@ -9,8 +9,10 @@
 
 ## 会话协作测试
 
-- 先在 Connector、embedding、相关 worker 和 beat 的 \`SEENICAL_INTAKE_APPS\` 中保留测试 APP，再将 \`SEENICAL_COLLAB_TEST_APP\` 设为同一个 APP ID。只接受单个 ID。默认关闭。先更新 Connector 与相关队列，再更新 Butler 和 Console。刷新后核对该 APP 的 \`session_collection=1\`。不需要新增 SQL。
+- 先在 Connector、embedding、相关 worker 和 beat 的 \`SEENICAL_INTAKE_APPS\` 中保留测试 APP，再将 \`SEENICAL_COLLAB_TEST_APP\` 设为同一个 APP ID。只接受单个 ID。默认关闭。先更新 Connector 与相关队列，再更新 Butler 和 Console。刷新后核对该 APP 的 \`session_collection=1\` 和 \`writing_library_only=0\`。不需要新增 SQL。
 - 在「知识 → 会话资料 → 会话信息」勾选发送人。默认只收录本会话已绑定管理员的新文件，原来明确关闭的会话保持关闭。群成员退出后停止收录，主动上传仍走原路径。用两个窗口修改同一名单，先取消一名成员，再在旧窗口新增另一名，确认旧窗口需要刷新，已取消的成员不会重新入选。文件建索引可能消耗额度，已授权的 raw 仓库会同步这些文件。
+- 先用暂停的测试 LOOP，关闭自动发布。给 QA、Wiki 群分别转发同一 Markdown 文件，核对独立收录。只启用 QA 的会话资料通知，确认 Wiki 只收件。修改原文再验一次，核对同版本重复处理不再生成。用 Console 发送普通文字和 @ 消息，核对来源、聊天方式和内容类型同时匹配。IM 消息及其附件按消息原始时间判断，启用前的来信和时间不可核实的来信不触发。未收录附件先触发任务后，同一消息再收录不会重复触发该任务。没有匹配的普通消息沿用原聊天流程。
+- 本轮仅处理启用后的事件，不扫描历史。文件创作沿用 UTF-8 文本和 60,000 字符限制。各会话独立派发，单个会话失败不阻断其他会话。已有失败运行先核对运行记录再重试。收录与任务派发不共用数据库事务。Redis 异常或长时间积压时，核对资料、运行记录和实际用量，未确认前不要重复运行。停用前先暂停相关 LOOP，再移除各进程的 \`SEENICAL_COLLAB_TEST_APP\` 并重启，不影响原有知识库通知开关。
 
 ## 联调
 

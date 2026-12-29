@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch, MagicMock
 
@@ -1846,3 +1847,209 @@ class Flow(unittest.TestCase):
         self.assertEqual(next(pages)['url'], root + 'good')
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             next(pages)
+
+    def collaboration(self, source='materials', **delivery):
+        queued, send, model = self.prepare_notification()
+        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
+        self.roster = self.stub('lanying_im_api.filter_group_member_ids')
+        self.roster.side_effect = lambda app, gid, users: users
+        self.stub('lanying_chatbot.get_user_chatbot_id')
+        src = loops.sessions.groups('app')[0]
+        self.src = src
+        self.dst = dict(src, conversation_id='99', seenical_session_id='other', agent_user_id='44',
+                        chatbot_id='other', task_id='')
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings', [src, self.dst])
+        self.tid = src['task_id']
+        key = grow.get_task_key('app', self.tid)
+        rule = dict(sources=[source], chat_types=['group'], messages=['attachment', 'text', 'link'])
+        config = dict(trigger=dict(kind='event', session=dict(message_rules=[rule])),
+                      delivery=dict(mode='notify', session_id=delivery.pop('session_id','triage'), **delivery))
+        loops.validate(config,'app')
+        self.db.hset(key,'task_config',json.dumps(config))
+        model.return_value['data']['messages'][0]['content'] = json.dumps(dict(summary='Result'))
+        self.msg = dict(appId='app', msgId=111, metaTimestamp=str(int(time.time()*1000)+1),
+                        timestamp=str(int(time.time()*1000)+100), type='GROUPCHAT', ctype='TEXT', content='Question',
+                        to=dict(uid='88'), **{'from': dict(uid='55')})
+        return queued, send, model
+
+    def test_collaboration_collection_members_and_service_identities(self):
+        self.collaboration()
+        msg = dict(self.msg, ctype='FILE')
+        self.assertIsNone(loops.sessions.collect_target(msg))
+        msg['from']['uid'] = '77'
+        self.assertEqual(loops.sessions.collect_target(msg), self.src)
+        config = dict(collectImFileAdmin=False, collectImFileSenderIds=['55'])
+        loops.sessions.validate_collection('app', self.src, config)
+        self.config.return_value = json.dumps(config)
+        self.assertIsNone(loops.sessions.collect_target(msg))
+        msg['from']['uid'] = '55'
+        self.assertEqual(loops.sessions.collect_target(msg), self.src)
+        self.config.return_value = json.dumps(dict(config, collectImFiles=False))
+        self.assertIsNone(loops.sessions.collect_target(msg))
+        self.db.hset('seenical:im-owners:app','55','service')
+        for uid in ('55','66','77'):
+            with self.assertRaises(ValueError):
+                loops.sessions.validate_collection('app', self.src, dict(config, collectImFileSenderIds=[uid]))
+
+    def test_console_message_context_and_original_time(self):
+        queued, _, _ = self.collaboration('admin')
+        msg = dict(self.msg, config='{"mentionList":[66]}')
+        msg['from'] = dict(uid='77')
+        marker = dict(schema_version=1, seenical_session_id='triage', workspace_context={},
+                      client_instance_id='tab', action_cards={'schema_version':1})
+        msg['ext'] = json.dumps(dict(seenical=marker))
+        self.assertFalse(loops.sessions.on_message({k:v for k,v in msg.items() if k != 'metaTimestamp'}))
+        for stamp in ('', '0', 'not-time', str(int(time.time()*1000)-3600000)):
+            self.assertFalse(loops.sessions.on_message(dict(msg,metaTimestamp=stamp)))
+        for key in ('notification', 'action_card', 'material_version', 'workflow', 'purpose'):
+            self.assertFalse(loops.sessions.on_message(dict(msg,ext={'seenical':{key:1}})))
+        self.assertTrue(loops.sessions.on_message(msg))
+        self.assertEqual(queued.call_args.args[3]['created_at'], int(msg['metaTimestamp'])/1000)
+        queued.assert_called_once()
+        task = grow.get_task_key('app', self.tid)
+        config = json.loads(self.db.hget(task,'task_config'))
+        config['trigger']['session']['message_rules'][0]['chat_types'] = ['direct']
+        self.db.hset(task,'task_config',json.dumps(config))
+        self.assertTrue(loops.sessions.on_message(dict(msg, type='CHAT', msgId=222, to=dict(uid='66'))))
+        self.assertEqual(queued.call_count, 2)
+
+    def test_direct_message_isolates_failed_room_without_chat_fallback(self):
+        from services import openai_service
+        queued, _, _ = self.collaboration('admin')
+        msg = dict(self.msg, type='CHAT', to={'uid':'66'}, ext='{"seenical":{"schema_version":1}}')
+        msg['from'] = {'uid':'77'}
+        rooms = [dict(self.src, task_id=str(i), seenical_session_id='room'+str(i),
+                      conversation_id=str(100+i)) for i in (1,2,3)]
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings',rooms)
+        self.stub('lanying_agent_tools._validate_seenical_conversation').side_effect = (
+            lambda app, actor, room, task: {'result':'error' if room == rooms[1] else 'ok'})
+        plan = grow.get_task('app', self.tid)
+        plan['task_config']['trigger']['session']['message_rules'][0]['chat_types'] = ['direct']
+        self.stub('lanying_grow_ai.get_task').side_effect = lambda app, tid: dict(plan,task_id=tid)
+        for room in rooms:
+            self.db.hset(grow.get_task_key('app',room['task_id']),'revision',plan['revision'])
+        chat = self.stub('services.openai_service.handle_chat_message_try', '')
+        self.stub('services.openai_service.emit_chat_handler_result')
+        for name in ('maybe_reply_message_read_ack','maybe_transcription_audio_msg',
+                     'maybe_save_image_msg','maybe_add_history'):
+            self.stub('services.openai_service.' + name)
+        for _ in range(2):
+            openai_service.handle_chat_message({},msg,skip_openclaw_sync=True,chatbot_config_initialized=True)
+        self.assertEqual([call.args[3]['session_id'] for call in queued.call_args_list],['room1','room3'])
+        chat.assert_not_called()
+        # Even a lost queue receipt must not start a second, ordinary response.
+        queued.side_effect = TimeoutError()
+        self.assertTrue(loops.sessions.on_message(dict(msg,msgId=112)))
+        self.assertEqual(queued.call_count,4)
+        # A non-matching private message still goes to normal chat.
+        plan['task_config']['trigger']['session']['message_rules'][0]['messages'] = ['link']
+        openai_service.handle_chat_message({},dict(msg,msgId=113),skip_openclaw_sync=True,
+                                           chatbot_config_initialized=True)
+        chat.assert_called_once()
+
+    def test_attachment_replay_after_collection_change_has_one_model_call(self):
+        queued, _, model = self.collaboration('current')
+        msg = dict(self.msg, ctype='FILE', attachment={'url':'signed'})
+        self.stub('lanying_seenical_materials.validate_source')
+        self.stub('lanying_seenical_materials.validate_attachment_identity')
+        self.assertIsNone(loops.sessions.collect_target(msg))
+        self.assertTrue(loops.sessions.on_message(msg))
+        loops.execute(*queued.call_args.args)
+        self.config.return_value = json.dumps(dict(collectImFileSenderIds=['55']))
+        self.assertEqual(loops.sessions.collect_target(msg), self.src)
+        doc = dict(doc_id='d', filename='text.md', message_id='111')
+        self.stub('lanying_seenical_materials.stored_document_metadata', doc)
+        self.stub('lanying_seenical_materials.reference_ids', ['d'])
+        loops.sessions.remember_upload('app','d','triage',msg)
+        loops.sessions.material_ready('app','d','file_added')
+        queued.assert_called_once()
+        model.assert_called_once()
+        loops.sessions.remember_upload('app','d','triage',dict(msg,msgId=222,metaTimestamp='1000000000000'))
+        loops.sessions.material_ready('app','d','file_added')
+        queued.assert_called_once()
+
+    def test_session_material_failure_isolated_and_retryable(self):
+        queued, _, _ = self.collaboration()
+        other = dict(self.dst,task_id='other')
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings',[other,self.src])
+        self.stub('lanying_seenical_materials.stored_document_metadata',
+                  dict(doc_id='d',index_doc_id='v2',filename='news.md',message_id='111'))
+        self.stub('lanying_seenical_materials.reference_ids',['d'])
+        dispatch = loops.sessions.dispatch
+        failed = MagicMock(side_effect=[ValueError('unavailable'), True])
+        def attempt(app, session, change):
+            if session == other:
+                return failed()
+            return dispatch(app, session, change)
+        with patch.object(loops.sessions, 'dispatch', side_effect=attempt):
+            loops.sessions.material_ready('app','d','file_updated')
+            queued.assert_called_once()
+            loops.sessions.material_ready('app','d','file_updated')
+        self.assertEqual(failed.call_count, 2)
+        queued.assert_called_once()
+        self.assertEqual(queued.call_args.args[3]['ready_seq'],'material:v2')
+
+    def test_collaboration_material_version_and_scope(self):
+        queued, _, model = self.collaboration()
+        doc = dict(doc_id='d1',index_doc_id='',filename='brief.md',message_id='444',object_name='obj')
+        self.stub('lanying_seenical_materials.stored_document_metadata', doc)
+        refs = self.stub('lanying_seenical_materials.reference_ids', ['d1'])
+        self.reader.return_value = b'brief'
+        loops.sessions.remember_upload('app', 'd1', 'triage')
+        for _ in range(2):
+            loops.sessions.material_ready('app','d1','file_added')
+        queued.assert_called_once()
+        loops.execute(*queued.call_args.args)
+        model.assert_called_once()
+        self.assertIn('brief', model.call_args.args[3])
+        doc['index_doc_id'] = 'v2'
+        loops.sessions.material_ready('app','d1','file_updated')
+        self.assertEqual(queued.call_count, 2)
+        refs.return_value = []
+        loops.execute(*queued.call_args.args)
+        model.assert_called_once()
+
+    def test_collaboration_writing_event_routes_to_one_group_without_titles(self):
+        self.prepare_writing_event('off')
+        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
+        key = grow.get_task_key('app','7')
+        trigger = dict(kind='event',session=dict(files=['file_added'],start='from_now',
+            message_rules=[dict(sources=['materials'],chat_types=['group'],messages=['attachment'])]))
+        self.db.hset(key,'task_config',json.dumps(dict(trigger=trigger)))
+        session = loops.bound('app',grow.get_task('app','7'))
+        self.stub('lanying_agent_tools_storage.list_seenical_conversation_bindings',[session])
+        self.stub('lanying_seenical_materials.stored_document_metadata',
+                  dict(doc_id='d',filename='input.md',message_id='888'))
+        self.stub('lanying_seenical_materials.reference_ids',['d'])
+        run = self.stub('lanying_grow_ai.run_task',dict(result='ok',data=dict(task_run_id='r')))
+        loops.sessions.remember_upload('app', 'd', 'writer')
+        loops.sessions.material_ready('app','d','file_added')
+        loops.sessions.material_ready('app','d','file_added')
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs['writing_change']['session_id'],'writer')
+        self.assertEqual(self.db.hget(key,'keywords'),b'existing')
+
+    def test_collaboration_old_files_and_other_rooms_are_not_triggers(self):
+        queued, _, _ = self.collaboration()
+        self.stub('lanying_seenical_materials.stored_document_metadata',
+                  dict(doc_id='d',filename='input.md',message_id='111'))
+        self.stub('lanying_seenical_materials.reference_ids', ['d'])
+        loops.sessions.material_ready('app','d','file_added')
+        loops.sessions.remember_upload('app','d','other')
+        loops.sessions.material_ready('app','d','file_added')
+        queued.assert_not_called()
+
+    def test_collaboration_group_mention_link_and_pause(self):
+        queued, _, _ = self.collaboration('member:55')
+        key = grow.get_task_key('app', self.tid)
+        config = grow.get_task('app',self.tid)['task_config']
+        rule = config['trigger']['session']['message_rules'][0]
+        rule.update(chat_types=['group_mention'],messages=['link'])
+        self.db.hset(key,'task_config',json.dumps(config))
+        msg = dict(self.msg,content='@66 https://example.com')
+        self.assertFalse(loops.sessions.on_message(msg))
+        self.assertFalse(loops.sessions.on_message(dict(msg,config='{"mentionList":[77]}')))
+        self.assertTrue(loops.sessions.on_message(dict(msg,config='{"mentionList":[66]}')))
+        self.db.hset(key,'schedule','off')
+        self.assertFalse(loops.sessions.on_message(dict(msg,msgId=123,config='{"mentionList":[66]}')))
+        queued.assert_called_once()

@@ -12,6 +12,7 @@ import lanying_config
 import lanying_grow_ai as grow
 import lanying_im_api as im
 import lanying_intake_library as library
+import lanying_intake_sessions as sessions
 import lanying_redis
 import lanying_seenical_intake as intake
 
@@ -68,6 +69,10 @@ def destination(app, plan, change=None):
     src = bound(app, plan)
     dst, target = src, None
     delivery = plan['task_config']['delivery']
+    if library.collaboration(app):
+        sessions.check_members(app, src, plan['task_config']['trigger'])
+    elif plan['task_config']['trigger']['kind'] == 'event':
+        library_rules(plan['task_config']['trigger'])
     if delivery.get('target_task_id'):
         target = grow.get_task(app, str(delivery['target_task_id']))
         if not target or target.get('task_kind') == 'agent_task' or target['chatbot_id'] != plan['chatbot_id']:
@@ -76,7 +81,9 @@ def destination(app, plan, change=None):
     if dst['seenical_session_id'] != delivery['session_id']:
         raise ValueError('target_changed' if target else 'invalid_destination')
     access = None
-    if change:
+    if change and change.get('origin'):
+        sessions.verify(app, src, plan, change)
+    elif change:
         uid = change['embedding_uuid']
         grant = subscription(app, src, change)
         if not grant:
@@ -109,9 +116,12 @@ def writing_config_valid(app, config):
     if not library.enabled(app) or not isinstance(config, dict) or set(config) != {'trigger'}:
         return False
     try:
+        if library.collaboration(app):
+            sessions.validate_trigger(config['trigger'])
+            return True
         rules = library_rules(config['trigger'])
         return all(rule['messages'] == ['attachment'] and all(s[8:] for s in rule['sources']) for rule in rules)
-    except (TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
 
@@ -120,8 +130,17 @@ def verify_writing(app, plan, change=None):
         raise ValueError('disabled')
     session = bound(app, plan)
     config = session_config(session)
-    rules = library_rules(plan['task_config']['trigger'])
-    ids = {s[8:] for rule in rules for s in rule['sources']}
+    trigger = plan['task_config']['trigger']
+    if library.collaboration(app):
+        sessions.validate_trigger(trigger)
+        sessions.check_members(app, session, trigger)
+        if change and change.get('origin'):
+            verify_revision(app, plan)
+            return sessions.verify(app, session, plan, change)
+        rules = sessions.rules(trigger)
+    else:
+        rules = library_rules(trigger)
+    ids = {s[8:] for rule in rules for s in sessions.sources(rule) if s.startswith('library:')}
     if change:
         uid = change['embedding_uuid']
         grant = subscription(app, session, change, config)
@@ -143,6 +162,10 @@ def verify_writing(app, plan, change=None):
 def writing_body(app, plan, change):
     from lanying_workspace_sync import source, read_source
     doc = verify_writing(app, plan, change)
+    if change.get('origin'):
+        body = sessions.read(app, change)
+        verify_writing(app, plan, change)
+        return body
     item = source(dict(source_type='knowledge_base', source_id=change['embedding_uuid'], doc_id=change['doc_id']))
     if item['object'] != doc['object_name']:
         raise ValueError('source_changed')
@@ -181,7 +204,7 @@ def submit_writing(app, plan, sid, change):
     db.hset(key, field, result['data']['task_run_id'])
 
 
-def validate(config):
+def validate(config, app=None):
     if not isinstance(config, dict) or set(config) - {'delivery', 'trigger', 'allowed_actions', 'input'}:
         raise ValueError('unsupported_task_config')
     delivery, trigger = config['delivery'], config['trigger']
@@ -190,14 +213,17 @@ def validate(config):
             or config.get('allowed_actions', []) != (['append_loop_titles'] if delivery.get('target_task_id') else [])):
         raise ValueError('unsupported_delivery')
     if trigger['kind'] == 'event':
-        library_rules(trigger)
+        if library.collaboration(app):
+            sessions.validate_trigger(trigger)
+        else:
+            library_rules(trigger)
     elif trigger['kind'] not in ('manual', 'interval') or config['input']['kind'] not in ('none', 'message'):
         raise ValueError('unsupported_task_input')
 
 
 def save(app, data, current=None):
     config = data.get('task_config', (current or {}).get('task_config'))
-    validate(config)
+    validate(config, app)
     prompt = data['task_prompt']
     if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 20000:
         raise ValueError('invalid_task_prompt')
@@ -344,7 +370,7 @@ def check_plan(app, plan, run, change):
             or (run['trigger_kind'] != 'manual' and plan['schedule'] != 'on')):
         raise ValueError('task_changed')
     dst, target, _ = destination(app, plan, change)
-    if change:
+    if change and not change.get('origin'):
         verify_file(app, change)
     if run.get('destination_id') and dst['conversation_id'] != run['destination_id']:
         raise ValueError('target_changed')
@@ -468,8 +494,10 @@ def notify(app, session, change):
     trigger = (plan.get('task_config') or {}).get('trigger')
     if not trigger:
         return
+    if not library.collaboration(app) and trigger.get('kind') == 'event':
+        library_rules(trigger)
     if (trigger['kind'] == 'event' and float(plan.get('enabled_since', 0)) <= change['created_at']
-            and any(event['source'] in rule['sources'] for rule in trigger['session']['message_rules'])
+            and any(event['source'] in sessions.sources(rule) for rule in sessions.rules(trigger))
             and can_read_library(app, plan, uid)):
         if plan.get('task_kind') == 'agent_task':
             enqueue(app, plan, 'notification', change['ready_seq'], change=change)
@@ -560,7 +588,7 @@ def verify_delivery(app, plan, dst, change):
     current, _, access = destination(app, plan, change)
     if current != dst:
         raise ValueError('delivery_changed')
-    doc = verify_file(app, change)[1] if change else None
+    doc = verify_file(app, change)[1] if change and not change.get('origin') else None
     return access, doc
 
 
@@ -598,7 +626,13 @@ def execute(app, run_id, body, change):
         if run.get('proposal'):
             return deliver(app, plan, dst, change, key, run['result_summary'], json.loads(run['proposal']))
         refs = []
-        if change:
+        if change and change.get('origin'):
+            body = sessions.read(app, change)
+            check_plan(app, plan, run, change)
+            verify_revision(app, plan)
+            if change.get('doc_id'):
+                refs.append(change['doc_id'])
+        elif change:
             uid = change['embedding_uuid']
             info = source(dict(source_type='knowledge_base', source_id=uid, doc_id=change['doc_id']))
             _, doc = verify_delivery(app, plan, dst, change)
@@ -622,9 +656,10 @@ def execute(app, run_id, body, change):
                   + json.dumps(dict(references=refs, content=body), ensure_ascii=False))
         error_code = 'generation_unknown'
         db.hset(key, mapping={'status': 'running', 'input_count': len(refs) or int(bool(body))})
-        if change:
+        if change and change.get('doc_id'):
             db.hset(key, 'files', json.dumps([{k: change[k] for k in
-                ('embedding_uuid', 'doc_id', 'file_revision', 'filename', 'change_type')}]))
+                ('embedding_uuid', 'doc_id', 'file_revision', 'filename', 'change_type',
+                 'version', 'message_id', 'session_id') if k in change}]))
         out = grow.request_to_ai(app, int(run['user_id']), int(dst['agent_user_id']), prompt,
             {'seenical_task_run_id': run_id, 'ai': {'reset_prompt': True, 'max_tokens': 4096}})
         if out['result'] != 'ok':

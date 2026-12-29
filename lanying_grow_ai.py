@@ -4814,6 +4814,9 @@ def get_task_run_list(app_id, task_id):
         task_run_info = get_task_run(app_id, task_run_id)
         if task_run_info:
             task_run_info.pop('writing_dispatch_id', None)
+            # Conversation text belongs to the private execution input, not LOOP history.
+            if '"writing_change"' in (task_run_info.get('material_input_snapshot') or '') and '"origin"' in task_run_info['material_input_snapshot']:
+                task_run_info.pop('material_input_snapshot', None)
             task_run_info['site_has_preview'] = site_has_preview
             preview_id = task_run_info.get('preview_id', '')
             if preview_id:

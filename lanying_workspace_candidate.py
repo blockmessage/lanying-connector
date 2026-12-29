@@ -162,6 +162,12 @@ def resume(app_id, workspace, file, recover=True):
                     dict(values, target=row['physical_id'] if row['copy_on_write'] else row['doc_id']))
                 conn.execute(text("UPDATE seenical_workspace_candidate SET status='cleanup'" + WHERE), values)
                 row['status'] = 'cleanup'
+        if row['status'] == 'cleanup':
+            from lanying_intake_sessions import material_ready
+            if row['copy_on_write']:
+                material_ready(app_id, row['physical_id'], 'file_added', row['session_id'])
+            else:
+                material_ready(app_id, row['doc_id'], 'file_updated')
     if row['status'] in {'discarding', 'cleanup'}:
         committed = row['status'] == 'cleanup'
         if not (committed and row['copy_on_write']):

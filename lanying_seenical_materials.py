@@ -394,6 +394,8 @@ def ingest_message(msg):
             {'a': app_id, 's': conversation['seenical_session_id'], 'd': doc_id})
         sync_session_plans(conn, app_id, session_id=conversation['seenical_session_id'])
     if not error:
+        from lanying_intake_sessions import remember_upload
+        remember_upload(app_id, doc_id, conversation['seenical_session_id'], msg)
         enqueue(app_id)
     materials_changed(app_id)
     return True
@@ -756,6 +758,8 @@ def _index_document(app_id, space, doc, reserve_usage=None):
                 reserve_usage(indexed_size)
             else:
                 update_usage(app_id, embedding_uuid, logical_id, indexed_size)
+                from lanying_intake_sessions import material_ready
+                material_ready(app_id, logical_id, 'file_added')
             # A retry rebuilds the whole archive under the same document ID.
             for field in ['progress_total', 'progress_finish']:
                 embedding.update_doc_field(embedding_uuid, doc['doc_id'], field, 0)
@@ -767,6 +771,8 @@ def _index_document(app_id, space, doc, reserve_usage=None):
                 reserve_usage(size)
             else:
                 update_usage(app_id, embedding_uuid, logical_id, size)
+                from lanying_intake_sessions import material_ready
+                material_ready(app_id, logical_id, 'file_added')
             embedding.process_embedding_file('', app_id, embedding_uuid, path,
                                              doc['filename'], doc['doc_id'], ext)
         if embedding.get_doc(embedding_uuid, doc['doc_id']).get('status') != 'finish':

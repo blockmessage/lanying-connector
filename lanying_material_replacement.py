@@ -118,6 +118,8 @@ def resume(app_id, doc_id, recover=True):
             conn.execute(text("UPDATE seenical_material_replacement SET status='cleanup' "
                 'WHERE app_id=:a AND doc_id=:d'), {'a': str(app_id), 'd': doc_id})
         row['status'] = 'cleanup'
+        from lanying_intake_sessions import material_ready
+        material_ready(app_id, doc_id, 'file_updated')
     if row['status'] in {'discarding', 'cleanup'}:
         committed = row['status'] == 'cleanup'
         physical = row['previous_physical_id'] if committed else row['physical_id']

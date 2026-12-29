@@ -423,6 +423,8 @@ def import_new(app_id, workspace, actor, session, path, content):
                 "(app_id,owner_type,owner_id,doc_id,active) VALUES (:a,'session',:s,:d,1)"),
                 {'a': str(app_id), 's': session, 'd': doc_id})
             materials.sync_session_plans(conn, app_id, session_id=session)
+        from lanying_intake_sessions import remember_upload
+        remember_upload(str(app_id), doc_id, session)
     materials.enqueue(app_id)
     return doc_id
 
