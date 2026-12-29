@@ -53,7 +53,7 @@ def get_user_profile_with_token(app_id, user_id, adminToken):
     logging.info(f"get user profile, app_id={app_id} user_id={user_id}, result:{result}")
     return result
 
-def register(app_id, username, password):
+def register(app_id, username, password, *, timeout=None):
     apiEndpoint = lanying_config.get_lanying_api_endpoint(app_id)
     body = {
         'username': username,
@@ -61,7 +61,7 @@ def register(app_id, username, password):
     }
     response = requests.post(apiEndpoint + '/user/register/v2',
                                 headers={'app_id': app_id},
-                                json=body)
+                                json=body, timeout=timeout)
     result = response.json()
     logging.info("IM registration app=%s code=%s", app_id, result.get("code"))
     return result
@@ -156,14 +156,14 @@ def set_user_avatar(app_id, user_id, avatar_url, admin_token=None):
     logging.info(f"set_user_avatar, app_id={app_id} user_id={user_id}, avatar={avatar_url}, result:{result}")
     return result
 
-def set_user_stranger_chat(app_id, user_id, value):
+def set_user_stranger_chat(app_id, user_id, value, *, timeout=None):
     config = lanying_config.get_lanying_connector(app_id)
     if config:
         adminToken = config['lanying_admin_token']
         apiEndpoint = lanying_config.get_lanying_api_endpoint(app_id)
         response = requests.post(apiEndpoint + '/user/stranger_chat',
                                     headers={'app_id': app_id, 'access-token': adminToken, 'user_id': str(user_id)},
-                                    params={'value': value})
+                                    params={'value': value}, timeout=timeout)
         try:
             result = response.json()
         except Exception as e:
@@ -172,7 +172,7 @@ def set_user_stranger_chat(app_id, user_id, value):
         logging.info(f"set_user_stranger_chat, app_id={app_id} user_id={user_id}, value={value}, result:{result}")
         return result
 
-def set_auth_mode(app_id, user_id, value):
+def set_auth_mode(app_id, user_id, value, *, timeout=None):
     config = lanying_config.get_lanying_connector(app_id)
     if config:
         adminToken = config.get('lanying_admin_token', '')
@@ -182,7 +182,7 @@ def set_auth_mode(app_id, user_id, value):
             headers['access-token'] = adminToken
         response = requests.post(apiEndpoint + '/user/authmode',
                                     headers=headers,
-                                    params={'value': value})
+                                    params={'value': value}, timeout=timeout)
         try:
             result = response.json()
         except Exception as e:

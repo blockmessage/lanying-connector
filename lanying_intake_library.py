@@ -54,7 +54,7 @@ def validate(app, data):
             raise ValueError('invalid_source_sync')
 
 
-def ensure_account(app, uid, field):
+def ensure_account(app, uid, field, *, timeout=None):
     import lanying_embedding as emb
     import lanying_im_api as im
     from lanying_workspace_sync import locked
@@ -74,7 +74,7 @@ def ensure_account(app, uid, field):
             name = 'kb' + secrets.token_hex(12)
             db.hset(key, intent, name)
         if not user:
-            result = im.register(app, name, secrets.token_urlsafe(24))
+            result = im.register(app, name, secrets.token_urlsafe(24), timeout=timeout)
             if result.get('code') == 200:
                 user = (result.get('data') or {}).get('user_id')
         if not str(user).isdigit() or int(user) <= 0:
@@ -84,8 +84,8 @@ def ensure_account(app, uid, field):
         if not db.hsetnx(registry, str(user), owner) and db.hget(registry, str(user)) != owner.encode():
             raise ValueError('knowledge_account_conflict')
         if field == 'notification_im_user_id':
-            if (im.set_auth_mode(app, int(user), 3).get('code') != 200 or
-                    im.set_user_stranger_chat(app, int(user), 2).get('code') != 200):
+            if (im.set_auth_mode(app, int(user), 3, timeout=timeout).get('code') != 200 or
+                    im.set_user_stranger_chat(app, int(user), 2, timeout=timeout).get('code') != 200):
                 raise ValueError('notification_privacy_failed')
         with db.pipeline() as pipe:
             pipe.watch(key)
@@ -101,7 +101,7 @@ def collecting(info):
     return str(info.get('collection_enabled', 1)) != '0'
 
 
-def configure(app, uid, data):
+def configure(app, uid, data, *, creating=False):
     import lanying_embedding as emb
     validate(app, data)
     info = library(app, uid)
@@ -115,7 +115,8 @@ def configure(app, uid, data):
     for option, field in [('im_collection', 'collection_im_user_id'),
                           ('notification_account', 'notification_im_user_id')]:
         if option in data and not info.get(field):
-            ensure_account(app, uid, field)
+            # Bound the sequential IM requests made before returning an already created library.
+            ensure_account(app, uid, field, timeout=(1, 3) if creating else None)
     if 'source_change' in data:
         import lanying_intake_wechat as wx
         change = data['source_change']

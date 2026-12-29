@@ -672,7 +672,7 @@ def create_embedding(service):
         else:
             if intake.OPTIONS.intersection(data):
                 try:
-                    intake.configure(app_id, result["embedding_uuid"], data)
+                    intake.configure(app_id, result["embedding_uuid"], data, creating=True)
                 except Exception as exc:
                     # Creation already succeeded. Missing accounts are repairable via configure.
                     logging.warning('Knowledge provisioning incomplete app=%s error=%s', app_id, type(exc).__name__)

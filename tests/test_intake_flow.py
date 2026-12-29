@@ -491,6 +491,27 @@ class Flow(unittest.TestCase):
                                   archive_chats='all', expected_archive_chats=chats)['code'], 200)
             self.assertEqual(post('list_wechat_chatbots')['data']['list'][0]['archive_chats'], 'all')
 
+    def test_library_creation_bounds_im_calls_and_can_finish_after_timeout(self):
+        key = emb.get_embedding_uuid_key('11')
+        self.db.hdel(key, 'notification_im_user_id')
+        self.stub('lanying_config.get_lanying_api_endpoint', 'https://im.example.test')
+        response = MagicMock()
+        response.json.return_value = dict(code=200, data=dict(user_id=44))
+        post = self.stub('lanying_im_api.requests.post', response)
+        post.side_effect = [response, response, TimeoutError()]
+        opts = {'notification_account': {'ensure_user': True}}
+        with self.assertRaises(TimeoutError):
+            lib.configure('app', '11', opts, creating=True)
+        self.assertEqual([c.kwargs['timeout'] for c in post.call_args_list], [(1, 3)] * 3)
+        self.assertFalse(self.db.hexists(key, 'notification_im_user_id'))
+        self.stub('lanying_im_api.registered_user', 44)
+        post.side_effect = None
+        post.reset_mock()
+        lib.configure('app', '11', opts)
+        self.assertEqual([c.args[0].split('/')[-1] for c in post.call_args_list], ['authmode', 'stranger_chat'])
+        self.assertTrue(all(c.kwargs['timeout'] is None for c in post.call_args_list))
+        self.assertEqual(self.db.hget(key, 'notification_im_user_id'), b'44')
+
     def test_provision_notifier_recovers_lost_registration(self):
         key = emb.get_embedding_uuid_key('11')
         self.db.hdel(key, 'notification_im_user_id')
@@ -507,8 +528,8 @@ class Flow(unittest.TestCase):
             lib.configure('app', '11', opts)
         register.assert_called_once()
         lookup.assert_called_once_with('app', register.call_args.args[1])
-        auth.assert_called_once_with('app', 44, 3)
-        stranger.assert_called_once_with('app', 44, 2)
+        auth.assert_called_once_with('app', 44, 3, timeout=None)
+        stranger.assert_called_once_with('app', 44, 2, timeout=None)
         self.assertEqual(self.db.hget(key, 'notification_im_user_id'), b'44')
         self.assertEqual(self.db.hget(key, 'collection_im_user_id'), b'33')
 
