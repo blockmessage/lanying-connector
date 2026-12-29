@@ -134,9 +134,11 @@ def item(kind, owner_id, doc_id, doc, source_name):
     }
 
 
-def manifest(app_id, actor, data):
+def manifest(app_id, actor, data, *, session_only=False):
     import lanying_embedding
     session_id, ids, knowledge = scope(app_id, actor, data)
+    if session_only:
+        knowledge = []
     if len(ids) > MAX_DOCUMENTS:
         raise materials.MaterialError('material_export_too_large')
     entries = []

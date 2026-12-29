@@ -109,8 +109,10 @@ class Repository:
     def snapshot(self):
         head = self.call('GET', '/git/ref/heads/' + quote(self.branch, safe=''))['object']['sha']
         commit = self.call('GET', '/git/commits/' + head)
-        tree = self.call('GET', '/git/trees/' + commit['tree']['sha'] + '?recursive=1')
-        if tree.get('truncated') or len(tree.get('tree', [])) > MAX_TREE_ENTRIES:
+        large = getattr(self, 'large_product', False)
+        path = '/git/trees/' + commit['tree']['sha'] + '?recursive=1'
+        tree = self.call('GET', path, max_bytes=24 * 1024 * 1024) if large else self.call('GET', path)
+        if tree.get('truncated') or len(tree.get('tree', [])) > (50000 if large else MAX_TREE_ENTRIES):
             raise SyncError('github_tree_too_large')
         return head, {v['path']: v for v in tree['tree']}
 

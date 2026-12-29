@@ -95,11 +95,29 @@ def refresh(app, actor, row):
                 state='synced', sources=[]) for uid, item in libraries.items()])
 
 
+def _documents(emb, uid, ids):
+    # Only fetch the fields used by the export. Don't load text, chunks or tags.
+    redis = emb.lanying_redis.get_redis_stack_connection()
+    fields = ('filename', 'object_name', 'file_size', 'size', 'status', 'file_revision', 'file_sha256')
+    for start in range(0, len(ids), 250):
+        page = ids[start:start+250]
+        with redis.pipeline(transaction=False) as pipe:
+            for did in page:
+                pipe.hmget(emb.get_embedding_doc_info_key(uid, did), fields)
+            rows = pipe.execute()
+        if len(rows) != len(page):
+            raise SyncError('material_file_unavailable')
+        for did, values in zip(page, rows):
+            yield did, {k: v.decode() for k, v in zip(fields, values) if v is not None}
+
+
 def export(app, workspace, catalog, tree, changes):
     import lanying_embedding as emb
     import lanying_wechat_chatbot as wx
     sources = wx.list_wechat_chatbots(app)
     entries = {}
+    large = intake.collaboration(app)
+    checksums, snapshots = {}, {}
     for kb in catalog['knowledge_bases']:
         uid = kb['embedding_uuid']
         info = intake.library(app, uid)
@@ -111,10 +129,18 @@ def export(app, workspace, catalog, tree, changes):
             if source.get('bind_type') == 'im_user' and source['im_user_id'] == info.get('collection_im_user_id'):
                 kb['sources'].append(dict(id=source['source_id'], type='wechat', name=source.get('note') or '微信',
                     state='active' if source['auto_archive'] else 'manual', last_archived_at=source.get('last_archived_at')))
-        for doc_id in emb.get_embedding_doc_id_list(uid, 0, sync.exports.MAX_DOCUMENTS):
-            if len(entries) >= sync.exports.MAX_DOCUMENTS:
+        # LRANGE is inclusive. Read one complete ID snapshot, then pipeline metadata in pages.
+        ids = emb.get_embedding_doc_id_list(uid, 0, -1 if large else sync.exports.MAX_DOCUMENTS)
+        if large:
+            snapshots[uid] = ids
+            documents = _documents(emb, uid, ids)
+        else:
+            documents = ((did, emb.get_doc(uid, did)) for did in ids)
+        for doc_id, doc in documents:
+            if not large and len(entries) >= sync.exports.MAX_DOCUMENTS:
                 raise SyncError('material_export_too_large')
-            doc = emb.get_doc(uid, doc_id)
+            if large and (('knowledge_base', doc_id) in entries or not doc.get('filename')):
+                raise SyncError('material_file_unavailable')
             if not doc or not doc.get('object_name'):
                 raise SyncError('material_file_unavailable')
             if doc.get('status') != 'finish' and not doc.get('file_revision'):
@@ -122,11 +148,22 @@ def export(app, workspace, catalog, tree, changes):
                 if doc.get('status') in ('wait', 'processing'):
                     return [], True
                 raise SyncError('material_file_unavailable')
+            if large and doc.get('file_revision') and doc.get('file_sha256'):
+                checksums[doc_id] = doc['file_sha256']
             entries['knowledge_base', doc_id] = sync.exports.item('knowledge_base', uid, doc_id, doc, kb['name'])
     states = []
     versions = {}
     size = 0
     rows = sync.mapped_files(app, entries, dict(workspace, skill_id='product'))
+    if large and any(not r.get('removed') and ('knowledge_base', r['doc_id']) not in entries for r in rows):
+        # Never infer removal from a partial library listing or a moving document list.
+        names = emb.list_embedding_names(app)
+        current = [emb.get_embedding_name_info(app, name) for name in names]
+        if (any(not kb for kb in current) or
+                {str(kb['embedding_uuid']) for kb in current if kb.get('type', 'text') == 'text'
+                 and kb['embedding_name'] != sync.materials.INTERNAL_NAME} != set(snapshots) or
+                any(emb.get_embedding_doc_id_list(uid, 0, -1) != ids for uid, ids in snapshots.items())):
+            raise SyncError('material_file_unavailable')
     paths = {'materials/' + r['path'] for r in rows}
     if any(p.startswith('materials/knowledge-bases/') and v['type'] != 'tree' and p not in paths
            for p, v in tree.items()):
@@ -140,21 +177,29 @@ def export(app, workspace, catalog, tree, changes):
         sha = content = None
         fingerprint = ''
         if entry:
-            info = sync.source(entry)
-            fingerprint = info['fingerprint']
+            checksum = checksums.get(row['doc_id'])
+            info = None if checksum else sync.source(entry)
+            fingerprint = checksum or info['fingerprint']
             if row['source_fingerprint'] == fingerprint and row['server_sha']:
                 sha = row['server_sha']
             else:
+                info = info or sync.source(entry)
                 size += info['size']
                 if size > sync.MAX_CYCLE_BYTES and states:
                     return states, True
                 content = sync.read_source(info)
+                if checksum and hashlib.sha256(content).hexdigest() != checksum:
+                    raise SyncError('material_file_unavailable')
                 sha = blob_sha(content)
             versions[path] = sha
         remote_sha = remote['sha'] if remote else None
         decision = sync.decision(row['base_sha'] or None, sha, remote_sha, read_only=True)
         if decision == 'upload':
-            changes[path] = content if content is not None else sync.read_source(info)
+            if content is None:
+                content = sync.read_source(info or sync.source(entry))
+                if blob_sha(content) != sha:
+                    raise SyncError('material_file_unavailable')
+            changes[path] = content
         elif decision == 'delete_remote':
             changes[path] = None
         elif decision != 'synced':

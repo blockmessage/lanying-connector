@@ -930,6 +930,73 @@ class Flow(unittest.TestCase):
         with self.assertRaisesRegex(raw.SyncError, 'readonly_changed'):
             export(tree)
 
+    def test_product_session_does_not_expand_attached_libraries(self):
+        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
+        workspace = dict(app_id='app',creation_key=raw.creation_key('app'),
+                         scopes_json=json.dumps([dict(seenical_session_id='s',knowledge_base_ids=[])]))
+        self.stub('lanying_writing_materials.scope',('s',[],[dict(embedding_uuid='11',embedding_name='kb')]))
+        self.stub('lanying_seenical_materials._engine', MagicMock())
+        fetch = self.stub('lanying_embedding.get_embedding_doc_id_list',['x']*2001)
+        self.assertEqual(raw.sync.collect('app',{},workspace),{})
+        fetch.assert_not_called()
+        workspace['creation_key']='legacy'
+        with self.assertRaisesRegex(raw.sync.materials.MaterialError,'too_large'):
+            raw.sync.collect('app',{},workspace)
+
+    def test_product_large_snapshot_only_reads_changes_and_guards_deletion(self):
+        self.stack.enter_context(patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='app'))
+        import hashlib
+        ids = ['11-' + str(i) for i in range(2100)]
+        self.db.rpush(emb.get_embedding_doc_list_key('11'), *ids)
+        digest = hashlib.sha256(b'facts').hexdigest()
+        with self.db.pipeline() as pipe:
+            for did in ids:
+                pipe.hset(emb.get_embedding_doc_info_key('11', did), mapping=dict(
+                    filename=did+'.md', object_name=did, file_revision=1, status='finish', file_sha256=digest))
+            pipe.execute()
+        rows, tree, changes = [], {}, {}
+        def mapped(app, entries, workspace):
+            self.assertEqual(len(entries), 2100)
+            if not rows:
+                for e in entries.values():
+                    rows.append(dict(e, base_sha='', status='pending', server_sha='', source_fingerprint=''))
+            return rows
+        self.stub('lanying_workspace_sync.mapped_files').side_effect = mapped
+        stat = self.stub('lanying_workspace_sync.source', dict(size=5))
+        read = self.stub('lanying_workspace_sync.read_source', b'facts')
+        def export():
+            changes.clear()
+            catalog = dict(knowledge_bases=[dict(embedding_uuid='11', name='kb', sources=[])])
+            return raw.export('app', {}, catalog, tree, changes)
+        states, pending = export()
+        self.assertTrue(pending)
+        self.assertEqual(len(states), raw.sync.MAX_CYCLE_FILES)
+        self.assertNotIn('materials/catalog.json', changes)
+        for row in rows[:-1]:
+            sha = raw.blob_sha(b'facts')
+            row.update(status='synced', base_sha=sha, server_sha=sha, source_fingerprint=digest)
+            tree['materials/'+row['path']] = dict(type='blob',mode='100644',sha=sha)
+        stat.reset_mock()
+        read.reset_mock()
+        states, pending = export()
+        self.assertFalse(pending)
+        self.assertEqual(len(states), 1)
+        stat.assert_called_once()
+        read.assert_called_once()
+        self.assertIn('materials/catalog.json', changes)
+        rows.append(dict(rows[0], doc_id='obsolete', path='knowledge-bases/11/obsolete/file.md'))
+        with patch.object(emb, 'get_embedding_doc_id_list', side_effect=[ids, ids[:-1]]):
+            with self.assertRaisesRegex(raw.SyncError, 'unavailable'):
+                export()
+        self.assertFalse(changes)
+        self.db.delete(emb.get_embedding_doc_info_key('11', ids[2020]))
+        with self.assertRaisesRegex(raw.SyncError, 'unavailable'):
+            export()
+        self.assertFalse(changes)
+        with patch.dict(os.environ, SEENICAL_COLLAB_TEST_APP='other'):
+            with self.assertRaisesRegex(raw.SyncError, 'too_large'):
+                export()
+
     def test_non_admin_path_cannot_confirm(self):
         for op in ('run', 'schedule'):
             with self.assertRaisesRegex(ValueError, 'invalid_action'):

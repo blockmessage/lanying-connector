@@ -291,7 +291,11 @@ def collect(app_id, actor, workspace):
     for scope in json.loads(workspace['scopes_json']):
         if scope.get('task_id'):
             raise SyncError('workspace_scope_confirmation_required')
-        current = exports.manifest(app_id, actor, scope)
+        if large_product(workspace):
+            # Product KB originals are exported once, outside the session partitions.
+            current = exports.manifest(app_id, actor, scope, session_only=True)
+        else:
+            current = exports.manifest(app_id, actor, scope)
         for item in current['documents']:
             if item['source_type'] == 'knowledge_base' and item['source_id'] not in scope['knowledge_base_ids']:
                 continue  # New Agent bindings do not extend previous GitHub consent.
@@ -335,10 +339,19 @@ def read_source(info):
     return content
 
 
+def large_product(workspace):
+    import lanying_product_raw as raw
+    app = workspace.get('app_id')
+    return bool(app and raw.intake.collaboration(app) and workspace.get('creation_key') == raw.creation_key(app))
+
+
 def repository(workspace):
     if workspace.get('repository_type') == 'managed':
         from lanying_workspace_hosting import managed_repository
-        return managed_repository(workspace)
+        repo = managed_repository(workspace)
+        if large_product(workspace):
+            repo.large_product = True
+        return repo
     try:
         token = _cipher().decrypt(workspace['github_token'].encode()).decode()
     except InvalidToken:

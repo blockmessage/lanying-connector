@@ -33,6 +33,19 @@ class GithubTest(unittest.TestCase):
             with self.assertRaisesRegex(SyncError, 'tree_too_large'):
                 repo.snapshot()
 
+    def test_expanded_tree_only_for_large_product_and_never_truncated(self):
+        repo = Repository('owner/repo', 'main', 'secret')
+        tree = [{'path':str(i)} for i in range(20001)]
+        for large, truncated in [(False,False),(True,False),(True,True)]:
+            repo.large_product = large
+            with mock.patch.object(repo,'call',side_effect=[
+                    {'object':{'sha':'a'}}, {'tree':{'sha':'b'}}, {'tree':tree,'truncated':truncated}]):
+                if large and not truncated:
+                    self.assertEqual(len(repo.snapshot()[1]),len(tree))
+                else:
+                    with self.assertRaisesRegex(SyncError,'tree_too_large'):
+                        repo.snapshot()
+
     def test_private_and_permission_required(self):
         repo = Repository('owner/repo', 'main', 'secret')
         for data in [{'private': False}, {'private': True, 'permissions': {'push': False}},
