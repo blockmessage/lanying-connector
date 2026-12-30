@@ -2657,6 +2657,30 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.db.zcard(loops.event_rate_key('app', self.tid)), 20)
         self.assertEqual(grow.get_task('app', self.tid)['schedule'], 'on')
 
+    def test_cancelled_event_cannot_be_claimed_after_slot_release(self):
+        queued, _, model = self.collaboration('current')
+        self.assertTrue(loops.sessions.on_message(self.msg))
+        app, run_id = queued.call_args.args
+        rate = loops.event_rate_key(app, self.tid)
+        queued.side_effect = TimeoutError()
+        pipeline = type(self.db.pipeline())
+        hmget = pipeline.hmget
+
+        def cancel_before_claim(pipe, key, *fields):
+            result = hmget(pipe, key, *fields)
+            if fields == ('task_kind', 'status', 'claimed') and result[1] == b'wait':
+                with self.assertRaises(TimeoutError):
+                    loops.dispatch_run(app, run_id, event=(rate, 'message:111'))
+            return result
+
+        with patch.object(pipeline, 'hmget', cancel_before_claim):
+            loops.execute(app, run_id)
+        model.assert_not_called()
+        self.assertEqual(self.db.zcard(rate), 0)
+        run = grow.get_task_run(app, run_id)
+        self.assertEqual(run['error_code'], 'queue_unavailable')
+        self.assertNotIn('claimed', run)
+
     def test_message_queue_lost_ack_after_worker_claim_is_not_a_failure(self):
         queued, _, model = self.collaboration('current')
         key = 'seenical:monitor:failed:app:message:' + str(self.tid)

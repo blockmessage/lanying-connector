@@ -885,9 +885,17 @@ def execute(app, run_id):
     from lanying_workspace_sync import read_source, source
     db = lanying_redis.get_redis_connection()
     key = grow.get_task_run_key(app, run_id)
-    run = grow.get_task_run(app, run_id)
-    if (not run or run.get('task_kind') != 'agent_task'
-            or run['status'] != 'wait' or not db.hsetnx(key, 'claimed', 1)):
+
+    def claim(pipe):
+        # A producer timeout can cancel a waiting run and release its rate slot.
+        kind, status, claimed = pipe.hmget(key, 'task_kind', 'status', 'claimed')
+        if kind != b'agent_task' or status != b'wait' or claimed is not None:
+            return False
+        pipe.multi()
+        pipe.hset(key, 'claimed', 1)
+        return True
+
+    if not db.transaction(claim, key, value_from_callable=True):
         return
     # A delayed duplicate can see a later explicit retry. Use the claimed record's
     # saved result and input, never a stale copy from before the first delivery.
