@@ -51,6 +51,8 @@ def decision(base, server, remote, read_only=False):
 
 
 class Repository:
+    reuse_snapshot = False
+
     def __init__(self, repository, branch, token):
         if not isinstance(repository, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
             raise SyncError('invalid_github_repository')
@@ -62,6 +64,7 @@ class Repository:
         if not isinstance(token, str) or not token or len(token) > 512 or any(ord(c) < 33 for c in token):
             raise SyncError('invalid_github_token')
         self.repository, self.branch = repository, branch
+        self._snapshot = None
         self.base = 'https://api.github.com/repos/' + repository
         self.headers = {'Authorization': 'Bearer ' + token,
                         'Accept': 'application/vnd.github+json',
@@ -108,13 +111,19 @@ class Repository:
 
     def snapshot(self):
         head = self.call('GET', '/git/ref/heads/' + quote(self.branch, safe=''))['object']['sha']
+        # Always check the branch. Reuse only the immutable tree for this run's latest commit.
+        if self._snapshot and self._snapshot[0] == head:
+            return self._snapshot
         commit = self.call('GET', '/git/commits/' + head)
         large = getattr(self, 'large_product', False)
         path = '/git/trees/' + commit['tree']['sha'] + '?recursive=1'
         tree = self.call('GET', path, max_bytes=24 * 1024 * 1024) if large else self.call('GET', path)
         if tree.get('truncated') or len(tree.get('tree', [])) > (50000 if large else MAX_TREE_ENTRIES):
             raise SyncError('github_tree_too_large')
-        return head, {v['path']: v for v in tree['tree']}
+        snapshot = head, {v['path']: v for v in tree['tree']}
+        if self.reuse_snapshot:
+            self._snapshot = snapshot
+        return snapshot
 
     def read(self, entry):
         if entry.get('type') != 'blob' or entry.get('mode') != '100644':

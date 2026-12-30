@@ -487,9 +487,12 @@ def run(app_id, actor, authorized_at, workspace_id):
         logging.warning('workspace sync failed | app_id:%s code:workspace_failed', app_id)
 
 
-def _run(app_id, actor, workspace):
+def _run(app_id, actor, workspace, repo=None):
     from lanying_workspace_candidate import load as replacement_load, resume, start, discard
-    repo = repository(workspace)
+    if repo is None:
+        repo = repository(workspace)
+    else:
+        repo.verify_private(workspace['repository_id'])
     entries = collect(app_id, actor, workspace)
     head, tree = repo.snapshot()
     root = prefix(workspace)
@@ -796,18 +799,18 @@ def workspace_config(app_id, workspace, repo, tree, repair=False):
 
 
 def run_workspace(app_id, actor, workspace):
+    import lanying_product_raw as raw
     from lanying_workspace_workflow import ensure_workflow
     repo = repository(workspace)
+    product = raw.active(workspace)
+    repo.reuse_snapshot = product
     head, tree = repo.snapshot()
     root = prefix(workspace)
     if root + 'seenical-workspace.json' not in tree and not workspace['config_sha']:
         if any(p == root + 'materials' or p.startswith(root + 'materials/') for p in tree):
             raise SyncError('workspace_metadata_changed')
     config = workspace_config(app_id, workspace, repo, tree)
-    import lanying_product_raw as raw
-    catalog = None
-    if raw.active(workspace):
-        catalog = raw.refresh(app_id, actor, workspace)
+    catalog = raw.refresh(app_id, actor, workspace) if product else None
     bindings = partitions(app_id, workspace)
     # Never accept index edits that could redirect a local Skill to another scope.
     current_index = (config.get('modules', {}).get('materials') or {}).get('partitions', {})
@@ -825,7 +828,7 @@ def run_workspace(app_id, actor, workspace):
             continue
         partition = partition_view(workspace, binding)
         try:
-            pending = _run(app_id, actor, partition) or pending
+            pending = _run(app_id, actor, partition, repo if catalog else None) or pending
         except (SyncError, materials.MaterialError) as exc:
             # Without a valid scope/manifest do not activate unfinished inputs.
             # Already committed updates only finish their idempotent cleanup.

@@ -6,6 +6,21 @@ from lanying_workspace_github import Repository, SyncError, relative_path, decis
 
 
 class GithubTest(unittest.TestCase):
+    def test_same_head_reuses_tree_but_branch_changes_reload_it(self):
+        repo = Repository('owner/repo', 'main', 'secret')
+        repo.reuse_snapshot = True
+        first = {'object': {'sha': 'a'}}
+        second = {'object': {'sha': 'b'}}
+        with mock.patch.object(repo, 'call', side_effect=[
+                first, {'tree': {'sha': 't1'}}, {'tree': [{'path': 'old'}]},
+                first, second, {'tree': {'sha': 't2'}}, {'tree': [{'path': 'new'}]}]) as call:
+            self.assertIn('old', repo.snapshot()[1])
+            self.assertIn('old', repo.snapshot()[1])
+            self.assertEqual(call.call_count, 4)
+            self.assertEqual(call.call_args.args[1], '/git/ref/heads/main')
+            head, tree = repo.snapshot()
+            self.assertEqual((head, list(tree)), ('b', ['new']))
+
     def test_reject_urls_credentials_traversal(self):
         for value in ['https://evil.test/repo', '../repo', 'owner/repo/../../x', 'owner@host/repo']:
             with self.assertRaises(SyncError):

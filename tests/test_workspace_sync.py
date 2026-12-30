@@ -225,6 +225,42 @@ class WorkspaceTest(unittest.TestCase):
         self.run_cycle()
         self.assertEqual(self.repo.files[path], b'custom readme')
 
+    def test_product_partitions_reuse_one_tree_and_recheck_access(self):
+        import lanying_product_raw as raw
+        import base64
+        with self.engine.begin() as conn:
+            for i in range(2, 11):
+                conn.execute(text("INSERT INTO seenical_workspace_partition "
+                    "(app_id,workspace_id,skill_id,seenical_session_id,knowledge_base_ids) "
+                    "VALUES ('a',:w,:skill,:sid,'[]')"), dict(w=WORKSPACE_ID, skill=f'writing-{i}', sid=f's{i}'))
+        self.run_cycle()
+        catalog = dict(agents=[], sessions=[], knowledge_bases=[])
+        self.repo.files['materials/catalog.json'] = sync._json(catalog).encode()
+        path = 'workspace/seenical-workspace.json'
+        config = json.loads(self.repo.files[path])
+        config['modules']['materials']['catalog'] = 'catalog.json'
+        self.repo.files[path] = sync._json(config).encode()
+        responses = {'': dict(private=True, permissions=dict(push=True), id=1),
+                     '/git/ref/heads/main': dict(object=dict(sha='head')),
+                     '/git/commits/head': dict(tree=dict(sha='tree')),
+                     '/git/trees/tree?recursive=1': dict(tree=list(self.repo.snapshot()[1].values()))}
+        for content in self.repo.files.values():
+            responses['/git/blobs/' + blob_sha(content)] = dict(encoding='base64', content=base64.b64encode(content).decode())
+        repo = sync.Repository('owner/repo', 'main', 'secret')
+        def connect(row):
+            repo.verify_private(row['repository_id'])
+            return repo
+        with mock.patch.object(repo, 'call', side_effect=lambda method, path='', **kw: responses[path]) as call, \
+                mock.patch.object(sync, 'repository', side_effect=connect), \
+                mock.patch.object(raw, 'refresh', return_value=catalog), \
+                mock.patch.object(raw, 'export', return_value=([], False)), \
+                mock.patch.object(raw, 'sync_pools', side_effect=lambda app, repo: repo.snapshot()):
+            sync.run_workspace('a', {}, dict(sync.load('a', WORKSPACE_ID), scopes_json=raw.GRANT))
+        self.assertEqual(call.call_args_list.count(mock.call('GET')), 11)
+        self.assertEqual(call.call_args_list.count(mock.call('GET', '/git/ref/heads/main')), 13)
+        self.assertEqual(call.call_args_list.count(mock.call('GET', '/git/trees/tree?recursive=1')), 1)
+        self.assertEqual(call.call_count, 29)
+
     def test_multiple_skill_partitions_keep_mapping_and_pause_independent(self):
         with self.engine.begin() as conn:
             conn.execute(text("INSERT INTO seenical_workspace_partition "
