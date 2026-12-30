@@ -2108,6 +2108,34 @@ class Flow(unittest.TestCase):
             loops.submit_writing('app', resumed, 'writer', dict(ready_seq=42))
             self.assertEqual(run.call_count, 40)
 
+    def test_auto_publish_pins_git_destination_when_queued(self):
+        site = dict(site_id='64', github_url='https://github.com/org/site', github_token='secret',
+                    github_base_branch='release', github_base_dir='/docs', commit_type='pull_request')
+        self.stub('lanying_grow_ai.get_site', site)
+        self.stub('lanying_grow_ai.make_task_run_result_zip_file', {'result': 'ok'})
+        plan_key = grow.get_task_key('app', '7')
+        self.db.hset(plan_key, mapping=dict(app_id='app', auto_deploy='on', site_id_list='["64"]',
+                                            target_dir='/qa', target_summary_dir='guides'))
+        key = grow.get_task_run_key('app', 'run')
+        self.db.hset(key, mapping=dict(create_time=1, task_id='7', zip_file='batch.zip', status='success'))
+        job = self.stub('lanying_tasks.grow_ai_deply_task_run.apply_async')
+        self.assertEqual(grow.finish_task_run('app', 'run', grow.get_task_run('app', 'run'))['result'], 'ok')
+        job.assert_called_once_with(args=['app', 'run'], kwargs={'auto_upgrade_site_id': '64'}, countdown=5)
+        run = grow.get_task_run('app', 'run')
+        self.assertEqual(run['auto_publication_target'], ['org/site', 'release', 'docs', 'pull_request', '/qa', 'guides'])
+        self.assertNotIn('secret', str(self.db.hgetall(key)))
+        for change in [dict(commit_type='branch'), dict(github_url='https://github.com/org/another')]:
+            with patch.dict(site, change):
+                result = grow.do_deploy_task_run_internal('app', 'run', True, auto_upgrade_site_id='64')
+                self.assertFalse(result['retry'])
+                self.assertIn('settings changed', result['message'])
+        for field, original, changed in [('target_dir', '/qa', 'qa'), ('target_summary_dir', 'guides', '/guides')]:
+            self.db.hset(plan_key, field, changed)
+            result = grow.do_deploy_task_run_internal('app', 'run', True, auto_upgrade_site_id='64', is_retry=True)
+            self.assertFalse(result['retry'])
+            self.assertIn('settings changed', result['message'])
+            self.db.hset(plan_key, field, original)
+
     def test_writing_event_auto_publish_rechecks_access(self):
         run_id = self.prepare_writing_event('on')
         article = self.stub('lanying_grow_ai.do_run_task_article', dict(result='ok', article_info={'title': 'article'}))

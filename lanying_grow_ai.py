@@ -2005,12 +2005,29 @@ def ontology_target(site, task):
             'target_summary_dir': (task.get('target_summary_dir') or directory).strip('/')}
 
 
-def check_loop_publication(target, site, task, queued_site_id):
-    if (not task or task.get('auto_deploy') != 'on' or queued_site_id != target['site_id']
-            or list(map(str, task.get('site_id_list', []))) != [queued_site_id]
-            or site.get('type') != 'gitbook' or not is_standard_hosted_site(site)
-            or ontology_target(site, task) != target):
-        raise ValueError('LOOP publication settings changed. Review the saved batch before publishing.')
+def auto_publication_target(site, task):
+    """Pin the Git destination and review policy, never the credential."""
+    mode = 'pull_request' if site.get('commit_type') == 'pull_request' else 'branch'
+    # Self-managed sites distinguish repository-root paths from paths under github_base_dir.
+    directory = task.get('target_dir') or ''
+    return [*site_book_target(site), mode, directory, task.get('target_summary_dir') or directory]
+
+
+def check_loop_publication(target, site, task, queued_site_id, destination):
+    changed = 'LOOP publication settings changed. Review the saved batch before publishing.'
+    if (not task or reserved_plan(task) or task.get('auto_deploy') != 'on'
+            or str(site['site_id']) != queued_site_id or auto_publication_target(site, task) != destination):
+        raise ValueError(changed)
+    if not target:
+        # Legacy and self-managed LOOPs publish to the first available site.
+        sites = get_task_site_list(task)
+        if (not sites or str(sites[0]['site_id']) != queued_site_id
+                or auto_publication_target(sites[0], task) != destination):
+            raise ValueError(changed)
+    elif (queued_site_id != target['site_id'] or list(map(str, task.get('site_id_list', []))) != [queued_site_id]
+          or site.get('type') != 'gitbook' or not is_standard_hosted_site(site)
+          or ontology_target(site, task) != target):
+        raise ValueError(changed)
 
 
 def ontology_failure(app_id, run_id, error):
@@ -2494,20 +2511,24 @@ def finish_task_run(app_id, task_run_id, task_run):
         return result
     logging.info(f"do_run_task finish | app_id:{app_id}, task_run_id:{task_run_id}")
     conversation_deletion.check_run(app_id, task_run_id)
-    site_list = get_auto_deploy_site_list(app_id, task_id)
+    task = get_task(app_id, task_id)
+    site_list = get_auto_deploy_site_list(task)
     if site_list:
         site_id = str(site_list[0]['site_id'])
         # An empty snapshot means manual review. Older runs without one keep their original behavior.
         if 'auto_publish_site_ids' in task_run and site_id not in task_run['auto_publish_site_ids']:
             return {'result': 'ok'}
-        update_task_run_field(app_id, task_run_id, 'publication_site_id', site_id)
+        redis = lanying_redis.get_redis_connection()
+        redis.hset(get_task_run_key(app_id, task_run_id), mapping={
+            'publication_site_id': site_id,
+            'auto_publication_target': json.dumps(auto_publication_target(site_list[0], task)),
+        })
         enqueue_task_run_publication(app_id, task_run_id, [app_id, task_run_id],
                                      kwargs={'auto_upgrade_site_id': site_id}, countdown=5)
     return {'result': 'ok'}
 
 
-def get_auto_deploy_site_list(app_id, task_id):
-    task = get_task(app_id, task_id)
+def get_auto_deploy_site_list(task):
     if task is None:
         return []
     site_list = get_task_site_list(task)
@@ -2926,6 +2947,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
     site = site_list[0]
     allow_template_patch = True
     loop_target = None
+    destination = None
     if auto_upgrade_site_id is not None:
         snapshot = json.loads(task_run.get('material_input_snapshot') or '{}')
         if snapshot.get('writing_change'):
@@ -2935,16 +2957,18 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             except ValueError:
                 return {'result': 'error', 'message': 'Review the knowledge source and LOOP before publishing.', 'retry': False}
         loop_target = snapshot.get('ontology_source', {}).get('target')
-        if loop_target:
-            try:
-                check_loop_publication(loop_target, site, task, auto_upgrade_site_id)
-            except ValueError as error:
-                return {'result': 'error', 'message': str(error), 'retry': False}
+        destination = task_run.get('auto_publication_target') or auto_publication_target(site, task)
+        try:
+            check_loop_publication(loop_target, site, task, auto_upgrade_site_id, destination)
+        except ValueError as error:
+            return {'result': 'error', 'message': str(error), 'retry': False}
+        # For work already queued before the upgrade, pin the first verified destination for retries.
+        if 'auto_publication_target' not in task_run:
+            update_task_run_field(app_id, task_run_id, 'auto_publication_target', json.dumps(destination))
         # Older batches only recorded the targets authorized for Seenical adoption.
         adoption_targets = task_run.get('auto_upgrade_site_ids', [])
         initial_targets = task_run.get('auto_publish_site_ids', adoption_targets)
-        allow_template_patch = (str(site['site_id']) == auto_upgrade_site_id
-                                and auto_upgrade_site_id in initial_targets and task.get('auto_deploy') == 'on')
+        allow_template_patch = auto_upgrade_site_id in initial_targets
         adopt_seenical = allow_template_patch and auto_upgrade_site_id in adoption_targets
     max_latest_num = site['max_latest_num']
     github_url = site.get('github_url', '')
@@ -2970,8 +2994,8 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         if managed_site:
             try:
                 site = checked_publication_site(app_id, site, task_run)
-                if loop_target:
-                    check_loop_publication(loop_target, site, task, auto_upgrade_site_id)
+                if destination is not None:
+                    check_loop_publication(loop_target, site, task, auto_upgrade_site_id, destination)
             except ValueError as error:
                 return {'result': 'error', 'message': str(error), 'retry': False}
         commit_type = site.get('commit_type', 'branch')
@@ -3248,13 +3272,12 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             "sha": new_commit_sha
         }
         conversation_deletion.check_run(app_id, task_run_id)
-        if managed_site:
-            try:
-                latest = checked_publication_site(app_id, site, task_run)
-                if loop_target:
-                    check_loop_publication(loop_target, latest, get_task(app_id, task_id), auto_upgrade_site_id)
-            except ValueError as error:
-                return {'result': 'error', 'message': str(error), 'retry': False}
+        try:
+            latest = checked_publication_site(app_id, site, task_run) if managed_site else site
+            if destination is not None:
+                check_loop_publication(loop_target, latest, get_task(app_id, task_id), auto_upgrade_site_id, destination)
+        except ValueError as error:
+            return {'result': 'error', 'message': str(error), 'retry': False}
         # Do not close a PR or clear the site before all files have passed validation.
         # Recheck under the site lock; a replacement preview may have arrived in the queue.
         if replace_previews and not preview_branch and auto_upgrade_site_id is None:
@@ -4785,7 +4808,7 @@ def get_task_run(app_id, task_run_id):
                 dto[key] = int(value)
             elif key in ["text_message_quota_usage", "image_message_quota_usage"]:
                 dto[key] = float(value)
-            elif key in ('auto_publish_site_ids', 'auto_upgrade_site_ids'):
+            elif key in ('auto_publish_site_ids', 'auto_upgrade_site_ids', 'auto_publication_target'):
                 dto[key] = json.loads(value)
             else:
                 dto[key] = value
@@ -4875,6 +4898,7 @@ def get_task_run_list(app_id, task_id):
         task_run_info = get_task_run(app_id, task_run_id)
         if task_run_info:
             task_run_info.pop('writing_dispatch_id', None)
+            task_run_info.pop('auto_publication_target', None)
             # Conversation text belongs to the private execution input, not LOOP history.
             if '"writing_change"' in (task_run_info.get('material_input_snapshot') or '') and '"origin"' in task_run_info['material_input_snapshot']:
                 task_run_info.pop('material_input_snapshot', None)

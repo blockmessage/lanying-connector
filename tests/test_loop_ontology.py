@@ -731,7 +731,8 @@ class LoopOntologyTest(unittest.TestCase):
         grow.get_task_run = Mock(return_value=self.run)
         grow.get_task = Mock(return_value=self.plan)
         grow.requests = Mock()
-        grow.check_loop_publication(self.snapshot['ontology_source']['target'], self.site, self.plan, '7')
+        grow.check_loop_publication(self.snapshot['ontology_source']['target'], self.site, self.plan, '7',
+                                    grow.auto_publication_target(self.site, self.plan))
         for obj, key, value in [(self.site, 'github_base_branch', 'other'),
                                 (self.site, 'github_hosting', 'off'),
                                 (self.plan, 'target_dir', '/qa/other'),

@@ -1643,6 +1643,48 @@ class GrowAIPatchTest(unittest.TestCase):
         self.assertFalse(grow.can_extend_publication(redis, repo, 'other/site', prior_pr, kept))
         repo.request.assert_not_called()
 
+    def test_auto_publication_without_ontology_rechecks_the_first_available_site(self):
+        grow = self.module
+        run = dict(task_id='task', status='success', zip_file='batch.zip', publication_site_id='58')
+        site = dict(site_id='58', github_hosting='off', github_token='stub', max_latest_num=5,
+                    github_url='https://github.com/org/site')
+        plan = dict(task(), site_id_list=['57', 58, '59'], auto_deploy='on', target_dir='/qa')
+        sites = {'58': site, '59': dict(site, site_id='59')}
+        with mock.patch.object(grow, 'get_task_run', return_value=run), \
+                mock.patch.object(grow, 'get_task', return_value=plan), \
+                mock.patch.object(grow, 'get_site', side_effect=lambda app, sid: sites.get(str(sid))), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.MagicMock()) as db, \
+                mock.patch.object(grow, 'requests') as github, mock.patch('lanying_background_usage.github_quota'):
+            github.get.return_value = mock.Mock(status_code=429, headers={'Retry-After': '300'})
+            with self.assertRaises(grow.hosting.PublicationRateLimited):
+                grow.do_deploy_task_run_internal('app', 'run', True, auto_upgrade_site_id='58')
+            # The first worker seeing a legacy queue item records the verified destination.
+            key, field, value = db.return_value.hset.call_args.args
+            self.assertEqual((key, field), (grow.get_task_run_key('app', 'run'), 'auto_publication_target'))
+            run[field] = json.loads(value)
+            self.assertEqual(run[field][-2:], ['/qa', '/qa'])
+            for retry in (False, True):
+                for obj, change in [(plan, dict(auto_deploy='off')), (plan, dict(site_id_list=[])),
+                                    (plan, dict(site_id_list=['59', '58'])),
+                                    (plan, dict(target_dir='/pricing')), (plan, dict(target_summary_dir='/wiki')),
+                                    (site, dict(github_url='https://github.com/org/other')),
+                                    (site, dict(github_base_branch='release')), (site, dict(github_base_dir='/kb')),
+                                    (site, dict(commit_type='pull_request'))]:
+                    with self.subTest(retry=retry, change=change), mock.patch.dict(obj, change):
+                        result = grow.do_deploy_task_run_internal('app', 'run', True,
+                                                                 auto_upgrade_site_id='58', is_retry=retry)
+                        self.assertFalse(result['retry'])
+                        self.assertIn('settings changed', result['message'])
+            github.get.assert_called_once()
+            github.post.assert_not_called()
+            github.patch.assert_not_called()
+            # The unavailable first binding is still skipped. Manual retries remain independent.
+            with mock.patch.dict(plan, target_summary_dir='/qa'), self.assertRaises(grow.hosting.PublicationRateLimited):
+                grow.do_deploy_task_run_internal('app', 'run', True, auto_upgrade_site_id='58', is_retry=True)
+            with mock.patch.dict(plan, auto_deploy='off'), self.assertRaises(grow.hosting.PublicationRateLimited):
+                grow.do_deploy_task_run_internal('app', 'run', True, is_retry=True)
+            self.assertEqual(github.get.call_count, 3)
+
     def test_article_publication_keeps_template_patch_on_the_selected_branch(self):
         grow = self.module
         url = 'https://github.com/org/site'
@@ -1955,6 +1997,28 @@ class GrowAIPatchTest(unittest.TestCase):
             saved_site.return_value = site
             # An automatic LOOP publish must still target the same directory at ref update.
             plan = dict(read_task.return_value, site_id_list=['58'])
+            # A retry can also lose permission during preparation on a site with no ontology.
+            with mock.patch.dict(site, github_hosting='off', github_token='stub'), \
+                    mock.patch.dict(run, publish_language='en', publication_site_id='58'):
+                run['auto_publication_target'] = grow.auto_publication_target(site, plan)
+                with mock.patch.object(grow, 'get_task_site_list', side_effect=[[site], [dict(site, commit_type='pull_request')]]):
+                    github.reset_mock()
+                    result = grow.do_deploy_task_run_internal('app', 'run', True, auto_upgrade_site_id='58')
+                    self.assertIn('settings changed', result['message'])
+                    self.assertFalse(result['retry'])
+                    github.patch.assert_not_called()
+                for change in [dict(auto_deploy='off'), dict(target_dir='/pricing'), dict(target_summary_dir='/wiki')]:
+                    read_task.side_effect = [plan, dict(plan, **change)]
+                    github.reset_mock()
+                    result = grow.do_deploy_task_run_internal('app', 'run', True, auto_upgrade_site_id='58', is_retry=True)
+                    self.assertFalse(result['retry'])
+                    self.assertIn('settings changed', result['message'])
+                    github.patch.assert_not_called()
+                read_task.side_effect = [plan, plan]
+                result = grow.do_deploy_task_run_internal('app', 'run', True, auto_upgrade_site_id='58', is_retry=True)
+                self.assertEqual('ok', result['result'])
+                github.patch.assert_called_once()
+                read_task.side_effect = None
             target = grow.ontology_target(site, plan)
             snapshot = json.dumps({'ontology_source': {'target': target}})
             with mock.patch.dict(site, type='gitbook'), mock.patch.dict(run, material_input_snapshot=snapshot):
@@ -1996,9 +2060,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 for initial, queued, source, enabled, patch_expected, adopt_expected in [
                         ('58', '58', 'seenical', 'on', True, True),
                         ('58', '58', 'legacy', 'on', True, False),
-                        ('57', '58', 'seenical', 'on', False, False),  # site changed during generation
-                        ('57', '57', 'seenical', 'on', False, False),  # site changed after enqueue
-                        ('58', '58', 'seenical', 'off', False, False)]:
+                        ('57', '58', 'seenical', 'on', False, False)]:  # site changed during generation
                     patches.reset_mock()
                     repo.create_commit.reset_mock()
                     read_task.return_value['auto_deploy'] = enabled
@@ -2009,6 +2071,15 @@ class GrowAIPatchTest(unittest.TestCase):
                     self.assertEqual(patch_expected, repo.create_commit.called)
                     self.assertEqual(adopt_expected, adopt.called)
                     adopt.reset_mock()
+                for queued, enabled in [('57', 'on'), ('58', 'off')]:
+                    github.reset_mock()
+                    github.get.reset_mock()
+                    with mock.patch.dict(read_task.return_value, auto_deploy=enabled):
+                        result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id=queued)
+                    self.assertFalse(result['retry'])
+                    self.assertIn('settings changed', result['message'])
+                    github.get.assert_not_called()
+                    github.patch.assert_not_called()
                 patches.return_value = {}
                 result = grow.do_deploy_task_run_internal('app', 'run', False, 'preview-adopt', adopt_seenical=True)
                 adopt.assert_called_once()
@@ -2855,6 +2926,7 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.lanying_chatbot, 'get_chatbot', return_value={'user_id': '9'}, create=True), \
                 mock.patch.object(grow, 'parse_file_keywords', return_value=[]), mock.patch.object(grow, 'update_task_run_field'), \
                 mock.patch.object(grow, 'make_task_run_result_zip_file', return_value={'result': 'ok'}), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.MagicMock()), \
                 mock.patch.object(grow, 'get_auto_deploy_site_list', return_value=[{'site_id': 7}]) as targets, \
                 mock.patch.dict(sys.modules, {'lanying_tasks': types.SimpleNamespace(grow_ai_deply_task_run=job)}):
             for source in (None, 'growai', 'seenical'):

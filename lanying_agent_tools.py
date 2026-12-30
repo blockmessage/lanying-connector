@@ -814,7 +814,7 @@ def _safe_task_run(task_run):
     if not isinstance(task_run, dict):
         return task_run
     result = copy.deepcopy(task_run)
-    for field in ['user_id', 'zip_file']:
+    for field in ['user_id', 'zip_file', 'auto_publication_target']:
         result.pop(field, None)
     if isinstance(result.get('preview'), dict):
         result['preview'] = _safe_preview(result['preview'])

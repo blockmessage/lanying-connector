@@ -157,10 +157,13 @@ class GrowAIPreviewTest(unittest.TestCase):
             'auto_deploy': 'off'
         }) as get_task, patch.object(lanying_grow_ai, 'get_task_site_list', return_value=[{
             'site_id': 'site'
-        }]):
-            sites = lanying_grow_ai.get_auto_deploy_site_list('app', 'task')
+        }]), patch.object(lanying_grow_ai, 'make_task_run_result_zip_file', return_value={'result': 'ok'}), \
+                patch.object(lanying_grow_ai.conversation_deletion, 'check_run'), \
+                patch.object(lanying_grow_ai, 'enqueue_task_run_publication') as enqueue:
+            result = lanying_grow_ai.finish_task_run('app', 'run', {'task_id': 'task'})
 
-        self.assertEqual([], sites)
+        self.assertEqual({'result': 'ok'}, result)
+        enqueue.assert_not_called()
         get_task.assert_called_once_with('app', 'task')
 
     def test_loop_notification_uses_frozen_group_route(self):
