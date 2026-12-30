@@ -79,6 +79,7 @@ class Redis:
 
 class CustomDomainsTest(unittest.TestCase):
     def setUp(self):
+        self.policy = self.patch(mock.patch('lanying_seenical_region.policy', return_value={'allow_mainland': True}))
         self.g = load_grow_ai()
         self.r = Redis()
         self.billing = types.SimpleNamespace(state=lambda app: None, paused=lambda value: False)
@@ -677,6 +678,25 @@ class CustomDomainsTest(unittest.TestCase):
         self.assertEqual('legacy.test', site['custom_site_name'])
         self.assertEqual('https://legacy.test/', site['custom_site_url'])
         self.assertEqual('https://seo.test/', site['canonical_link'])
+
+    def test_reactivation_uses_stored_scope_for_manual_and_automatic_retry(self):
+        mainland = self.ready(self.add('first.test', scope='global'))
+        overseas = self.ready(self.add('second.test', scope='overseas'))
+        self.g.domain_num_limit_changed('app', 0, 'tenant')
+        self.policy.return_value = {'allow_mainland': False}
+        self.g.domain_num_limit_changed('app', 2, 'tenant')
+        self.g.lanying_cdn.start_cdn.assert_called_once_with('second.test')
+        self.assertEqual('offline', self.g.get_custom_domain_info('app', 's1', mainland)['cdn_status'])
+        self.assertEqual('domain_mainland_restricted',
+                         self.g.retry_bound_domain_quota('app', 's1', mainland, 2)['message'])
+        self.policy.return_value = {}
+        self.assertEqual('domain_region_unavailable',
+                         self.g.retry_bound_domain_quota('app', 's1', mainland, 2)['message'])
+        self.g.update_custom_domain_info('app', 's1', overseas, 'cdn_status', 'offline')
+        self.assertEqual('ok', self.g.retry_bound_domain_quota('app', 's1', overseas, 2)['result'])
+        self.policy.return_value = {'allow_mainland': True}
+        self.assertEqual('ok', self.g.retry_bound_domain_quota('app', 's1', mainland, 2)['result'])
+        self.g.lanying_cdn.start_cdn.assert_called_with('first.test')
 
     def test_busy_quota_notification_is_saved_and_queued_task_uses_latest_limit(self):
         from redis.exceptions import LockError

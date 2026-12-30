@@ -8365,18 +8365,36 @@ def sync_custom_domain_limit(app_id):
     return apply_custom_domain_limit(app_id, limit)
 
 
+def mainland_status_error(app_id):
+    from lanying_seenical_region import policy
+    current = policy(app_id)
+    if not current:
+        return 'domain_region_unavailable'
+    if not current['allow_mainland']:
+        return 'domain_mainland_restricted'
+    return None
+
+
 def apply_custom_domain_limit(app_id, max_domain_num):
     domains = app_custom_domains(app_id)
+    # Resolve once per batch, only if a mainland domain needs restarting.
+    from functools import lru_cache
+    check = lru_cache(maxsize=1)(mainland_status_error)
     for index, domain in enumerate(domains):
-        apply_domain_cdn_status(app_id, domain, index < max_domain_num)
+        apply_domain_cdn_status(app_id, domain, index < max_domain_num, check)
     return {'result': 'ok', 'data': {'success': True, 'domain_count': min(len(domains), max_domain_num)}}
 
 
-def apply_domain_cdn_status(app_id, domain, within_limit):
+def apply_domain_cdn_status(app_id, domain, within_limit, check=mainland_status_error):
     desired = 'online' if within_limit else 'offline'
     if domain.get('cdn_status', 'online') == desired:
         return
     if within_limit:
+        if domain.get('scope') != 'overseas':
+            error = check(app_id)
+            if error:
+                logging.warning('CDN restart skipped | app_id=%s reason=%s', app_id, error)
+                return error
         lanying_cdn.start_cdn(domain['domain_name'])
     else:
         lanying_cdn.stop_cdn(domain['domain_name'])
@@ -8390,7 +8408,9 @@ def retry_bound_domain_quota(app_id, site_id, domain_id, max_domain_num):
     limit = custom_domain_limit(app_id, max_domain_num)
     for index, domain in enumerate(app_custom_domains(app_id)):
         if str(domain['site_id']) == site_id and str(domain['domain_id']) == domain_id:
-            apply_domain_cdn_status(app_id, domain, index < limit)
+            error = apply_domain_cdn_status(app_id, domain, index < limit)
+            if error:
+                return {'result': 'error', 'message': error}
             return {'result': 'ok', 'data': {'success': True}}
     return {'result': 'error', 'message': 'domain_not_exist'}
 
@@ -8461,6 +8481,10 @@ def bind_new_domain(app_id, site_id, site, domain_name, scope, tenement_id, max_
     saved = redis.hget(submissions, key)
     if saved:
         target = json.loads(saved)
+        if target.get('scope') != 'overseas' and scope == 'overseas':
+            error = mainland_status_error(app_id)
+            if error:
+                return {'result': 'error', 'message': error}
         confirm_binding = True
     else:
         result = check_domain_num(app_id, site_id, max_domain_num)
