@@ -1846,14 +1846,21 @@ class Flow(unittest.TestCase):
         feeds.archive('app', '11', source, self.db, prefix, feeds.window(now, 'day')[1], None)
         store.assert_called_once()
         summary = store.call_args.kwargs['summary']
-        self.assertEqual(summary['feed_hosts'], ['kb.example.com', 'other.example.com'])
+        self.assertEqual(summary['feed_hosts'], ['kb.example.com', 'old.example.com', 'other.example.com'])
         self.assertNotIn('private', json.dumps(summary))
         doc = dict(source_summary=json.dumps(summary))
+        change = dict(embedding_uuid='11')
         site = self.stub('lanying_grow_ai.get_task_site_list', [dict(site_url='https://kb.example.com/')])
-        self.assertTrue(loops.publication_source('app', dict(auto_deploy='on'), {}, doc))
-        self.assertFalse(loops.publication_source('app', dict(auto_deploy='off'), {}, doc))
+        self.assertTrue(loops.publication_source('app', dict(auto_deploy='on'), change, doc))
+        site.return_value = [dict(site_url='https://old.example.com/')]
+        self.assertTrue(loops.publication_source('app', dict(auto_deploy='on'), change, doc))
+        self.assertFalse(loops.publication_source('app', dict(auto_deploy='off'), change, doc))
+        self.db.hset(feeds.key('app', '11'), source['source_id'], json.dumps(source))
+        summary['feed_hosts'].remove('old.example.com')
+        doc = dict(source_summary=json.dumps(summary))
+        self.assertTrue(loops.publication_source('app', dict(auto_deploy='on'), change, doc))
         site.return_value = [dict(site_url='https://unrelated.example.com/')]
-        self.assertFalse(loops.publication_source('app', dict(auto_deploy='on'), {}, doc))
+        self.assertFalse(loops.publication_source('app', dict(auto_deploy='on'), change, doc))
 
     def test_auto_writing_skips_own_feed_and_site_before_queue(self):
         import lanying_intake_feeds as feeds

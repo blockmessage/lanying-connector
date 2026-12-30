@@ -181,12 +181,12 @@ def publication_source(app, plan, change, doc):
 
     if channel == 'rss':
         origins = set(summary.get('feed_hosts', []))
-        if not origins:  # Older archives only recorded the subscription ID.
-            from lanying_intake_feeds import key
-            db = lanying_redis.get_redis_stack_connection()
-            source = db.hget(key(app, change['embedding_uuid']), summary['source_id'])
-            if source:
-                origins.add(host(json.loads(source)['target']))
+        # Earlier archives may only have the final hosts or subscription ID.
+        from lanying_intake_feeds import key
+        db = lanying_redis.get_redis_stack_connection()
+        source = db.hget(key(app, change['embedding_uuid']), summary['source_id'])
+        if source:
+            origins.add(host(json.loads(source)['target']))
     elif channel == 'website' or doc.get('type') == 'site':
         origins = {host(summary.get('url') or doc.get('source'))}
     else:

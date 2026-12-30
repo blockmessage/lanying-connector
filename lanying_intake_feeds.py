@@ -5,6 +5,7 @@ import re
 import tempfile
 import time
 import uuid
+from urllib.parse import urlsplit
 
 import lanying_embedding as emb
 import lanying_feed_reader as reader
@@ -307,8 +308,10 @@ def archive(app, uid, source, db, prefix, now, manual):
         summary = dict(source_id=source['source_id'], channel=source['kind'], merge_period=item['period'],
                        window_start=item['start'], window_end=item['end'], conversation_id=item['receiver'])
         if source['kind'] == 'rss':
-            # A daily digest can span multiple redirects or pages.
-            summary['feed_hosts'] = sorted({row['feed_host'] for row in items.values() if row.get('feed_host')})
+            # Keep the subscription host even if the feed redirects to a CDN.
+            hosts = {row['feed_host'] for row in items.values() if row.get('feed_host')}
+            hosts.add(urlsplit(source['target']).hostname.rstrip('.'))
+            summary['feed_hosts'] = sorted(hosts)
         body = '\n\n---\n\n'.join(items[k]['text'] for k in refs)
         store(app, uid, name, body.encode(), None, manual, summary=summary)
         db.hdel(pending, *refs)
