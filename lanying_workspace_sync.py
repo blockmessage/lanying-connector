@@ -14,6 +14,8 @@ import os
 import time
 import uuid
 
+import lanying_seenical_region
+
 from cryptography.fernet import Fernet, InvalidToken
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -185,7 +187,10 @@ def enqueue(app_id, actor, workspace_id, changed=True):
     if changed:
         request_check(app_id, workspace_id)
     from lanying_tasks import seenical_workspace_sync_task
-    seenical_workspace_sync_task.apply_async(args=[str(app_id), actor, int(time.time()), workspace_id])
+    # A queued task must not undo a later region switch or acknowledge its change signal.
+    generation = load(app_id, workspace_id)['requested_generation']
+    seenical_workspace_sync_task.apply_async(args=[str(app_id), dict(actor, sync_generation=generation),
+                                                   int(time.time()), workspace_id])
 
 
 def request_check(app_id, workspace_id=None):
@@ -469,6 +474,8 @@ def run(app_id, actor, authorized_at, workspace_id):
         with locked(workspace_id):
             workspace = load(app_id, workspace_id)
             if workspace['paused'] or workspace['layout_version'] != 2:
+                return
+            if actor.get('sync_generation', workspace['requested_generation']) != workspace['requested_generation']:
                 return
             update(app_id, workspace, status='syncing', error_code='')
             pending = run_workspace(app_id, actor, workspace)
@@ -823,7 +830,9 @@ def run_workspace(app_id, actor, workspace):
     allowed_index = {p['skill_id']: p['skill_id'] + '/manifest.json' for p in bindings}
     if not isinstance(current_index, dict) or any(allowed_index.get(k) != v for k, v in current_index.items()):
         raise SyncError('workspace_metadata_changed')
-    head, tree = ensure_workflow(repo, workspace, head, tree)
+    workflow_warnings = []
+    region = lanying_seenical_region.policy(app_id).get('workspace_region')
+    head, tree = ensure_workflow(repo, workspace, head, tree, region, workflow_warnings)
     pending, errors = False, []
     retained = False
     if catalog:
@@ -875,6 +884,7 @@ def run_workspace(app_id, actor, workspace):
         raw.sync_pools(app_id, repo)
     if retained or (catalog and catalog.get('conflicts')):
         errors.append('readonly_changed')
+    errors.extend(workflow_warnings)
     states = [p['status'] for p in partitions(app_id, workspace) if p['active'] and not p['paused']]
     status = 'needs_attention' if errors or any(v != 'synced' for v in states) else 'synced'
     update(app_id, workspace, config_sha=blob_sha(content), status=status,
@@ -887,6 +897,9 @@ def run_workspace(app_id, actor, workspace):
 
 def operation(app_id, actor, name, data):
     import lanying_product_raw as raw
+    if name == 'region_changed':
+        request_check(app_id)
+        return {'accepted': True}
     if name == 'product':
         return raw.activate(app_id, actor, data)
     if name == 'list':

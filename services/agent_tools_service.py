@@ -265,7 +265,8 @@ def writing_workspace(operation):
         elif operation == 'notify':
             result = workspace.notify(data.get('workspace_id', ''))
         else:
-            result = workspace.operation(str(data.get('app_id', '')), _actor(data), operation, data)
+            actor = _actor(data)
+            result = workspace.operation(str(data.get('app_id', '')), actor, operation, data)
         return _response({'result': 'ok', 'data': result})
     except (workspace.SyncError, MaterialError) as exc:
         return _response({'result': 'error', 'message': str(exc)})

@@ -7,15 +7,23 @@ from urllib.parse import urlsplit
 from lanying_workspace_github import SyncError, blob_sha
 
 
-def workflow(workspace):
+BASES = {'CN': 'https://butler.seenical.cn', 'GLOBAL': 'https://butler.seenical.ai'}
+
+
+def workflow(workspace, region):
     identifier = workspace['workspace_id']
     if not re.fullmatch(r'[a-f0-9]{32}', identifier):
         raise SyncError('invalid_workspace_id')
-    base = os.getenv('SEENICAL_WORKSPACE_NOTIFY_BASE_URL', 'https://butler.seenical.ai').rstrip('/')
+    if region not in BASES:
+        raise SyncError('workspace_region_required')
+    base = os.getenv('SEENICAL_WORKSPACE_NOTIFY_BASE_URL', '').rstrip('/') or BASES[region]
     parsed = urlsplit(base)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
             or parsed.query or parsed.fragment or any(c.isspace() for c in base)):
         raise SyncError('workspace_notify_url_invalid')
+    # A legacy fixed official host must not pin every tenant to the same region.
+    if 'https://' + parsed.hostname.rstrip('.') in BASES.values():
+        base = BASES[region]
     # YAML quoting alone does not disable GitHub expression interpolation.
     values = [base, workspace['branch'], workspace['directory']]
     if any('${{' in value for value in values):
@@ -52,14 +60,26 @@ jobs:
     return path, content.encode('utf-8')
 
 
-def ensure_workflow(repo, workspace, head, tree):
-    path, content = workflow(workspace)
-    if workspace.get('repository_type') == 'managed':
+def ensure_workflow(repo, workspace, head, tree, region, warnings):
+    path = '.github/workflows/seenical-materials-' + workspace['workspace_id'] + '.yml'
+    existing = tree.get(path)
+    if existing and (existing['type'], existing['mode']) != ('blob', '100644'):
+        raise SyncError('github_regular_file_required')
+    if region not in BASES:
+        warnings.append('workspace_region_required')
+        return head, tree
+    path, content = workflow(workspace, region)
+    managed = workspace.get('repository_type') == 'managed'
+    if managed:
         repo.notification_workflow = (path, blob_sha(content))
-    if path in tree:
-        if (tree[path]['type'], tree[path]['mode']) != ('blob', '100644'):
-            raise SyncError('github_regular_file_required')
-        return head, tree  # Preserve user edits, never overwrite an existing workflow.
+    if existing:
+        if existing.get('sha') == blob_sha(content) or not managed:
+            return head, tree
+        # Only migrate a byte-for-byte match of the other official template.
+        other = 'GLOBAL' if region == 'CN' else 'CN'
+        if existing.get('sha') != blob_sha(workflow(workspace, other)[1]):
+            warnings.append('workspace_workflow_custom')
+            return head, tree
     repo.verify_private(workspace['repository_id'])
     try:
         repo.commit(head, {path: content})

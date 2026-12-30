@@ -107,6 +107,8 @@ class WorkspaceTest(unittest.TestCase):
             conn.execute(text("INSERT INTO seenical_writing_skill VALUES (1,'a','s')"))
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
+        self.policy = self.stack.enter_context(mock.patch.object(sync.lanying_seenical_region, 'policy',
+            return_value={'workspace_region': 'GLOBAL', 'allow_mainland': False}))
         self.repo = MemoryRepository()
         self.data = {'d': b'original', 'k': b'knowledge'}
         self.entries = {
@@ -140,7 +142,7 @@ class WorkspaceTest(unittest.TestCase):
         return 'done'
 
     def run_cycle(self):
-        sync.run_workspace('a', {}, sync.load('a', WORKSPACE_ID))
+        sync.run_workspace('a', {'workspace_region': 'GLOBAL'}, sync.load('a', WORKSPACE_ID))
 
     def partition(self):
         workspace = sync.load('a', WORKSPACE_ID)
@@ -255,7 +257,7 @@ class WorkspaceTest(unittest.TestCase):
                 mock.patch.object(raw, 'refresh', return_value=catalog), \
                 mock.patch.object(raw, 'export', return_value=([], False)), \
                 mock.patch.object(raw, 'sync_pools', side_effect=lambda app, repo: repo.snapshot()):
-            sync.run_workspace('a', {}, dict(sync.load('a', WORKSPACE_ID), scopes_json=raw.GRANT))
+            sync.run_workspace('a', {'workspace_region': 'GLOBAL'}, dict(sync.load('a', WORKSPACE_ID), scopes_json=raw.GRANT))
         self.assertEqual(call.call_args_list.count(mock.call('GET')), 11)
         self.assertEqual(call.call_args_list.count(mock.call('GET', '/git/ref/heads/main')), 13)
         self.assertEqual(call.call_args_list.count(mock.call('GET', '/git/trees/tree?recursive=1')), 1)
@@ -486,12 +488,12 @@ class WorkspaceTest(unittest.TestCase):
     def test_limited_config_read_does_not_report_metadata_corruption(self):
         self.run_cycle()
         with mock.patch.object(self.repo, 'read', side_effect=sync.GitHubRateLimited('github_unavailable')):
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(sync.load('a', WORKSPACE_ID)['error_code'], 'github_unavailable')
 
     def test_failed_root_metadata_reports_safe_state(self):
         self.repo.files['workspace/seenical-workspace.json'] = b'not JSON'
-        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(sync.load('a', WORKSPACE_ID)['error_code'], 'workspace_metadata_changed')
 
     def test_processing_material_export_does_not_claim_index_ready(self):
@@ -1008,7 +1010,7 @@ class WorkspaceTest(unittest.TestCase):
 
     def test_expired_queued_authorization_does_not_start_sync(self):
         with mock.patch.object(sync, '_run') as run:
-            sync.run('a', {}, 0, WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, 0, WORKSPACE_ID)
         run.assert_not_called()
 
     def test_scheduling_waits_for_first_binding_but_keeps_unbind_cleanup(self):
@@ -1044,9 +1046,31 @@ class WorkspaceTest(unittest.TestCase):
         with self.assertRaises(SyncError):
             sync.load('missing', WORKSPACE_ID)
 
+    def test_execution_uses_current_region_even_if_old_request_enqueued_after_change(self):
+        self.policy.return_value = {'workspace_region': 'CN', 'allow_mainland': False}
+        self.run_cycle()
+        content = self.repo.files['.github/workflows/seenical-materials-' + WORKSPACE_ID + '.yml']
+        self.assertIn(b'https://butler.seenical.cn/', content)
+
+    def test_missing_region_does_not_block_materials_or_guess_notification_host(self):
+        self.policy.return_value = {}
+        self.run_cycle()
+        self.assertEqual(self.repo.files[self.remote_path(('conversation', 'd'))], b'original')
+        self.assertFalse(any(p.startswith('.github/workflows/') for p in self.repo.files))
+        self.assertEqual('workspace_region_required', sync.load('a', WORKSPACE_ID)['error_code'])
+
+    def test_queued_sync_cannot_undo_region_switch(self):
+        generation = sync.load('a', WORKSPACE_ID)['requested_generation']
+        sync.operation('a', {}, 'region_changed', {})
+        with mock.patch.object(sync, 'run_workspace') as run:
+            sync.run('a', dict(workspace_region='CN', sync_generation=generation), sync.time.time(), WORKSPACE_ID)
+            run.assert_not_called()
+        row = sync.load('a', WORKSPACE_ID)
+        self.assertGreater(row['requested_generation'], row['completed_generation'])
+
     def test_new_event_during_sync_is_not_acknowledged(self):
         with mock.patch.object(sync, '_run', side_effect=lambda *_: sync.request_check('a')):
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         row = sync.load('a', WORKSPACE_ID)
         self.assertEqual(row['completed_generation'], 1)
         self.assertEqual(row['requested_generation'], 2)
@@ -1062,7 +1086,7 @@ class WorkspaceTest(unittest.TestCase):
             return snapshot
 
         with mock.patch.object(sync, 'collect', side_effect=remove_after_snapshot):
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertIn(path, self.repo.files)
         self.assertEqual(sync.load('a', WORKSPACE_ID)['status'], 'synced')
         for view in (sync.connections('a')[0], sync.public_view('a', WORKSPACE_ID, 'writing-1')):
@@ -1070,7 +1094,7 @@ class WorkspaceTest(unittest.TestCase):
             self.assertNotIn('requested_generation', view)
             self.assertNotIn('completed_generation', view)
 
-        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertNotIn(path, self.repo.files)
         workspace, = sync.connections('a')
         self.assertEqual(workspace['status'], 'synced')
@@ -1079,10 +1103,10 @@ class WorkspaceTest(unittest.TestCase):
 
     def test_finished_sync_becomes_idle_but_pending_work_keeps_retrying(self):
         with mock.patch.object(sync, '_run', return_value=True):
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(sync.load('a', WORKSPACE_ID)['completed_generation'], 0)
         with mock.patch.object(sync, '_run', return_value=False):
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(sync.load('a', WORKSPACE_ID)['completed_generation'], 1)
 
     def test_paused_workspace_retains_event_until_resume(self):
@@ -1117,7 +1141,7 @@ class WorkspaceTest(unittest.TestCase):
         pending = {'status': 'cleanup', 'content_sha': sha}
         with mock.patch('lanying_workspace_candidate.load', return_value=pending), \
                 mock.patch('lanying_workspace_candidate.resume', side_effect=RuntimeError('temporary storage failure')):
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(self.row('d')['status'], 'failed')
         self.assertEqual(sync.load('a', WORKSPACE_ID)['completed_generation'], 0)
         with self.engine.begin() as conn:
@@ -1130,8 +1154,8 @@ class WorkspaceTest(unittest.TestCase):
             return 'done'
         with mock.patch('lanying_workspace_candidate.load', return_value=pending), \
                 mock.patch('lanying_workspace_candidate.resume', side_effect=finish):
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
-            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
+            sync.run('a', {'workspace_region': 'GLOBAL'}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(self.row('d')['status'], 'synced')
         self.assertEqual(sync.load('a', WORKSPACE_ID)['completed_generation'], 1)
         self.start.assert_not_called()
