@@ -8344,14 +8344,18 @@ def check_domain_num(app_id, site_id, max_domain_num):
     return {'result': 'ok'}
 
 
+def queue_domain_limit_retry(app_id):
+    from lanying_tasks import grow_ai_domain_limit_sync_task
+    grow_ai_domain_limit_sync_task.apply_async(args=[app_id], countdown=30)
+
+
 def domain_num_limit_changed(app_id, max_domain_num, tenement_id):
     # Persist before taking the worker lock, so contention cannot lose a change.
     lanying_redis.get_redis_connection().set(
         f'lanying_connector:custom_domain_limit:{app_id}', int(max_domain_num))
     result = sync_custom_domain_limit(app_id)
     if result.get('retry'):
-        from lanying_tasks import grow_ai_domain_limit_sync_task
-        grow_ai_domain_limit_sync_task.apply_async(args=[app_id], countdown=30)
+        queue_domain_limit_retry(app_id)
     return result
 
 
@@ -8362,7 +8366,8 @@ def sync_custom_domain_limit(app_id):
     limit = custom_domain_limit(app_id)
     if limit is None:
         return {'result': 'ok'}
-    return apply_custom_domain_limit(app_id, limit)
+    # The worker and entitlement delivery already own their retries.
+    return apply_custom_domain_limit(app_id, limit, queue_retry=False)
 
 
 def mainland_status_error(app_id):
@@ -8375,13 +8380,20 @@ def mainland_status_error(app_id):
     return None
 
 
-def apply_custom_domain_limit(app_id, max_domain_num):
+def apply_custom_domain_limit(app_id, max_domain_num, *, queue_retry=True):
     domains = app_custom_domains(app_id)
     # Resolve once per batch, only if a mainland domain needs restarting.
     from functools import lru_cache
     check = lru_cache(maxsize=1)(mainland_status_error)
+    retry = False
     for index, domain in enumerate(domains):
-        apply_domain_cdn_status(app_id, domain, index < max_domain_num, check)
+        error = apply_domain_cdn_status(app_id, domain, index < max_domain_num, check)
+        if error == 'domain_region_unavailable':
+            retry = True
+    if retry:
+        if queue_retry:
+            queue_domain_limit_retry(app_id)
+        return {'result': 'error', 'message': 'domain_region_unavailable', 'retry': True}
     return {'result': 'ok', 'data': {'success': True, 'domain_count': min(len(domains), max_domain_num)}}
 
 
@@ -8538,8 +8550,7 @@ def bind_new_domain(app_id, site_id, site, domain_name, scope, tenement_id, max_
                 apply_custom_domain_limit(app_id, limit)
         except Exception:
             logging.exception('Could not sync CDN quota after binding recovery | app_id=%s domain_id=%s', app_id, domain_id)
-            from lanying_tasks import grow_ai_domain_limit_sync_task
-            grow_ai_domain_limit_sync_task.apply_async(args=[app_id], countdown=30)
+            queue_domain_limit_retry(app_id)
     return {'result': 'ok', 'data': get_custom_domain_info(app_id, site_id, domain_id)}
 
 

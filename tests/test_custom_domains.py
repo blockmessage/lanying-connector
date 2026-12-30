@@ -698,6 +698,38 @@ class CustomDomainsTest(unittest.TestCase):
         self.assertEqual('ok', self.g.retry_bound_domain_quota('app', 's1', mainland, 2)['result'])
         self.g.lanying_cdn.start_cdn.assert_called_with('first.test')
 
+    def test_region_outage_retries_mainland_once_per_batch_without_blocking_overseas(self):
+        first = self.ready(self.add('first.test'))
+        second = self.ready(self.add('second.test'))
+        third = self.ready(self.add('third.test', scope='overseas'))
+        self.g.domain_num_limit_changed('app', 0, 'tenant')
+        self.policy.return_value = {}
+        self.policy.reset_mock()
+        with mock.patch.object(self.g, 'queue_domain_limit_retry') as queue:
+            result = self.g.domain_num_limit_changed('app', 3, 'tenant')
+            self.assertEqual('domain_region_unavailable', result['message'])
+            self.policy.assert_called_once_with('app')
+            self.assertEqual('online', self.g.get_custom_domain_info('app', 's1', third)['cdn_status'])
+            self.assertEqual('error', self.g.sync_custom_domain_limit('app')['result'])
+            queue.assert_called_once_with('app')
+            self.policy.return_value = {'allow_mainland': False}
+            self.assertEqual('ok', self.g.domain_num_limit_changed('app', 3, 'tenant')['result'])
+            queue.assert_called_once_with('app')
+            self.g.lanying_cdn.start_cdn.assert_called_once_with('third.test')
+            self.policy.return_value = {'allow_mainland': True}
+            self.assertEqual('ok', self.g.sync_custom_domain_limit('app')['result'])
+            for domain in (first, second):
+                self.assertEqual('online', self.g.get_custom_domain_info('app', 's1', domain)['cdn_status'])
+
+    def test_direct_reconciliation_enqueues_only_one_retry_for_unavailable_region(self):
+        self.ready(self.add('first.test'))
+        self.g.domain_num_limit_changed('app', 0, 'tenant')
+        self.policy.return_value = {}
+        with mock.patch.object(self.g, 'queue_domain_limit_retry') as queue:
+            self.g.apply_custom_domain_limit('app', 1)
+            queue.assert_called_once_with('app')
+            self.g.lanying_cdn.start_cdn.assert_not_called()
+
     def test_busy_quota_notification_is_saved_and_queued_task_uses_latest_limit(self):
         from redis.exceptions import LockError
         first = self.ready(self.add('first.test'))
