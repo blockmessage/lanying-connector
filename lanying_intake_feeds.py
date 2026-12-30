@@ -210,6 +210,16 @@ def save_page(app, uid, source, page):
     source['last_archived_at'] = int(time.time())
 
 
+def _wait_for_im_slot(db, app):
+    # Share 8 sends/s across feed workers, leaving headroom under the 10/s IM limit.
+    key = f'seenical:feed-im:{app}'
+    deadline = time.monotonic() + 2
+    while not db.set(key, 1, nx=True, px=125):
+        if time.monotonic() >= deadline:
+            raise TimeoutError('feed_im_busy')
+        time.sleep(max(1, db.pttl(key)) / 1000)
+
+
 def collect(app, uid, source, db, prefix, now):
     import lanying_im_api as im
     from services.wechat_service import get_or_register_user
@@ -234,24 +244,29 @@ def collect(app, uid, source, db, prefix, now):
             sender = get_or_register_user(app, sid)
             config = lanying_config.get_lanying_connector(app)
             require(sender and config)
-        info = intake.library(app, uid)
-        receiver = info['collection_im_user_id']
         extra = {'ext': dict(source_id=sid, ref=ref, batch=batch)}
-        pending = dict(text=item['text'], start=start, end=end, period=period, batch=batch, receiver=receiver)
-        if kind == 'rss' and item.get('feed_host'):
-            pending['feed_host'] = item['feed_host']
-        if not intake.collecting(info):
-            pending['skip_archive'] = True
-        # Keep an uncertain receipt separate. Never resend or archive it without a verified IM ID.
-        db.hset(prefix + ':sending', ref, json.dumps(pending))
-        try:
-            mid = im.send_intake_message(config, app, int(sender), int(receiver), 1, 0, item['text'], extra)
-        except im.IntakeRejected:
-            db.hdel(prefix + ':sending', ref)
-            raise
-        except Exception:
-            logging.warning('Feed receipt unknown app=%s source=%s ref=%s', app, sid, ref)
-            raise
+        for attempt in range(2):
+            _wait_for_im_slot(db, app)
+            info = intake.library(app, uid)
+            receiver = info['collection_im_user_id']
+            pending = dict(text=item['text'], start=start, end=end, period=period, batch=batch, receiver=receiver)
+            if kind == 'rss' and item.get('feed_host'):
+                pending['feed_host'] = item['feed_host']
+            if not intake.collecting(info):
+                pending['skip_archive'] = True
+            # Only an explicit refusal clears the marker before we have a receipt.
+            db.hset(prefix + ':sending', ref, json.dumps(pending))
+            try:
+                mid = im.send_intake_message(config, app, int(sender), int(receiver), 1, 0, item['text'], extra)
+                break
+            except im.IntakeRejected as exc:
+                db.hdel(prefix + ':sending', ref)
+                if attempt or not isinstance(exc, im.IntakeRateLimited):
+                    raise
+                time.sleep(1)
+            except Exception:
+                logging.warning('Feed receipt unknown app=%s source=%s ref=%s', app, sid, ref)
+                raise
         record_receipt(db, prefix, ref, mid)
         source['last_received_at'] = now
     source['_baseline'] = True

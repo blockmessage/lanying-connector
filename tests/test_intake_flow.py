@@ -29,6 +29,7 @@ class Flow(unittest.TestCase):
         import lanying_product_raw as raw
         import lanying_intake_wechat as wx
         import lanying_tasks
+        import lanying_im_api as im
         grow, lib, emb = loops.grow, loops.library, wx.emb
         self.db = fakeredis.FakeRedis()
         for kind in ('get_redis_connection', 'get_redis_stack_connection'):
@@ -38,6 +39,7 @@ class Flow(unittest.TestCase):
         self.stub('lanying_workspace_events.materials_changed')
         self.stub('services.wechat_service.get_or_register_user', 41)
         self.stub('lanying_config.get_lanying_connector', {'lanying_admin_token': 'stub'})
+        self.send_intake = im.send_intake_message
         self.im_forward = self.stub('lanying_im_api.send_intake_message', '321')
         self.stub('lanying_workspace_sync.locked').side_effect = lambda _, wait_seconds=0: contextlib.nullcontext()
         self.stub('lanying_grow_ai.plan_limits')
@@ -2259,6 +2261,59 @@ class Flow(unittest.TestCase):
             self.assertEqual(grow.get_task_run('app', run)['status'], 'success')
             self.assertEqual(model.call_count, 2)
 
+    def test_feed_batch_paces_per_app_and_retries_only_one_429(self):
+        import lanying_intake_feeds as feeds
+        items = [('rss', dict(text=str(i), published=100, ref=str(i))) for i in range(12)]
+        self.stub('lanying_feed_reader.rss', items)
+        source = dict(source_id='rss', merge_period='batch', kind='rss', _since={'rss': 0})
+        self.im_forward.side_effect = self.send_intake
+        post = self.stub('lanying_im_api.post_send_message')
+        sent = []
+
+        def respond(*args, **kwargs):
+            sent.append((args[6], time.time()))
+            if len(sent) == 11:
+                return MagicMock(status_code=429, json=MagicMock(side_effect=ValueError))
+            response = MagicMock(status_code=200)
+            response.json.return_value = {'msg_ids': [len(sent)]}
+            return response
+
+        post.side_effect = respond
+        with patch('time.time', return_value=100.) as clock, patch('time.sleep') as sleep:
+            sleep.side_effect = lambda seconds: setattr(clock, 'return_value', clock.return_value + seconds)
+            feeds.collect('app', '11', source, self.db, 'rss', 100)
+            feeds.collect('app', '11', source, self.db, 'rss', 100)
+            feeds._wait_for_im_slot(self.db, 'other')
+            self.assertEqual(time.time(), sent[-1][1])
+            feeds._wait_for_im_slot(self.db, 'app')
+            self.assertGreaterEqual(time.time() - sent[-1][1], .125)
+        self.assertEqual([s[0] for s in sent], [str(i) for i in range(11)] + ['10', '11'])
+        self.assertTrue(all(b[1] - a[1] >= .125 for a, b in zip(sent, sent[1:])))
+        self.assertGreaterEqual(sent[11][1] - sent[10][1], 1)
+        self.assertEqual(self.db.hlen('rss:pending'), 12)
+        self.assertFalse(self.db.exists('rss:sending'))
+
+    def test_feed_repeated_429_is_retryable_but_missing_receipt_is_not(self):
+        import lanying_intake_feeds as feeds
+        import lanying_im_api as im
+        self.stub('lanying_feed_reader.github', [('issue', dict(text='A', published=100, ref='a'))])
+        source = dict(source_id='gh', merge_period='batch', kind='github', _since={'issue': 0})
+        self.im_forward.side_effect = self.send_intake
+        post = self.stub('lanying_im_api.post_send_message', MagicMock(status_code=429))
+        self.stub('lanying_intake_feeds._wait_for_im_slot')
+        with patch('time.sleep'), self.assertRaises(im.IntakeRejected):
+            feeds.collect('app', '11', source, self.db, 'gh', 100)
+        self.assertEqual(post.call_count, 2)
+        self.assertFalse(self.db.exists('gh:sending', 'gh:receipts', 'gh:pending'))
+        post.return_value = MagicMock(status_code=200)
+        post.return_value.json.return_value = {'code': 200, 'msg_ids': []}
+        with self.assertRaisesRegex(ValueError, 'delivery_unknown'):
+            feeds.collect('app', '11', source, self.db, 'gh', 100)
+        feeds.collect('app', '11', source, self.db, 'gh', 100)
+        self.assertEqual(post.call_count, 3)
+        self.assertTrue(self.db.hexists('gh:sending', 'a'))
+        self.assertFalse(self.db.exists('gh:pending'))
+
     def test_feed_receipt_unknown_does_not_redeliver(self):
         import lanying_intake_feeds as feeds
         data = dict(op='create', kind='github', name='Code', target='Owner/Repo', enabled=False,
@@ -2281,6 +2336,7 @@ class Flow(unittest.TestCase):
 
     def test_feed_day_manual_update_combines_pending_and_new_entries(self):
         import lanying_intake_feeds as feeds
+        self.stub('lanying_intake_feeds._wait_for_im_slot')
         data = dict(op='create', kind='github', name='Code', target='Owner/Repo', enabled=False,
                     request_id='repo', poll_minutes=60, merge_period='day', events=['issue'])
         sid = feeds.configure('app', '11', data)

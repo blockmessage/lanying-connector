@@ -750,10 +750,16 @@ class IntakeRejected(ValueError):
     """An explicit refusal is safe to retry. Timeouts and missing receipts are not."""
 
 
+class IntakeRateLimited(IntakeRejected):
+    """Ratel refused the request before accepting the message."""
+
+
 def send_intake_message(config, app, sender, target, kind, content_type, content, extra):
     if not config or not config.get('lanying_admin_token'):
         raise IntakeRejected('im_unavailable')
     response = post_send_message(config, app, sender, target, kind, content_type, content, extra, timeout=(3, 10))
+    if response.status_code == 429:
+        raise IntakeRateLimited('im_rate_limited')
     result = response.json()
     if result.get('msg_ids') and result['msg_ids'][0]:
         return str(result['msg_ids'][0])
