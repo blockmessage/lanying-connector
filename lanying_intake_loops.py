@@ -405,7 +405,7 @@ def enqueue(app, plan, kind, token, body='', change=None, request=None):
                 pipe.hset(task_key, 'checklist_run_id', run_id)
             new_run(pipe, app, plan, run_id, kind, body, change, **progress)
         pipe.execute()
-    dispatch_run(app, run_id, body, change)
+    dispatch_run(app, run_id)
     if kind == 'interval':
         monitor.outcome(app, 'schedule', tid, True)
     elif change and change.get('origin'):
@@ -415,12 +415,13 @@ def enqueue(app, plan, kind, token, body='', change=None, request=None):
     return {'task_run_id': run_id}
 
 
-def dispatch_run(app, run_id, body, change):
+def dispatch_run(app, run_id):
     from lanying_tasks import seenical_agent_run
     db = lanying_redis.get_redis_connection()
     run_key = grow.get_task_run_key(app, run_id)
     try:
-        seenical_agent_run.delay(app, run_id, body, change)
+        # Celery can log task arguments. Private input stays in the run record.
+        seenical_agent_run.delay(app, run_id)
     except Exception:
         with db.pipeline() as pipe:
             pipe.watch(run_key)
@@ -491,7 +492,7 @@ def retry(app, run_id, *, verified_mid=None):
                 return {'result': 'ok', 'data': {'success': True, 'task_run_id': run_id}}
         elif not can_retry(run):
             raise ValueError('retry_unavailable')
-        body, change = json.loads(run['agent_input'])
+        _, change = json.loads(run['agent_input'])
         plan = grow.get_task(app, run['task_id'])
         _, _, access = check_plan(app, plan, run, change)
         if not run.get('proposal') and (grow.is_deduct_failed(app) or grow.loop_violation(app, plan, plan['task_id'])):
@@ -500,7 +501,7 @@ def retry(app, run_id, *, verified_mid=None):
         pipe.hdel(key, 'error_code', 'claimed')
         pipe.hset(key, mapping={'status': 'wait', 'delivery_status': 'pending'})
         pipe.execute()
-    dispatch_run(app, run_id, body, change)
+    dispatch_run(app, run_id)
     if run.get('error_code') == 'queue_unavailable':
         if run['trigger_kind'] == 'interval':
             monitor.outcome(app, 'schedule', run['task_id'], True)
@@ -777,10 +778,10 @@ def finish(app, plan, key, status, mid=None, *, reconcile=False):
         pipe.execute()
     monitor.outcome(app, 'LOOP', tid, True)
     if next_id:
-        dispatch_run(app, next_id, '', None)
+        dispatch_run(app, next_id)
 
 
-def execute(app, run_id, body, change):
+def execute(app, run_id):
     from lanying_workspace_sync import read_source, source
     db = lanying_redis.get_redis_connection()
     key = grow.get_task_run_key(app, run_id)
@@ -793,8 +794,7 @@ def execute(app, run_id, body, change):
     run = grow.get_task_run(app, run_id)
     error_code = 'input_unavailable'
     try:
-        if 'agent_input' in run:
-            body, change = json.loads(run['agent_input'])
+        body, change = json.loads(run['agent_input'])
         plan = grow.get_task(app, run['task_id'])
         dst, target, _ = check_plan(app, plan, run, change)
         if run.get('proposal'):

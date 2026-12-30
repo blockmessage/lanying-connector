@@ -206,9 +206,9 @@ def seenical_materials_task(self, app_id):
 
 
 @slow_queue.task
-def seenical_agent_run(app, run_id, body, change):
+def seenical_agent_run(app, run_id, *_legacy_input):
     import lanying_intake_loops
-    lanying_intake_loops.execute(app, run_id, body, change)
+    lanying_intake_loops.execute(app, run_id)
 
 
 @slow_queue.task

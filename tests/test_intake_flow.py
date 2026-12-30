@@ -57,6 +57,10 @@ class Flow(unittest.TestCase):
     def stub(self, name, value=None):
         return self.stack.enter_context(patch(name, return_value=value))
 
+    def queued_change(self, call):
+        app, run_id = call.args
+        return json.loads(grow.get_task_run(app, run_id)['agent_input'])[1]
+
     def prepare_notification(self):
         self.stub('lanying_wechat_chatbot.get_global_wid_info', dict(app_id='app', wechat_chatbot_id='3'))
         key = wx.wx.get_chatbot_key('app', '3')
@@ -533,6 +537,31 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.db.hget(key, 'notification_im_user_id'), b'44')
         self.assertEqual(self.db.hget(key, 'collection_im_user_id'), b'33')
 
+    def test_agent_only_queues_ids_and_reads_saved_input(self):
+        from lanying_tasks import seenical_agent_run
+        queued, _, model = self.collaboration('current')
+        plan = grow.get_task('app', self.tid)
+        rid = loops.enqueue('app', plan, 'manual', 'one', 'private task input')['task_run_id']
+        queued.assert_called_once_with('app', rid)
+        seenical_agent_run.run(*queued.call_args.args)
+        self.assertIn('private task input', model.call_args.args[3])
+
+        self.assertTrue(loops.sessions.on_message(self.msg))
+        self.assertEqual(self.queued_change(queued.call_args)['body'], self.msg['content'])
+        seenical_agent_run.run(*queued.call_args.args, 'stale input', None)
+        self.assertIn(self.msg['content'], model.call_args.args[3])
+        self.assertNotIn('stale input', model.call_args.args[3])
+
+    def test_missing_agent_input_never_starts_generation(self):
+        queued, send, model = self.collaboration('current')
+        self.assertTrue(loops.sessions.on_message(self.msg))
+        app, rid = queued.call_args.args
+        self.db.hdel(grow.get_task_run_key(app, rid), 'agent_input')
+        loops.execute(app, rid)
+        self.assertEqual(grow.get_task_run(app, rid)['error_code'], 'input_unavailable')
+        model.assert_not_called()
+        send.assert_not_called()
+
     def test_agent_retry_retains_result_and_never_enters_writing_queue(self):
         queued, send, model = self.prepare_notification()
         loops.dispatch('app')
@@ -546,6 +575,7 @@ class Flow(unittest.TestCase):
         self.assertNotIn('agent_input', history)
         self.assertNotIn('proposal', history)
         self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'ok')
+        queued.assert_called_with('app', run_id)
         self.assertEqual(grow.task_run_retry('app', run_id)['result'], 'error')
         send.side_effect = None
         for _ in range(2):
@@ -2521,7 +2551,7 @@ class Flow(unittest.TestCase):
         for key in ('notification', 'action_card', 'material_version', 'workflow', 'purpose'):
             self.assertFalse(loops.sessions.on_message(dict(msg,ext={'seenical':{key:1}})))
         self.assertTrue(loops.sessions.on_message(msg))
-        self.assertEqual(queued.call_args.args[3]['created_at'], int(msg['metaTimestamp'])/1000)
+        self.assertEqual(self.queued_change(queued.call_args)['created_at'], int(msg['metaTimestamp'])/1000)
         queued.assert_called_once()
         task = grow.get_task_key('app', self.tid)
         config = json.loads(self.db.hget(task,'task_config'))
@@ -2552,7 +2582,7 @@ class Flow(unittest.TestCase):
             self.stub('services.openai_service.' + name)
         for _ in range(2):
             openai_service.handle_chat_message({},msg,skip_openclaw_sync=True,chatbot_config_initialized=True)
-        self.assertEqual([call.args[3]['session_id'] for call in queued.call_args_list],['room1','room3'])
+        self.assertEqual([self.queued_change(call)['session_id'] for call in queued.call_args_list],['room1','room3'])
         chat.assert_not_called()
         # Even a lost queue receipt must not start a second, ordinary response.
         queued.side_effect = TimeoutError()
@@ -2604,7 +2634,7 @@ class Flow(unittest.TestCase):
             loops.sessions.material_ready('app','d','file_updated')
         self.assertEqual(failed.call_count, 2)
         queued.assert_called_once()
-        self.assertEqual(queued.call_args.args[3]['ready_seq'],'material:v2')
+        self.assertEqual(self.queued_change(queued.call_args)['ready_seq'],'material:v2')
 
     def test_member_rule_brief_creation_checks_source_room(self):
         self.collaboration('member:55',format='file',session_id='other',recipient_chatbot_id='other')
