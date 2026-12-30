@@ -363,6 +363,8 @@ def check(app, uid, sid):
             error = 'source_check_failed'
             if db.exists(prefix + ':sending'):
                 error = 'delivery_unknown'
+            elif source['kind'] == 'github' and str(exc) == 'github_rate_limited':
+                error = 'github_rate_limited'
             elif str(exc).startswith('archive_'):
                 error = 'archive_unavailable'
             source.update(status='failed', last_error=error)

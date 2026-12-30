@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 
 import lanying_seenical_materials as materials
 import lanying_writing_materials as exports
-from lanying_workspace_github import Repository, SyncError, blob_sha, decision, relative_path
+from lanying_workspace_github import GitHubRateLimited, Repository, SyncError, blob_sha, decision, relative_path
 
 from lanying_workspace_store import (load, update, public_view, params, partitions, partition_view,
                                      file_rows, connections, file_revision)
@@ -640,6 +640,8 @@ def _run(app_id, actor, workspace, repo=None):
                                detail.get('error_code') or 'material_update_failed' if result == 'failed' else '')
                     update(app_id, workspace, status='pending' if result != 'failed' else 'needs_attention')
                     return True
+        except GitHubRateLimited:
+            raise
         except (SyncError, materials.MaterialError) as exc:
             file_state(app_id, row, 'failed', str(exc))
             if unfinished:
@@ -683,6 +685,8 @@ def _run(app_id, actor, workspace, repo=None):
             content = repo.read(entry)
             transferred += len(content)
             doc_id = import_new(app_id, workspace, actor, session, local, content)
+        except GitHubRateLimited:
+            raise
         except (SyncError, materials.MaterialError) as exc:
             if len(warnings) < 20:
                 warnings.append({'path': local, 'reason': str(exc)})
@@ -755,6 +759,8 @@ def workspace_config(app_id, workspace, repo, tree, repair=False):
     entry = tree.get(path)
     try:
         config = json.loads(repo.read(entry)) if entry else {}
+    except GitHubRateLimited:
+        raise
     except (ValueError, TypeError):
         raise SyncError('workspace_metadata_changed') from None
     if not isinstance(config, dict):
@@ -829,6 +835,8 @@ def run_workspace(app_id, actor, workspace):
         partition = partition_view(workspace, binding)
         try:
             pending = _run(app_id, actor, partition, repo if catalog else None) or pending
+        except GitHubRateLimited:
+            raise
         except (SyncError, materials.MaterialError) as exc:
             # Without a valid scope/manifest do not activate unfinished inputs.
             # Already committed updates only finish their idempotent cleanup.

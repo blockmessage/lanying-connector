@@ -6,10 +6,19 @@ import re
 from urllib.parse import quote
 
 import requests
+import lanying_github_hosting as hosting
 
 
 class SyncError(ValueError):
     pass
+
+
+class GitHubRateLimited(SyncError):
+    """Keep the existing temporary failure contract for Console and scheduled LOOPs."""
+
+    def __init__(self, message='github_unavailable', *, retry_after=60):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 MAX_FILE_BYTES = 30 * 1024 * 1024
@@ -76,6 +85,9 @@ class Repository:
         try:
             with requests.request(method, self.base + path, headers=self.headers, json=body,
                                   timeout=(10, 90), allow_redirects=False, stream=True) as response:
+                if hosting.rate_limited('raw', response.status_code, response.headers,
+                                        lambda: next(response.iter_content(1024), b''), self.headers['Authorization']):
+                    raise GitHubRateLimited(retry_after=hosting.retry_delay(response.headers))
                 if response.status_code not in accepted:
                     code = ('github_access_denied' if response.status_code in (401, 403, 404)
                             else 'github_changed' if response.status_code in (409, 422)

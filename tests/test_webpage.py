@@ -39,6 +39,17 @@ class WebpageTests(unittest.TestCase):
         self.resolve = resolver.start()
         self.addCleanup(resolver.stop)
 
+    def test_public_github_subscription_reports_rate_limit_without_credentials(self):
+        pool = mock.Mock()
+        pool.urlopen.return_value = response(status=403, headers={'X-RateLimit-Remaining': '0'})
+        with mock.patch.object(webpage, '_pool', return_value=pool), \
+                mock.patch('lanying_background_usage.github_quota') as alert:
+            result = webpage.read_public('https://api.github.com/repos/org/name/releases',
+                                         'application/vnd.github+json', mock.Mock())
+        self.assertEqual(result['code'], 'github_rate_limited')
+        self.assertNotIn('Authorization', pool.urlopen.call_args.kwargs['headers'])
+        alert.assert_called_once_with('feed', mock.ANY, True, 'anonymous')
+
     def read(self, replies, url='https://example.com/'):
         pools = [mock.Mock() for _ in replies]
         for pool, reply in zip(pools, replies):

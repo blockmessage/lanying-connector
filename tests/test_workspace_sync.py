@@ -483,6 +483,12 @@ class WorkspaceTest(unittest.TestCase):
         with self.assertRaisesRegex(SyncError, 'not_configured'):
             sync.operation('foreign', {}, 'status', dict(workspace_id=WORKSPACE_ID))
 
+    def test_limited_config_read_does_not_report_metadata_corruption(self):
+        self.run_cycle()
+        with mock.patch.object(self.repo, 'read', side_effect=sync.GitHubRateLimited('github_unavailable')):
+            sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        self.assertEqual(sync.load('a', WORKSPACE_ID)['error_code'], 'github_unavailable')
+
     def test_failed_root_metadata_reports_safe_state(self):
         self.repo.files['workspace/seenical-workspace.json'] = b'not JSON'
         sync.run('a', {}, sync.time.time(), WORKSPACE_ID)

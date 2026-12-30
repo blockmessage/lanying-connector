@@ -1699,6 +1699,26 @@ class Flow(unittest.TestCase):
             loops.notify('app', loops.bound('app', plan), change)
             run.assert_called_once()
 
+    def test_github_feed_limit_preserves_next_check_and_unknown_delivery(self):
+        import socket
+        import lanying_intake_feeds as feeds
+        key = feeds.key('app', '11')
+        source = dict(kind='github', source_id='sub', enabled=True, next_check_at=1, poll_minutes=30,
+                      target='org/repo', events=['release'], _since={'release': 1}, merge_period='batch')
+        self.stub('lanying_webpage.socket.getaddrinfo', [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.215.14', 443))])
+        pool = self.stub('lanying_webpage._pool', MagicMock()).return_value
+        self.stub('lanying_background_usage.github_quota')
+        for status, expected in [(404, 'source_check_failed'), (429, 'github_rate_limited'), (429, 'delivery_unknown')]:
+            self.db.hset(key, 'sub', json.dumps(source))
+            if expected == 'delivery_unknown':
+                self.db.set(key + ':sub:sending', '1')
+            pool.urlopen.return_value = MagicMock(status=status, headers={})
+            feeds.check('app', '11', 'sub')
+            self.assertNotIn('Authorization', pool.urlopen.call_args.kwargs['headers'])
+            saved = json.loads(self.db.hget(key, 'sub'))
+            self.assertEqual(saved['last_error'], expected)
+            self.assertGreater(saved['next_check_at'], time.time())
+
     def test_feed_settings_and_delivery(self):
         import lanying_intake_feeds as feeds
         self.stub('lanying_feed_reader.canonical').side_effect = lambda url: url

@@ -971,6 +971,10 @@ class GrowAIPatchTest(unittest.TestCase):
             http.post.assert_called_once_with('https://api.github.com/repos/Org/Renamed/git/blobs',
                                               headers={'Authorization': 'Bearer fixture'},
                                               json={'content': 'Repository write check', 'encoding': 'utf-8'}, timeout=10, allow_redirects=False)
+            http.post.return_value.headers = {'X-RateLimit-Remaining': '0'}
+            with mock.patch('lanying_background_usage.github_quota'), self.assertRaisesRegex(ValueError, '请求已达限制'):
+                grow.verify_repository_token_write('Org/Renamed', 'fixture')
+            http.post.return_value.headers = {}
             http.post.return_value.status_code = 201
             fields = grow.writable_repository_fields('git@github.com:Org/Old.git', 'fixture')
             self.assertEqual('19', fields['github_repository_id'])

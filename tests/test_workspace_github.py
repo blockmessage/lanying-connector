@@ -6,6 +6,19 @@ from lanying_workspace_github import Repository, SyncError, relative_path, decis
 
 
 class GithubTest(unittest.TestCase):
+    def test_rate_limit_delay_uses_reset_only_for_exhausted_quota(self):
+        import lanying_github_hosting as github
+        with mock.patch.object(github, 'time') as clock:
+            clock.time.return_value = 1000.5
+            headers = {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '1300', 'Retry-After': '90'}
+            self.assertEqual(github.retry_delay(headers), 301)
+            headers['Retry-After'] = '400'
+            self.assertEqual(github.retry_delay(headers), 400)
+            headers['X-RateLimit-Remaining'] = '10'
+            headers['Retry-After'] = '75'
+            self.assertEqual(github.retry_delay(headers), 75)
+            self.assertEqual(github.retry_delay({'Retry-After': 'invalid'}), 60)
+
     def test_same_head_reuses_tree_but_branch_changes_reload_it(self):
         repo = Repository('owner/repo', 'main', 'secret')
         repo.reuse_snapshot = True
@@ -20,6 +33,24 @@ class GithubTest(unittest.TestCase):
             self.assertEqual(call.call_args.args[1], '/git/ref/heads/main')
             head, tree = repo.snapshot()
             self.assertEqual((head, list(tree)), ('b', ['new']))
+
+    def test_rate_limit_is_temporary_and_not_a_permission_error(self):
+        repo = Repository('owner/repo', 'main', 'secret')
+        for status, headers, body, expected in (
+                (403, {}, b'Forbidden', 'github_access_denied'),
+                (404, {'X-RateLimit-Remaining': '0'}, b'', 'github_access_denied'),
+                (403, {'X-RateLimit-Remaining': '0'}, b'', 'github_unavailable'),
+                (403, {'Retry-After': '60'}, b'', 'github_unavailable'),
+                (403, {}, b'{"message":"You have exceeded a secondary rate limit."}', 'github_unavailable'),
+                (429, {}, b'', 'github_unavailable')):
+            response = mock.MagicMock(status_code=status, headers=headers)
+            response.__enter__.return_value = response
+            response.iter_content.return_value = iter([body])
+            with self.subTest(status=status, headers=headers), \
+                    mock.patch('lanying_workspace_github.requests.request', return_value=response), \
+                    mock.patch('lanying_background_usage.github_quota'), \
+                    self.assertRaisesRegex(SyncError, '^' + expected + '$'):
+                repo.call('GET')
 
     def test_reject_urls_credentials_traversal(self):
         for value in ['https://evil.test/repo', '../repo', 'owner/repo/../../x', 'owner@host/repo']:

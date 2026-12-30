@@ -99,6 +99,21 @@ def notify(db, scope, text, level=0, *, pool=None, ttl=600):
     lanying_slack.submit_alert(text, channel, delivered, pool)
 
 
+@best_effort
+def github_quota(source, headers, limited, scope):
+    def number(name):
+        value = headers.get(name)
+        return value if isinstance(value, str) and re.fullmatch(r'[0-9]{1,12}', value) else '-'
+
+    remaining = number('X-RateLimit-Remaining')
+    urgent = limited or remaining == '0'
+    state = '已限流' if limited else '额度已耗尽' if urgent else '额度不足'
+    text = (f'GitHub API {state} source={source} credential={scope.partition(":")[0]} '
+            f'remaining={remaining}/{number("X-RateLimit-Limit")} '
+            f'reset_epoch={number("X-RateLimit-Reset")} retry_after_seconds={number("Retry-After")}')
+    notify(lanying_redis.get_redis_connection(), f'github:{source}:{scope}', text, int(urgent))
+
+
 def windows(scopes, amount, tokens, context, *, daily_app=None):
     """Current minute and previous nine. Buckets expire even for one-off tasks."""
     db = lanying_redis.get_redis_connection()

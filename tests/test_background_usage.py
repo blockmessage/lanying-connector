@@ -32,6 +32,41 @@ class BackgroundUsage(unittest.TestCase):
                           quota=10, total_tokens=3200,
                           extra_metadata={'background': {'kind': 'writing', 'task_id': '7', 'run_id': 'r'}})
 
+    def test_github_quota_threshold_deduplication_and_redaction(self):
+        import lanying_github_hosting as github
+        headers = {'X-RateLimit-Remaining': '501', 'X-RateLimit-Limit': '5000',
+                   'X-RateLimit-Reset': '12345', 'Authorization': 'secret'}
+        reply = Mock(status_code=200, headers=headers)
+        github.observe_site(reply)
+        self.redis.assert_not_called()
+        for remaining in ('500', '499', '0'):
+            headers['X-RateLimit-Remaining'] = remaining
+            github.observe_site(reply)
+        self.assertEqual(self.slack.call_count, 2)
+        self.assertIn('500/5000', self.slack.call_args_list[0].args[0])
+        self.assertIn('额度已耗尽', self.slack.call_args.args[0])
+        self.assertTrue(github.rate_limited('raw', 429, {'Retry-After': 'secret'}, None))
+        self.assertEqual(self.slack.call_count, 3)
+        self.assertNotIn('secret', str(self.slack.call_args_list))
+        self.redis.side_effect = RuntimeError('offline')
+        self.assertTrue(github.rate_limited('raw', 429, {}, None))
+        self.assertFalse(github.rate_limited('raw', 200, headers, None))
+
+    def test_github_alerts_do_not_suppress_other_credentials(self):
+        import lanying_github_hosting as github
+        reply = Mock(status_code=403, headers={'X-RateLimit-Remaining': '0'})
+        with patch.dict(os.environ, GITHUB_HOSTING_TOKEN='first-secret', SEENICAL_GITHUB_HOSTING_TOKEN='second-secret'):
+            for token in ('first-secret', 'second-secret', 'third-secret', 'fourth-secret'):
+                for scheme in ('token', 'Bearer'):
+                    reply.request.headers = {'Authorization': scheme + ' ' + token}
+                    self.assertTrue(github.observe_site(reply))
+        self.assertEqual(self.slack.call_count, 4)
+        messages = [call.args[0] for call in self.slack.call_args_list]
+        self.assertIn('credential=legacy', messages[0])
+        self.assertIn('credential=seenical', messages[1])
+        self.assertEqual(messages[2], messages[3])
+        self.assertNotIn('secret', str(messages) + str(self.db.keys()))
+
     def test_window_covers_clock_boundary_and_escalates_only_on_doubling(self):
         monitor.usage(self.entry)
         self.clock.time.return_value += 2

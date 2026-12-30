@@ -5911,6 +5911,7 @@ def github_repository_info(name, token):
     try:
         response = requests.get(f'https://api.github.com/repos/{name}',
                                 headers={'Authorization': f'Bearer {token}'}, timeout=10)
+        hosting.observe_site(response)
         if response.status_code == 404:
             return None
         response.raise_for_status()
@@ -5939,6 +5940,8 @@ def verify_repository_token_write(name, token):
     except requests.RequestException as error:
         logging.warning('GitHub write check failed for %s (%s)', name, type(error).__name__)
         raise ValueError('无法核实 GitHub Token 的写权限，请稍后重试。') from None
+    if hosting.observe_site(response):
+        raise ValueError('GitHub API 请求已达限制，请稍后重试。')
     if response.status_code == 201:
         return
     logging.warning('GitHub write check failed for %s (HTTP %s, request ID %s)',

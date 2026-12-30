@@ -465,6 +465,10 @@ def read_public(url, accept, parse, allowed=None, *, types=None):
                                            'Accept-Encoding': 'identity', 'User-Agent': 'Lanying-Webpage-Reader/1.0'},
                     redirect=False, retries=False, preload_content=False,
                     decode_content=False, assert_same_host=False)
+                if host == 'api.github.com' and accept == 'application/vnd.github+json':
+                    import lanying_github_hosting as hosting
+                    if hosting.rate_limited('feed', response.status, response.headers, lambda: response.read(1024)):
+                        raise WebpageError('github_rate_limited', 'GitHub API rate limit exceeded.')
                 if response.status in REDIRECT_STATUSES:
                     location = response.headers.get('Location')
                     if not location or redirect_count == MAX_REDIRECTS:
