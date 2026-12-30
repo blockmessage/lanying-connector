@@ -62,6 +62,24 @@ class BackgroundUsage(unittest.TestCase):
         self.assertIn('全平台后台用量', str(self.slack.call_args_list))
         self.assertNotIn('secret-name', str(self.slack.call_args_list))
 
+    def test_daily_usage_per_app_resets_at_beijing_midnight(self):
+        # Separate short windows. UTC 16:00 starts the next Beijing day.
+        self.clock.time.return_value = 57600 - 12 * 601
+        for _ in range(10):
+            monitor.usage(dict(self.entry, quota=20))
+            self.clock.time.return_value += 601
+        monitor.usage(dict(self.entry, app_id='other'))
+        self.slack.assert_not_called()
+        monitor.usage(dict(self.entry, quota=0.0005, model_type='embedding'))
+        self.assertIn('后台累计 200.0005 点', self.slack.call_args.args[0])
+        self.assertGreater(self.db.ttl(monitor.PREFIX + 'sent:daily:app:1970-01-01:0'), 86400)
+        self.clock.time.return_value += 601
+        monitor.usage(self.entry)
+        self.clock.time.return_value = 57600
+        monitor.usage(self.entry)
+        self.slack.assert_called_once()
+        self.assertEqual(float(self.db.get(monitor.PREFIX + 'daily:app:1970-01-02')), 10)
+
     def test_triggers_and_streaks_are_independent(self):
         for i in range(50):
             monitor.triggered('app', i, str(i))

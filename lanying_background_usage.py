@@ -6,6 +6,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 import lanying_redis
@@ -83,7 +84,7 @@ def trace(config, app, trace_id, *, save=False):
             config['_background_usage'] = json.loads(raw)
 
 
-def notify(db, scope, text, level=0, *, pool=None):
+def notify(db, scope, text, level=0, *, pool=None, ttl=600):
     channel = 'LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL'
     if not os.getenv(channel):
         channel = 'LANYING_CONNECTOR_SLACK_NOTIFY_URL'
@@ -93,15 +94,16 @@ def notify(db, scope, text, level=0, *, pool=None):
 
     @best_effort
     def delivered():
-        db.set(key, 1, ex=600)
+        db.set(key, 1, ex=ttl)
 
     lanying_slack.submit_alert(text, channel, delivered, pool)
 
 
-def windows(scopes, amount, tokens, context):
+def windows(scopes, amount, tokens, context, *, daily_app=None):
     """Current minute and previous nine. Buckets expire even for one-off tasks."""
     db = lanying_redis.get_redis_connection()
-    minute = int(time.time() // 60)
+    now = time.time()
+    minute = int(now // 60)
     fields = [('value', amount)]
     if tokens is not None:
         fields.append(('tokens', tokens))
@@ -113,8 +115,14 @@ def windows(scopes, amount, tokens, context):
                 pipe.incrbyfloat(keys[0], value)
                 pipe.expire(keys[0], 660)
                 pipe.mget(keys)
-        # Only sum the MGET replies, skipping the increment and TTL acknowledgements.
-        totals = iter(sum(float(v or 0) for v in values) for values in pipe.execute()[2::3])
+        if daily_app:
+            day = datetime.fromtimestamp(now, timezone(timedelta(hours=8))).date()
+            daily = f'daily:{daily_app}:{day}'
+            pipe.incrbyfloat(PREFIX + daily, amount)
+            pipe.expire(PREFIX + daily, 2 * 86400)
+        replies = pipe.execute()
+    # Only sum the MGET replies, skipping the increment and TTL acknowledgements.
+    totals = iter(sum(float(v or 0) for v in values) for values in replies[2::3])
     for scope, name, threshold in scopes:
         total = round(next(totals), 6)
         used = int(next(totals)) if tokens is not None else None
@@ -123,6 +131,11 @@ def windows(scopes, amount, tokens, context):
         detail = f'{total:.4f} 点，{used} Token' if used is not None else f'{int(total)} 次'
         notify(db, scope, f'【Seenical】{name} 近 10 分钟 {detail}，阈值 {threshold}。'
                           f'本次触发 {context}', int(math.log2(total / threshold)))
+    if daily_app:
+        total = round(replies[-2], 6)
+        if total > 200:
+            notify(db, daily, f'【Seenical】APP {daily_app} 北京时间 {day} 后台累计 {total} 点，'
+                              f'超过 200 点。本次触发 {context}', ttl=2 * 86400)
 
 
 @best_effort
@@ -139,7 +152,7 @@ def usage(entry):
     context = (f"APP {app}，LOOP {task}，运行 {label(info.get('run_id', ''))}，"
                f"{label(info['kind'])}/{label(info.get('trigger', ''))}/{label(info.get('source', ''))}，"
                f"模型 {model}")
-    windows(scopes, entry['quota'], entry['total_tokens'], context)
+    windows(scopes, entry['quota'], entry['total_tokens'], context, daily_app=app)
 
 
 @best_effort
