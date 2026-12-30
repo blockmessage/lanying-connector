@@ -2314,6 +2314,80 @@ class Flow(unittest.TestCase):
         self.assertTrue(self.db.hexists('gh:sending', 'a'))
         self.assertFalse(self.db.exists('gh:pending'))
 
+    def test_feed_im_throttle_rechecks_early_then_resumes_normal_polling(self):
+        import lanying_intake_feeds as feeds
+        key = feeds.key('app', '11')
+        source = dict(kind='rss', source_id='sub', target='https://news.example/feed', enabled=True,
+                      next_check_at=100, poll_minutes=30, _since={'rss': 1}, merge_period='batch')
+        self.db.hset(key, 'sub', json.dumps(source))
+        self.stub('lanying_feed_reader.rss', [('rss', dict(ref=r, text=r, published=99)) for r in 'abc'])
+        self.stub('lanying_intake_wechat.store', True)
+        self.stub('lanying_intake_feeds._wait_for_im_slot')
+        limited = feeds.im.IntakeRateLimited
+        self.im_forward.side_effect = ['1', limited(), limited(), '2', '3']
+        with patch.object(feeds, 'time') as clock:
+            clock.time.return_value = 100
+            feeds.check('app', '11', 'sub')
+            failed, = feeds.subscriptions('app', '11')
+            self.assertEqual(failed['next_check_at'], 160)
+            self.assertFalse(feeds.due(failed, 159))
+            self.assertFalse(self.db.exists(key + ':sub:sending'))
+            clock.time.return_value = 160
+            feeds.check('app', '11', 'sub')
+        recovered, = feeds.subscriptions('app', '11')
+        self.assertEqual((recovered['status'], recovered['next_check_at']), ('idle', 1960))
+        self.assertEqual([c.args[6] for c in self.im_forward.call_args_list], list('abbbc'))
+
+    def test_feed_persistent_im_throttle_only_rechecks_once_until_recovery(self):
+        import lanying_intake_feeds as feeds
+        key = feeds.key('app', '11')
+        source = dict(kind='github', source_id='sub', enabled=True, next_check_at=100, poll_minutes=1440,
+                      _since={'issue': 1}, merge_period='batch', status='idle')
+        self.db.hset(key, 'sub', json.dumps(source))
+        fetch = self.stub('lanying_feed_reader.github', [('issue', dict(ref='a', text='A', published=99))])
+        self.stub('lanying_intake_feeds._wait_for_im_slot')
+        self.stub('lanying_background_usage.outcome')
+        self.im_forward.side_effect = feeds.im.IntakeRateLimited()
+        with patch.object(feeds, 'time') as clock:
+            def check(now):
+                clock.time.return_value = now
+                feeds.check('app', '11', 'sub')
+                return json.loads(self.db.hget(key, 'sub'))['next_check_at']
+
+            day = 24 * 60 * 60
+            self.assertEqual(check(100), 160)
+            self.assertEqual(check(160), 160 + day)
+            self.assertEqual(check(220), 160 + day)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(self.im_forward.call_count, 4)
+            self.assertEqual(check(160 + day), 160 + 2 * day)
+            fetch.return_value = []
+            self.assertEqual(check(160 + 2 * day), 160 + 3 * day)
+            now = 160 + 3 * day
+            fetch.return_value = [('issue', dict(ref='b', text='B', published=now - 1))]
+            self.assertEqual(check(now), now + 60)
+
+    def test_feed_slot_timeout_rechecks_only_enabled_sources(self):
+        import lanying_intake_feeds as feeds
+        key = feeds.key('app', '11')
+        self.stub('lanying_feed_reader.github', [('issue', dict(ref='a', text='A', published=99))])
+        for enabled in (True, False):
+            source = dict(kind='github', source_id='sub', enabled=enabled, poll_minutes=30,
+                          next_check_at=100 if enabled else None, _since={'issue': 1}, merge_period='day')
+            if not enabled:
+                source['_manual'] = 'request'
+            self.db.hset(key, 'sub', json.dumps(source))
+            with patch.object(feeds, 'time') as clock, patch.object(self.db, 'set', return_value=False):
+                clock.time.return_value = 100
+                clock.monotonic.side_effect = [0, 3, 10]
+                feeds.check('app', '11', 'sub')
+                clock.sleep.assert_called_once()
+            saved = json.loads(self.db.hget(key, 'sub'))
+            self.assertEqual(saved['next_check_at'], 160 if enabled else None)
+            self.assertEqual(bool(feeds.due(saved, 160)), enabled)
+            self.im_forward.assert_not_called()
+            self.assertFalse(self.db.exists(key + ':sub:sending'))
+
     def test_feed_receipt_unknown_does_not_redeliver(self):
         import lanying_intake_feeds as feeds
         data = dict(op='create', kind='github', name='Code', target='Owner/Repo', enabled=False,

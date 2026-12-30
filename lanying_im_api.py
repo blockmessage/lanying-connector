@@ -751,7 +751,7 @@ class IntakeRejected(ValueError):
 
 
 class IntakeRateLimited(IntakeRejected):
-    """Ratel refused the request before accepting the message."""
+    """Local pacing or Ratel throttled the message before acceptance."""
 
 
 def send_intake_message(config, app, sender, target, kind, content_type, content, extra):

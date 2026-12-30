@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 import lanying_config
 import lanying_embedding as emb
 import lanying_feed_reader as reader
+import lanying_im_api as im
 import lanying_intake_library as intake
 import lanying_redis
 import lanying_background_usage as monitor
@@ -213,15 +214,15 @@ def save_page(app, uid, source, page):
 def _wait_for_im_slot(db, app):
     # Share 8 sends/s across feed workers, leaving headroom under the 10/s IM limit.
     key = f'seenical:feed-im:{app}'
-    deadline = time.monotonic() + 2
+    deadline = time.monotonic() + 10
     while not db.set(key, 1, nx=True, px=125):
-        if time.monotonic() >= deadline:
-            raise TimeoutError('feed_im_busy')
-        time.sleep(max(1, db.pttl(key)) / 1000)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise im.IntakeRateLimited('feed_im_busy')
+        time.sleep(min(remaining, max(1, db.pttl(key)) / 1000))
 
 
 def collect(app, uid, source, db, prefix, now):
-    import lanying_im_api as im
     from services.wechat_service import get_or_register_user
     sid, period = source['source_id'], source['merge_period']
     start, end = window(now, 'day') if period == 'day' else (now, now)
@@ -351,6 +352,7 @@ def check(app, uid, sid):
         source.pop('_checking_at', None)
         manual = source.get('_manual')
         fetch = manual or (source['enabled'] and source['next_check_at'] <= now)
+        retry_soon = False
         db.hset(name, sid, json.dumps(dict(source, status='syncing', _checking_at=now)))
         try:
             if source['kind'] == 'website':
@@ -375,6 +377,8 @@ def check(app, uid, sid):
             source.update(status='idle', last_error=None)
         except Exception as exc:
             logging.warning('Feed failed app=%s source=%s error=%s', app, sid, type(exc).__name__)
+            # Allow one early recheck per failure streak, then respect the configured poll interval.
+            retry_soon = isinstance(exc, im.IntakeRateLimited) and source.get('status') != 'failed'
             error = 'source_check_failed'
             if db.exists(prefix + ':sending'):
                 error = 'delivery_unknown'
@@ -388,5 +392,5 @@ def check(app, uid, sid):
         monitor.outcome(app, source['kind'], sid, source['status'] == 'idle')
         source.pop('_manual', None)
         if fetch and source['enabled']:
-            source['next_check_at'] = int(time.time()) + source['poll_minutes'] * 60
+            source['next_check_at'] = int(time.time()) + (60 if retry_soon else source['poll_minutes'] * 60)
         db.hset(name, sid, json.dumps(source))
