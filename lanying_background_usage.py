@@ -139,6 +139,13 @@ def windows(scopes, amount, tokens, context, *, daily_app=None):
 
 
 @best_effort
+def event_paused(app, task):
+    notify(lanying_redis.get_redis_connection(), f'paused:{app}:{task}',
+           f'【Seenical】APP {label(app)} LOOP {label(task)} 10 分钟内已触发 20 次，'
+           '已暂停事件触发。请检查来源后手动恢复。')
+
+
+@best_effort
 def usage(entry):
     info = entry['extra_metadata']['background']
     app = label(entry['app_id'])

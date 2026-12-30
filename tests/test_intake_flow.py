@@ -875,9 +875,12 @@ class Flow(unittest.TestCase):
         loops.dispatch('app')
         run_id = queued.call_args.args[1]
         self.assertEqual(grow.get_task_run('app', run_id)['error_code'], 'queue_unavailable')
+        rate = loops.event_rate_key('app', grow.get_task_run('app', run_id)['task_id'])
+        self.assertEqual(self.db.zcard(rate), 0)
         key = 'seenical:monitor:failed:app:notification:triage'
         self.assertEqual(self.db.get(key), b'1')
         loops.reconcile_delivery('app', 1, 'triage', verified_mid=123)
+        self.assertEqual(self.db.zcard(rate), 1)
         self.assertFalse(self.db.exists(key))
         self.assertEqual(queued.call_count, 2)
         self.assertEqual(queued.call_args.args[1], run_id)
@@ -1874,9 +1877,66 @@ class Flow(unittest.TestCase):
         submit(3, 'website', 'https://test.site.chatai101.com/a')
         submit(4, 'website', 'http://alias.example.com./b')
         run.assert_not_called()
+        self.assertEqual(self.db.zcard('seenical:event-rate:app:7'), 1)
         submit(5, 'website', 'https://other.example.com/kb.example.com')
         submit(6, 'rss', task=dict(plan, auto_deploy='off'))
         self.assertEqual(run.call_count, 2)
+
+    def test_writing_event_releases_only_confirmed_queue_failures(self):
+        self.prepare_writing_event('on')
+        plan = grow.get_task('app', '7')
+        doc = emb.get_embedding_doc_info_key('11', '11-1')
+        change = json.loads(self.db.hvals(lib.pending('app'))[0])
+        rate = loops.event_rate_key('app', '7')
+        self.stub('lanying_seenical_materials.release_owner')
+        queue = self.stub('lanying_tasks.grow_ai_run_task.apply_async')
+        queue.side_effect = TimeoutError()
+        with self.assertLogs(level='ERROR'):
+            for seq in range(2, 22):
+                self.db.hset(doc, 'ready_seq', seq)
+                with self.assertRaisesRegex(ValueError, 'writing_queue_failed'):
+                    loops.submit_writing('app', plan, 'writer', dict(change, ready_seq=seq))
+        self.assertEqual(self.db.zcard(rate), 1)  # Only the original successful event.
+        self.assertEqual(grow.get_task('app', '7')['schedule'], 'on')
+
+        def claimed(args, countdown):
+            self.assertTrue(grow.transition_run_dispatch(*args))
+            raise TimeoutError()
+
+        queue.side_effect = claimed
+        with self.assertLogs(level='ERROR'):
+            for _ in range(2):
+                loops.submit_writing('app', plan, 'writer', dict(change, ready_seq=21))
+        self.assertEqual(queue.call_count, 21)
+        self.assertEqual(self.db.zcard(rate), 2)
+
+    def test_writing_event_limit_and_sliding_window(self):
+        self.prepare_writing_event('off')
+        plan = grow.get_task('app', '7')
+        run = self.stub('lanying_grow_ai.run_task', dict(result='ok', data=dict(task_run_id='r')))
+        with patch.object(loops, 'verify_writing'), patch.object(loops, 'time') as clock:
+            clock.time.return_value = time.time()
+            for seq in range(2, 21):
+                loops.submit_writing('app', plan, 'writer', dict(ready_seq=seq))
+            clock.time.return_value += 599
+            loops.submit_writing('app', plan, 'writer', dict(ready_seq=20))
+            self.assertEqual(run.call_count, 19)
+            self.assertEqual(grow.get_task('app', '7')['schedule'], 'on')
+            clock.time.return_value += 1
+            loops.submit_writing('app', plan, 'writer', dict(ready_seq=21))
+            clock.time.return_value += 1
+            for seq in range(22, 42):
+                loops.submit_writing('app', plan, 'writer', dict(ready_seq=seq))
+            self.assertEqual(run.call_count, 39)
+            paused = grow.get_task('app', '7')
+            self.assertEqual((paused['schedule'], paused['schedule_message']), ('off', 'event_rate_limit'))
+            # One accepted event expires, leaving one slot regardless of the rejected event.
+            clock.time.return_value += 599
+            grow.set_task_schedule('app', '7', 'on', adopt_seenical=True, expected_revision=paused['revision'])
+            resumed = grow.get_task('app', '7')
+            self.assertEqual(resumed['schedule'], 'on')
+            loops.submit_writing('app', resumed, 'writer', dict(ready_seq=42))
+            self.assertEqual(run.call_count, 40)
 
     def test_writing_event_auto_publish_rechecks_access(self):
         run_id = self.prepare_writing_event('on')
@@ -2531,6 +2591,23 @@ class Flow(unittest.TestCase):
         loops.execute(*queued.call_args.args)
         model.assert_called_once()
 
+    def test_agent_event_pause_excludes_duplicates_and_manual_runs(self):
+        queued, _, _ = self.collaboration('current')
+        with patch.object(loops.monitor, 'event_paused') as paused:
+            for mid in [111] + list(range(111, 132)):
+                self.assertTrue(loops.sessions.on_message(dict(self.msg, msgId=mid)))
+            paused.assert_called_once_with('app', self.tid)
+        self.assertEqual(queued.call_count, 20)
+        plan = grow.get_task('app', self.tid)
+        self.assertEqual((plan['schedule'], plan['schedule_message']), ('off', 'event_rate_limit'))
+        loops.enqueue('app', plan, 'manual', 'manual')
+        self.assertEqual(queued.call_count, 21)
+        loops.api('schedule', 'app', dict(task_id=self.tid, schedule='on', expected_revision=plan['revision']))
+        resumed = grow.get_task('app', self.tid)
+        self.assertEqual((resumed['schedule'], resumed['schedule_message']), ('on', 'manual'))
+        self.assertFalse(loops.sessions.on_message(dict(self.msg, msgId=132, metaTimestamp='1000', timestamp='1000')))
+        self.assertEqual(queued.call_count, 21)
+
     def test_message_queue_lost_ack_after_worker_claim_is_not_a_failure(self):
         queued, _, model = self.collaboration('current')
         key = 'seenical:monitor:failed:app:message:' + str(self.tid)
@@ -2548,6 +2625,7 @@ class Flow(unittest.TestCase):
             self.assertEqual(counted.call_count, 3)
         self.assertEqual(queued.call_count, 3)
         self.assertEqual(model.call_count, 3)
+        self.assertEqual(self.db.zcard(loops.event_rate_key('app', self.tid)), 3)
         for call in queued.call_args_list:
             self.assertEqual(grow.get_task_run('app', call.args[1])['status'], 'finish')
 
