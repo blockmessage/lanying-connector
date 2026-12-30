@@ -233,6 +233,8 @@ def collect(app, uid, source, db, prefix, now):
         receiver = info['collection_im_user_id']
         extra = {'ext': dict(source_id=sid, ref=ref, batch=batch)}
         pending = dict(text=item['text'], start=start, end=end, period=period, batch=batch, receiver=receiver)
+        if kind == 'rss' and item.get('feed_host'):
+            pending['feed_host'] = item['feed_host']
         if not intake.collecting(info):
             pending['skip_archive'] = True
         # Keep an uncertain receipt separate. Never resend or archive it without a verified IM ID.
@@ -304,6 +306,9 @@ def archive(app, uid, source, db, prefix, now, manual):
         name = source['source_id'] + '-' + reader.digest(','.join(refs))[:24] + '.md'
         summary = dict(source_id=source['source_id'], channel=source['kind'], merge_period=item['period'],
                        window_start=item['start'], window_end=item['end'], conversation_id=item['receiver'])
+        if source['kind'] == 'rss':
+            # A daily digest can span multiple redirects or pages.
+            summary['feed_hosts'] = sorted({row['feed_host'] for row in items.values() if row.get('feed_host')})
         body = '\n\n---\n\n'.join(items[k]['text'] for k in refs)
         store(app, uid, name, body.encode(), None, manual, summary=summary)
         db.hdel(pending, *refs)

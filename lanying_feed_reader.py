@@ -67,6 +67,8 @@ def xml_page(body, mime, url, deadline, include_summary=True):
     rows = root.findall('.//{*}item') + root.findall('{*}entry')
     if len(rows) > 500:
         raise ValueError('feed_too_large')
+    # read_public passes the final URL of each page, including redirects.
+    feed_host = urlsplit(url).hostname
     items = []
     for row in rows:
         def field(name):
@@ -75,9 +77,11 @@ def xml_page(body, mime, url, deadline, include_summary=True):
                      if n.get('rel', 'alternate') == 'alternate'), '')
         link = urljoin(url, link).split('#')[0] if link else ''
         summary = (field('summary') or field('description')) if include_summary else ''
-        items.append(entry(field('id') or field('guid'), field('title'), link,
-                           BeautifulSoup(summary, 'html.parser').get_text(' ', strip=True),
-                           field('published') or field('pubDate') or field('date') or field('updated')))
+        item = entry(field('id') or field('guid'), field('title'), link,
+                     BeautifulSoup(summary, 'html.parser').get_text(' ', strip=True),
+                     field('published') or field('pubDate') or field('date') or field('updated'))
+        item['feed_host'] = feed_host
+        items.append(item)
     return items, more
 
 

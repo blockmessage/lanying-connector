@@ -5,6 +5,7 @@ import logging
 import time
 import uuid
 from contextlib import contextmanager, nullcontext
+from urllib.parse import urlsplit
 
 from sqlalchemy import text
 import lanying_agent_tools_storage as storage
@@ -165,6 +166,42 @@ def writing_key(app, tid):
     return f'seenical:writing:{app}:{tid}'
 
 
+def publication_source(app, plan, change, doc):
+    """Only compare verified feed metadata, never URLs mentioned in the article."""
+    if change.get('origin') or plan.get('auto_deploy') != 'on':
+        return False
+    summary = json.loads(doc.get('source_summary') or '{}')
+    channel = summary.get('channel')
+
+    def host(value):
+        try:
+            return (urlsplit(value or '').hostname or '').rstrip('.')
+        except ValueError:
+            return ''
+
+    if channel == 'rss':
+        origins = set(summary.get('feed_hosts', []))
+        if not origins:  # Older archives only recorded the subscription ID.
+            from lanying_intake_feeds import key
+            db = lanying_redis.get_redis_stack_connection()
+            source = db.hget(key(app, change['embedding_uuid']), summary['source_id'])
+            if source:
+                origins.add(host(json.loads(source)['target']))
+    elif channel == 'website' or doc.get('type') == 'site':
+        origins = {host(summary.get('url') or doc.get('source'))}
+    else:
+        return False
+    origins.discard('')
+    if not origins:
+        return False
+    for site in grow.get_task_site_list(plan):
+        urls = [site.get('site_url'), site.get('custom_site_url'), site.get('canonical_link')]
+        urls.extend(grow.ready_custom_domain_urls(site, include_offline=True))
+        if any(host(target) in origins for target in urls):
+            return True
+    return False
+
+
 def submit_writing(app, plan, sid, change):
     db = lanying_redis.get_redis_connection()
     tid = plan['task_id']
@@ -175,7 +212,9 @@ def submit_writing(app, plan, sid, change):
     if grow.is_deduct_failed(app) or grow.loop_violation(app, plan, tid):
         raise ValueError('loop_unavailable')
     change = dict(change, plan_revision=plan['revision'], session_id=sid)
-    verify_writing(app, plan, change)
+    doc = verify_writing(app, plan, change)
+    if publication_source(app, plan, change, doc):
+        return
     if not db.hsetnx(key, field, 'sending'):
         return
     result = grow.run_task(app, tid, adopt_seenical=True, scheduled=True,

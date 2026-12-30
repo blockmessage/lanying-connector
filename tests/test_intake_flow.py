@@ -1824,6 +1824,60 @@ class Flow(unittest.TestCase):
         self.stub('lanying_grow_ai.find_title').side_effect = AssertionError
         return run_id
 
+    def test_redirected_rss_records_final_hosts_before_auto_writing(self):
+        import lanying_intake_feeds as feeds
+        now = 2000000000
+        source = dict(source_id='feed-a', kind='rss', target='https://old.example.com/rss.xml',
+                      merge_period='day', include_summary=False, _since={'rss': now}, _baseline=True)
+        prefix = feeds.key('app', '11') + ':feed-a'
+        store = self.stub('lanying_intake_wechat.store')
+        self.stub('lanying_webpage.socket.getaddrinfo', [(0, 0, 0, '', ('8.8.8.8', 443))])
+        pool = self.stub('lanying_webpage._pool', MagicMock()).return_value
+        for host in ('kb.example.com', 'other.example.com'):
+            xml = f'<rss><channel><item><guid>{host}</guid><title>News</title></item></channel></rss>'
+            page = MagicMock(status=200, headers={})
+            page.read.side_effect = [xml.encode(), b'']
+            pool.urlopen.side_effect = [
+                MagicMock(status=301, headers={'Location': f'https://{host}/rss.xml?private=1'}), page]
+            feeds.collect('app', '11', source, self.db, prefix, now)
+        feeds.archive('app', '11', source, self.db, prefix, feeds.window(now, 'day')[1], None)
+        store.assert_called_once()
+        summary = store.call_args.kwargs['summary']
+        self.assertEqual(summary['feed_hosts'], ['kb.example.com', 'other.example.com'])
+        self.assertNotIn('private', json.dumps(summary))
+        doc = dict(source_summary=json.dumps(summary))
+        site = self.stub('lanying_grow_ai.get_task_site_list', [dict(site_url='https://kb.example.com/')])
+        self.assertTrue(loops.publication_source('app', dict(auto_deploy='on'), {}, doc))
+        self.assertFalse(loops.publication_source('app', dict(auto_deploy='off'), {}, doc))
+        site.return_value = [dict(site_url='https://unrelated.example.com/')]
+        self.assertFalse(loops.publication_source('app', dict(auto_deploy='on'), {}, doc))
+
+    def test_auto_writing_skips_own_feed_and_site_before_queue(self):
+        import lanying_intake_feeds as feeds
+        self.prepare_writing_event('on')
+        plan = dict(grow.get_task('app', '7'), app_id='app')
+        session = loops.bound('app', plan)
+        change = json.loads(self.db.hvals(lib.pending('app'))[0])
+        doc = emb.get_embedding_doc_info_key('11', '11-1')
+        site = dict(site_url='https://test.site.chatai101.com/', canonical_link='https://kb.example.com/')
+        self.stub('lanying_grow_ai.get_site', site)
+        self.stub('lanying_grow_ai.ready_custom_domain_urls', ['https://alias.example.com/'])
+        run = self.stub('lanying_grow_ai.run_task', dict(result='ok', data=dict(task_run_id='new')))
+        self.db.hset(feeds.key('app', '11'), 'feed-a', json.dumps(dict(target='https://KB.example.com/rss.xml')))
+
+        def submit(seq, channel, url='', task=plan):
+            self.db.hset(doc, mapping=dict(ready_seq=seq, source_summary=json.dumps(
+                dict(channel=channel, source_id='feed-a', url=url))))
+            loops.submit_writing('app', task, session['seenical_session_id'], dict(change, ready_seq=seq))
+
+        submit(2, 'rss')
+        submit(3, 'website', 'https://test.site.chatai101.com/a')
+        submit(4, 'website', 'http://alias.example.com./b')
+        run.assert_not_called()
+        submit(5, 'website', 'https://other.example.com/kb.example.com')
+        submit(6, 'rss', task=dict(plan, auto_deploy='off'))
+        self.assertEqual(run.call_count, 2)
+
     def test_writing_event_auto_publish_rechecks_access(self):
         run_id = self.prepare_writing_event('on')
         article = self.stub('lanying_grow_ai.do_run_task_article', dict(result='ok', article_info={'title': 'article'}))
