@@ -831,8 +831,10 @@ def run_workspace(app_id, actor, workspace):
     if not isinstance(current_index, dict) or any(allowed_index.get(k) != v for k, v in current_index.items()):
         raise SyncError('workspace_metadata_changed')
     workflow_warnings = []
-    region = lanying_seenical_region.policy(app_id).get('workspace_region')
-    head, tree = ensure_workflow(repo, workspace, head, tree, region, workflow_warnings)
+    policy = lanying_seenical_region.policy(app_id)
+    head, tree = ensure_workflow(repo, workspace, head, tree, policy.get('workspace_region'), workflow_warnings)
+    if not policy:
+        workflow_warnings = ['workspace_region_unavailable']
     pending, errors = False, []
     retained = False
     if catalog:
@@ -884,9 +886,15 @@ def run_workspace(app_id, actor, workspace):
         raw.sync_pools(app_id, repo)
     if retained or (catalog and catalog.get('conflicts')):
         errors.append('readonly_changed')
-    errors.extend(workflow_warnings)
     states = [p['status'] for p in partitions(app_id, workspace) if p['active'] and not p['paused']]
-    status = 'needs_attention' if errors or any(v != 'synced' for v in states) else 'synced'
+    materials_ok = not errors and all(v == 'synced' for v in states)
+    errors.extend(workflow_warnings)
+    status = 'synced' if materials_ok and not workflow_warnings else 'needs_attention'
+    # Retry a transient lookup once via the existing scheduler after exporting materials.
+    # A confirmed missing region needs owner input, not another scan.
+    retrying = workspace['status'] == 'pending' and workspace['error_code'] == 'workspace_region_unavailable'
+    if not policy and materials_ok and not pending and not retrying:
+        status, pending = 'pending', True
     update(app_id, workspace, config_sha=blob_sha(content), status=status,
            error_code=errors[0] if errors else '')
     with materials._engine().begin() as conn:

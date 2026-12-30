@@ -1053,11 +1053,49 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIn(b'https://butler.seenical.cn/', content)
 
     def test_missing_region_does_not_block_materials_or_guess_notification_host(self):
-        self.policy.return_value = {}
-        self.run_cycle()
+        self.policy.return_value = {'workspace_region': None, 'allow_mainland': False}
+        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(self.repo.files[self.remote_path(('conversation', 'd'))], b'original')
         self.assertFalse(any(p.startswith('.github/workflows/') for p in self.repo.files))
-        self.assertEqual('workspace_region_required', sync.load('a', WORKSPACE_ID)['error_code'])
+        row = sync.load('a', WORKSPACE_ID)
+        self.assertEqual('workspace_region_required', row['error_code'])
+        self.assertEqual(row['requested_generation'], row['completed_generation'])
+
+    def test_policy_outage_keeps_materials_and_retries_managed_workflow_with_latest_region(self):
+        with self.engine.begin() as conn:
+            conn.execute(text("UPDATE seenical_workspace SET repository_type='managed'"))
+        path = '.github/workflows/seenical-materials-' + WORKSPACE_ID + '.yml'
+        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        self.assertIn(b'butler.seenical.ai/', self.repo.files[path])
+        sync.request_check('a')
+        self.policy.return_value = {}
+        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        row = sync.load('a', WORKSPACE_ID)
+        self.assertEqual('workspace_region_unavailable', row['error_code'])
+        self.assertGreater(row['requested_generation'], row['completed_generation'])
+        with self.engine.begin() as conn:
+            conn.execute(text('UPDATE seenical_workspace SET next_check_at=CURRENT_TIMESTAMP'))
+        with mock.patch.object(sync.materials.storage, 'is_enabled', return_value=True):
+            self.assertEqual(sync.scheduled_candidates()['list'], [{'app_id': 'a', 'workspace_id': WORKSPACE_ID}])
+        self.assertIn(b'butler.seenical.ai/', self.repo.files[path])
+        self.policy.return_value = {'workspace_region': 'CN', 'allow_mainland': False}
+        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        self.assertIn(b'butler.seenical.cn/', self.repo.files[path])
+        row = sync.load('a', WORKSPACE_ID)
+        self.assertEqual('synced', row['status'])
+        self.assertEqual(row['requested_generation'], row['completed_generation'])
+
+    def test_persistent_outage_does_not_rescan_forever_or_guess_region(self):
+        self.policy.return_value = {}
+        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        self.assertEqual(self.repo.files[self.remote_path(('conversation', 'd'))], b'original')
+        self.assertEqual('pending', sync.load('a', WORKSPACE_ID)['status'])
+        sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        row = sync.load('a', WORKSPACE_ID)
+        self.assertEqual('needs_attention', row['status'])
+        self.assertEqual('workspace_region_unavailable', row['error_code'])
+        self.assertEqual(row['requested_generation'], row['completed_generation'])
+        self.assertFalse(any(p.startswith('.github/workflows/') for p in self.repo.files))
 
     def test_queued_sync_cannot_undo_region_switch(self):
         generation = sync.load('a', WORKSPACE_ID)['requested_generation']
