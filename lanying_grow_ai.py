@@ -225,7 +225,8 @@ def handle_schedule(schedule_info, retry_revision=None):
                 if message == TITLE_POOL_BUSY and retry_revision is None:
                     from lanying_tasks import retry_title_schedule
                     try:
-                        retry_title_schedule.apply_async(args=[schedule_info, task_info['revision']], countdown=60)
+                        retry_title_schedule.apply_async(args=[schedule_info, task_info['revision']],
+                                                         countdown=result.get('retry_after', 60))
                         return
                     except Exception:
                         logging.warning('Title retry unavailable app=%s task=%s', app_id, task_id)
@@ -1780,7 +1781,14 @@ def run_task(app_id, task_id, countdown=0, *, adopt_seenical=False, expected_run
         return {'result': 'error', 'message': 'This LOOP requires a knowledge notification.'}
     if not writing_change and task_info.get('git_pool'):
         from lanying_product_raw import current_pool
-        synced = current_pool(app_id, task_info, running=True)
+        from lanying_workspace_github import GitHubRateLimited
+        try:
+            synced = current_pool(app_id, task_info, running=True)
+        except GitHubRateLimited as error:
+            result = {'result': 'error', 'message': TITLE_POOL_BUSY}
+            if scheduled:
+                result['retry_after'] = error.retry_after
+            return result
         if not synced:
             return {'result': 'error', 'message': TITLE_POOL_BUSY if synced is None else TITLE_POOL_CONFLICT}
         task_info = get_task(app_id, task_id)
@@ -2981,6 +2989,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         }
         # 获取基础分支的最后一次提交SHA
         response = requests.get(f"{github_api_url}/git/refs/heads/{base_branch}", headers=headers)
+        hosting.observe_site(response, publishing=True)
         if response.status_code != 200:
             logging.info(f"failed to get current sha: {github_api_url}, code: {response.status_code}, text: {response.text}")
             try:
@@ -2994,7 +3003,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         commit_sha = base_head
         language = ''
         reserved_directories = ()
-        repository = site_languages.Repository(github_api_url, headers)
+        repository = site_languages.Repository(github_api_url, headers, publishing=True)
         layout, layout_path, manifest = None, '', None
         if managed_site:
             try:
@@ -3067,6 +3076,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
         summary_url = f"https://api.github.com/repos/{github_owner}/{github_repo}/contents/{summary_file}?ref={commit_sha}"
         # 发送 GET 请求获取文件内容
         response = requests.get(summary_url, headers=headers)
+        hosting.observe_site(response, publishing=True)
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github SUMMARY.md not found'}
@@ -3081,6 +3091,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             return {'result': 'error', 'message': 'Could not read and verify SUMMARY.md. Retry publication.'}
         # 获取基础分支的树对象SHA
         response = requests.get(f"{github_api_url}/git/trees/{commit_sha}", headers=headers)
+        hosting.observe_site(response, publishing=True)
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github get sha failed'}
@@ -3119,6 +3130,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                         "encoding": "base64"
                     }
                     response = requests.post(f"{github_api_url}/git/blobs", headers=headers, json=blob_data)
+                    hosting.observe_site(response, publishing=True)
                     if response.status_code != 201:
                         logging.info(f"github response | {response.content}")
                         return {'result': 'error', 'message': 'github fail to add blobs'}
@@ -3179,6 +3191,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             "encoding": "base64"
         }
         response = requests.post(f"{github_api_url}/git/blobs", headers=headers, json=blob_data)
+        hosting.observe_site(response, publishing=True)
         if response.status_code != 201:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github fail to add summary blobs'}
@@ -3212,6 +3225,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             "tree": tree
         }
         response = requests.post(f"{github_api_url}/git/trees", headers=headers, json=data)
+        hosting.observe_site(response, publishing=True)
         if response.status_code != 201:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github fail to create new tree object'}
@@ -3224,6 +3238,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             "tree": new_tree_sha
         }
         response = requests.post(f"{github_api_url}/git/commits", headers=headers, json=data)
+        hosting.observe_site(response, publishing=True)
         if response.status_code != 201:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github fail to create commit'}
@@ -3258,11 +3273,13 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
                 "sha": commit_sha
             }
             response = requests.post(f"{github_api_url}/git/refs", headers=headers, json=branch_data)
+            hosting.observe_site(response, publishing=True)
             if response.status_code != 201:
                 logging.info(f"github response | {response.content}")
                 return {'result': 'error', 'message': 'github create branch failed'}
         redis.set(f'lanying_connector:grow_ai:commit_task:{app_id}:{new_commit_sha}', task_id)
         response = requests.patch(f"{github_api_url}/git/refs/heads/{new_branch}", headers=headers, json=data)
+        hosting.observe_site(response, publishing=True)
         if response.status_code != 200:
             logging.info(f"github response | {response.content}")
             return {'result': 'error', 'message': 'github fail to move commit'}
@@ -3282,6 +3299,7 @@ def do_deploy_task_run_internal(app_id, task_run_id, has_retry_times, preview_br
             }
             conversation_deletion.check_run(app_id, task_run_id)
             response = requests.post(f"{github_api_url}/pulls", headers=headers, json=pr_data)
+            hosting.observe_site(response, publishing=True)
             if response.status_code != 201:
                 logging.info(f"github response | {response.content}")
                 return {'result': 'error', 'message': 'github fail to commit PR'}
@@ -3553,8 +3571,11 @@ def do_preview_task(app_id, preview_id):
         return {'result': 'ok', 'data': {'cancelled': True}}
     if preview is None or preview.get('status') != 'building':
         return {'result': 'error', 'message': 'preview cannot build'}
-    result = do_deploy_task_run_internal(app_id, preview['task_run_id'], False, preview['branch_name'],
-                                         adopt_seenical=preview.get('adopt_seenical') == 'on')
+    try:
+        result = do_deploy_task_run_internal(app_id, preview['task_run_id'], False, preview['branch_name'],
+                                             adopt_seenical=preview.get('adopt_seenical') == 'on')
+    except hosting.PublicationRateLimited as error:
+        result = {'result': 'error', 'message': str(error)}
     if result['result'] == 'error':
         site_id = preview['site_id']
         redis = lanying_redis.get_redis_connection()

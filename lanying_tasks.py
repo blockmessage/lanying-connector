@@ -12,6 +12,7 @@ import lanying_config
 import time
 import lanying_redis
 import lanying_background_usage as monitor
+import lanying_github_hosting as hosting
 from celery import Celery
 from celery.signals import worker_process_init, heartbeat_sent
 import logging
@@ -904,7 +905,8 @@ def grow_ai_deply_task_run(self, app_id, task_run_id, adopt_seenical=False, auto
                                            auto_upgrade_site_id=auto_upgrade_site_id,
                                            replace_previews=replace_previews, is_retry=self.request.retries > 0)
     except Exception as e:
-        raise self.retry(exc=e, countdown=10)
+        delay = e.retry_after if isinstance(e, hosting.PublicationRateLimited) else 10
+        raise self.retry(exc=e, countdown=delay)
 
 @slow_queue.task
 def verify_notified_site_deployments():

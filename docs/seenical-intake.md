@@ -72,6 +72,7 @@ cd /app && python -c "import lanying_config as c; c.init(); c.etcd.put(c.prefix+
 
 - 更新 Connector、embedding、普通和慢队列 Worker、Beat。无需 SQL。Connector 和 Worker 都要能使用现有 Slack 通道。优先读取 `LANYING_CONNECTOR_SLACK_GRAFANA_NOTIFY_URL`，未配置时使用 `LANYING_CONNECTOR_SLACK_NOTIFY_URL`。两个地址都没配置时不会发送通知。
 - GitHub 告警读取现有请求的响应头。来源包括资料仓库 `raw`、匿名订阅 `feed`、站点仓库检查和文章发布主流程 `site`。剩余额度降至 10% 时预警，耗尽或被限流时升级告警。按来源、凭据和告警级别分别去重，Slack 确认送达后 10 分钟内不重复提醒。消息只标明凭据类型（`legacy`、`seenical`、`custom` 或 `anonymous`），不含仓库地址、响应正文、令牌或摘要。
+- 文章发布和定时 LOOP 读取 raw 标题池遇到限流时，沿用原有重试次数。按 GitHub 要求的等待时间重试，额度耗尽时同时等待重置，两者都不可用时等 60 秒。预览失败后需手动重试，公开订阅保留原检查周期。
 - 收到限流告警时，按 `retry_after_seconds` 等待，额度耗尽时还应等到 `reset_epoch` 指定的 Unix 时间再手动重试。`-` 表示 GitHub 未提供有效数值。raw 限流沿用临时不可用提示，无需重新授权。公开订阅仍使用出口 IP 的匿名额度，可降低检查频率。
 - 在 `message_quota_usage_log.extra_metadata` 查 `$.background`。其中 `kind` 区分 writing、agent、checklist、index，另按可用信息记录 `task_id`、`run_id`、`trigger` 和 `source`。向量建库包括人工上传后在后台处理的文件。普通聊天不加此标记。沿用原流水的模型、Token 和点数，平台与自有密钥可按 `api_key_type` 区分。没有进入 Connector 计费的外部调用不在此统计内。
 - 用量按当前自然分钟及前九分钟汇总。全平台后台超过 200 点、单 APP 超过 50 点、单 LOOP 超过 20 点、单 APP 后台 Embedding 超过 30 点、单 APP 自动触发超过 50 次时告警。手动运行也计用量。自动触发只计首次成功投递的批次，续写和清单后续项不重复计触发。告警中列出触发阈值的那次调用，排查主要消耗方需按时间范围汇总流水。

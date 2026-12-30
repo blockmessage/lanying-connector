@@ -9,7 +9,7 @@ import time
 from sqlalchemy import text
 import lanying_intake_library as intake
 import lanying_workspace_sync as sync
-from lanying_workspace_github import SyncError, blob_sha
+from lanying_workspace_github import GitHubRateLimited, SyncError, blob_sha
 from lanying_wechat_archive import BEIJING
 
 GRANT = '{"product":true}'
@@ -565,6 +565,8 @@ def current_pool(app, plan, editing=False, *, running=False):
         import logging
         logging.warning('Title synchronization failed app=%s task=%s error=%s',
                         app, plan['task_id'], type(error).__name__)
+        if running and isinstance(error, GitHubRateLimited):
+            raise
         if running and str(error) in ('workspace_busy', 'github_unavailable', 'github_changed', 'reload_task'):
             return None
         return False

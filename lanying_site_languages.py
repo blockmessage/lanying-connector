@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urlsplit
 
 import requests
+import lanying_github_hosting as hosting
 
 LEGACY_SUMMARY_FORMATTER = 'ae98b52eabcc62fd53b98d47285fdd648479148d43b54d3788a00e7d242f424a'
 REPOSITORY_VERSION = 1
@@ -807,14 +808,16 @@ def scoped_directory(base, directory, *, reserved=()):
 
 
 class Repository:
-    def __init__(self, api, headers):
+    def __init__(self, api, headers, *, publishing=False):
         self.api = api
         self.headers = headers
+        self.publishing = publishing
 
     def request(self, method, path, *, missing_ok=False, wait_for_ref=False, **kwargs):
         attempts = 4 if wait_for_ref and method == 'GET' and path.startswith('git/ref/heads/') else 1
         for attempt in range(attempts):
             response = requests.request(method, f'{self.api}/{path}', headers=self.headers, timeout=25, **kwargs)
+            hosting.observe_site(response, publishing=self.publishing)
             if response.status_code not in (404, 409) or attempt + 1 == attempts:
                 break
             time.sleep(attempt + 1)

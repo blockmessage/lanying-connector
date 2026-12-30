@@ -1457,6 +1457,47 @@ class Flow(unittest.TestCase):
         run = grow.get_task_run('app', result['data']['task_run_id'])
         self.assertEqual(run['auto_publish_site_ids'], ['64'])
 
+    def test_rate_limited_publication_waits_without_changing_normal_retries(self):
+        from lanying_tasks import grow_ai_deply_task_run as task
+        self.stub('lanying_grow_ai.get_task_run', dict(task_id='7'))
+        self.stub('lanying_background_usage.github_quota')
+        retry = self.stub('lanying_tasks.grow_ai_deply_task_run.retry')
+        retry.side_effect = RuntimeError('queued')
+        response = MagicMock(status_code=429, headers={'Retry-After': '345'})
+        deploy = self.stub('lanying_grow_ai.do_deploy_task_run_internal')
+        deploy.side_effect = lambda *a, **kw: grow.hosting.observe_site(response, publishing=True)
+        with self.assertRaisesRegex(RuntimeError, 'queued'):
+            task.run('app', 'run')
+        self.assertEqual(retry.call_args.kwargs['countdown'], 345)
+        key = grow.get_task_run_key('app', 'run')
+        self.assertEqual(self.db.hmget(key, 'deploy_status', 'deploy_fail_times'), [b'retry', b'1'])
+        self.assertIn(b'GitHub API rate limit', self.db.hget(key, 'deploy_error_message'))
+        deploy.side_effect = RuntimeError('unrelated')
+        with self.assertRaisesRegex(RuntimeError, 'queued'):
+            task.run('app', 'run')
+        self.assertEqual(retry.call_args.kwargs['countdown'], 10)
+        deploy.side_effect = None
+        deploy.return_value = {'result': 'ok'}
+        task.run('app', 'run')
+        self.assertEqual(self.db.hmget(key, 'deploy_status', 'deploy_error_message'), [b'success', b''])
+
+    def test_rate_limited_title_schedule_delays_existing_retry_only(self):
+        from lanying_workspace_github import Repository
+        self.db.hset(grow.get_task_key('app', '7'), mapping={'schedule': 'on', 'git_pool': '{}'})
+        schedule = dict(module='lanying_grow_ai', args=dict(app_id='app', task_id='7'))
+        self.stub('lanying_product_raw.product', dict(workspace_id='w', repository_id='r', scopes_json=raw.GRANT, paused=0))
+        self.stub('lanying_workspace_sync.repository', Repository('owner/repo', 'main', 'stub'))
+        response = MagicMock(status_code=429, headers={'Retry-After': '321'})
+        response.__enter__.return_value = response
+        self.stub('lanying_workspace_github.requests.request', response)
+        self.stub('lanying_background_usage.github_quota')
+        retry = self.stub('lanying_tasks.retry_title_schedule.apply_async')
+        grow.handle_schedule(schedule)
+        retry.assert_called_once_with(args=[schedule, 2], countdown=321)
+        self.assertEqual(grow.run_task('app', '7'), {'result': 'error', 'message': grow.TITLE_POOL_BUSY})
+        self.assertEqual(grow.get_task('app', '7')['schedule'], 'on')
+        self.assertEqual(self.db.llen(grow.get_task_run_list_key('app', '7')), 0)
+
     def test_schedule_busy_retries_once_before_pause(self):
         self.db.hset(grow.get_task_key('app', '7'), mapping={'schedule': 'on', 'git_pool': '{}'})
         schedule = dict(module='lanying_grow_ai', args=dict(app_id='app', task_id='7'))

@@ -1516,6 +1516,20 @@ class GrowAIPatchTest(unittest.TestCase):
                 else:
                     update.assert_not_called()
 
+    def test_rate_limited_preview_releases_pending_slot(self):
+        grow = self.module
+        preview = dict(site_id='58', task_run_id='run', branch_name='preview-58', status='building')
+        limited = grow.hosting.PublicationRateLimited('GitHub API rate limit reached. Please try again later.')
+        with mock.patch.object(grow, 'get_preview', return_value=preview), \
+                mock.patch.object(grow, 'get_site', return_value={'pending_preview_id': 'p1'}), \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.MagicMock()), \
+                mock.patch.object(grow, 'do_deploy_task_run_internal', side_effect=limited), \
+                mock.patch.object(grow, 'update_preview_field') as save, \
+                mock.patch.object(grow, 'update_site_field') as update:
+            self.assertEqual(dict(result='error', message=str(limited)), grow.do_preview_task('app', 'p1'))
+            update.assert_called_once_with('app', '58', 'pending_preview_id', '')
+            save.assert_any_call('app', 'p1', 'status', 'error')
+
     def test_managed_navigation_respects_shortcuts_comments_and_plain_groups(self):
         shortcut = ('* [Wiki](wiki/README.md)\n  * [Latest](news/latest/README.md) <!-- stable -->\n'
                     '  * [Archive](news/20261201/README.md)\n')
@@ -1679,6 +1693,14 @@ class GrowAIPatchTest(unittest.TestCase):
             # Large Contents responses omit the text. Never publish a replacement from an empty buffer.
             site['commit_type'] = 'branch'
             patches.return_value = {}
+            limited = response(403, {})
+            limited.headers = {'Retry-After': '123'}
+            with mock.patch.object(github, 'get', side_effect=[response(200, {'object': {'sha': 'base'}}), limited]), \
+                    mock.patch('lanying_background_usage.github_quota'), \
+                    self.assertRaises(grow.hosting.PublicationRateLimited) as caught:
+                grow.do_deploy_task_run_internal('app', 'run', True)
+            self.assertEqual(caught.exception.retry_after, 123)
+            github.post.assert_not_called()
             original_info = summary_info
             large = b'# Summary\n+ [Old](articles/old.md "Original")\n<!--' + b'x' * 1048576 + b'-->\n'
             blob = contents(large)
