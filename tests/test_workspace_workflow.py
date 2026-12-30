@@ -4,7 +4,7 @@ from unittest import mock
 
 import yaml
 
-from lanying_workspace_github import SyncError
+from lanying_workspace_github import Repository, SyncError, blob_sha
 from lanying_workspace_workflow import workflow, ensure_workflow
 
 
@@ -51,6 +51,37 @@ class WorkflowTest(unittest.TestCase):
         repo.snapshot.return_value = ('new-head', tree)
         self.assertEqual(ensure_workflow(repo, self.workspace, 'head', {}), ('new-head', tree))
         repo.commit.assert_called_once_with('head', {path: content})
+
+    def test_managed_sync_skips_own_notifications_but_preserves_custom_actions(self):
+        workspace = dict(self.workspace, repository_type='managed', branch='main', directory='')
+        path, content = workflow(workspace)
+        original = dict(type='blob', mode='100644', sha=blob_sha(content))
+        for case, owner, files, skip in (
+            ('install', 'managed', {}, True),
+            ('sync', 'managed', {path: original}, True),
+            ('custom', 'managed', {path: dict(original, sha=blob_sha(b'edited'))}, False),
+            ('additional', 'managed', {path: original, '.github/workflows/build.yaml': {}}, False),
+            ('install alongside CI', 'managed', {'.github/workflows/build.yml': {}}, False),
+            ('external', 'external', {path: original}, False),
+        ):
+            with self.subTest(case=case):
+                repo = Repository('owner/repo', 'main', 'secret')
+                repo.reuse_snapshot = True
+                responses = [
+                    {'object': {'sha': 'head'}}, {'tree': {'sha': 'base'}},
+                    {'tree': [dict(entry, path=p) for p, entry in files.items()]},
+                    {'sha': 'blob'}, {'tree': {'sha': 'base'}}, {'sha': 'tree'},
+                    {'sha': 'commit'}, {}, {'object': {'sha': 'commit'}},
+                    {'tree': {'sha': 'tree'}}, {'tree': [dict(original, path=path)]},
+                ]
+                with mock.patch.object(repo, 'verify_private'), \
+                        mock.patch.object(repo, 'call', side_effect=responses) as call:
+                    ensure_workflow(repo, dict(workspace, repository_type=owner), *repo.snapshot())
+                    if path in files:
+                        repo.commit('head', {'materials/catalog.json': b'{}'})
+                commits = [args[2] for args, _ in call.call_args_list if args[1] == '/git/commits']
+                self.assertEqual(len(commits), 1)
+                self.assertEqual('[skip actions]' in commits[0]['message'], skip)
 
     def test_missing_permission_is_actionable_and_symlink_is_not_replaced(self):
         repo = mock.Mock()

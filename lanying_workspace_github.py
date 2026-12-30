@@ -61,6 +61,7 @@ def decision(base, server, remote, read_only=False):
 
 class Repository:
     reuse_snapshot = False
+    notification_workflow = None
 
     def __init__(self, repository, branch, token):
         if not isinstance(repository, str) or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
@@ -158,6 +159,19 @@ class Repository:
             raise SyncError('github_lfs_unsupported')
         return content
 
+    def _only_notification_workflow(self, head, changes):
+        # [skip actions] affects every workflow. Check the exact parent tree,
+        # including when a user added a workflow between two partition writes.
+        if not self.notification_workflow or not self._snapshot or self._snapshot[0] != head:
+            return False
+        path, expected = self.notification_workflow
+        files = self._snapshot[1]
+        if any(p.startswith('.github/workflows/') and p != path for p in files):
+            return False
+        if path in changes:
+            return blob_sha(changes[path] or b'') == expected
+        return files.get(path, {}).get('sha') == expected
+
     def commit(self, head, changes):
         """changes maps checked repo-relative paths to bytes or None (confirmed removal).
 
@@ -178,8 +192,11 @@ class Repository:
             tree.append({'path': path, 'type': 'blob', 'mode': '100644', 'sha': sha})
         parent = self.call('GET', '/git/commits/' + head)
         new_tree = self.call('POST', '/git/trees', {'base_tree': parent['tree']['sha'], 'tree': tree})
+        message = 'Sync Seenical reference materials'
+        if self._only_notification_workflow(head, changes):
+            message += ' [skip actions]'
         commit = self.call('POST', '/git/commits', {
-            'message': 'Sync Seenical reference materials',
+            'message': message,
             'tree': new_tree['sha'], 'parents': [head]})
         self.call('PATCH', '/git/refs/heads/' + quote(self.branch, safe=''),
                   {'sha': commit['sha'], 'force': False})

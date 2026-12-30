@@ -4,7 +4,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
-from lanying_workspace_github import SyncError
+from lanying_workspace_github import SyncError, blob_sha
 
 
 def workflow(workspace):
@@ -54,6 +54,8 @@ jobs:
 
 def ensure_workflow(repo, workspace, head, tree):
     path, content = workflow(workspace)
+    if workspace.get('repository_type') == 'managed':
+        repo.notification_workflow = (path, blob_sha(content))
     if path in tree:
         if (tree[path]['type'], tree[path]['mode']) != ('blob', '100644'):
             raise SyncError('github_regular_file_required')
