@@ -13,6 +13,32 @@
 - 关闭时暂停 RSS、GitHub、网站自动检查和微信自动归档。保留 IM 收件、知识库通知和手动同步。资料、消息和知识库通知均不再自动启动 Agent 或写作 LOOP。命中规则的消息不会转成普通聊天。
 - 开关保留授权和任务配置，不中断已开始的采集或已提交的创作，不影响普通聊天、手动运行、定时 LOOP 和原有自动发布。恢复后会继续处理到期订阅和待归档资料，已处理通知中跳过的创作不会自动补跑。
 
+### 在 Connector Pod 中操作
+
+先确认 Pod 属于目标环境。开关对共用同一 etcd 集群和配置前缀的所有 APP 生效，只需在一个已更新的 Pod 中执行一次。
+
+**查询当前状态**
+
+```sh
+cd /app && python -c "import lanying_config as c; c.init(); print('mode:', c.mode, 'enabled:', c.seenical_automation_enabled())"
+```
+
+仅当输出包含 `mode: etcd` 时，按需选择下方一条命令。若为 `mode: env`，按上文的环境变量方式操作。
+
+**紧急关闭**
+
+```sh
+cd /app && python -c "import lanying_config as c; c.init(); c.etcd.put(c.prefix+'global.lanying_connector.seenical_automation_enabled','false')"
+```
+
+**恢复开启**
+
+```sh
+cd /app && python -c "import lanying_config as c; c.init(); c.etcd.put(c.prefix+'global.lanying_connector.seenical_automation_enabled','true')"
+```
+
+操作后重新执行查询命令。关闭后应显示 `enabled: False`，恢复后应显示 `enabled: True`。查询结果只确认当前配置值，各 Worker 收到更新后才会生效。
+
 ## 会话协作测试
 
 - 在不同产品中核对 `session_collection=1`、`task_delivery_mentions=1` 和 `writing_library_only=0`。新建事件 LOOP 默认暂停，管理员开启后才处理新消息。
