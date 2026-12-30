@@ -206,30 +206,30 @@ def event_rate_key(app, tid):
     return f'seenical:event-rate:{app}:{tid}'
 
 
-def admit_event(db, app, plan, token):
-    # Count distinct automatic events across workers. A dispatch retry keeps its original score.
-    tid = plan['task_id']
-    key = event_rate_key(app, tid)
+def reserve_event(pipe, key, token):
+    """Start the transaction that records both the event and its submission."""
+    pipe.watch(key)
     now = time.time()
-    with db.pipeline() as pipe:
-        pipe.zremrangebyscore(key, '-inf', now - 600)
-        pipe.zadd(key, {str(token): now}, nx=True)
-        pipe.zcard(key)
-        pipe.expire(key, 600)
-        count = pipe.execute()[2]
-    if count <= 20:
-        return True
-    db.zrem(key, str(token))  # Rejected events must not extend the limit after resume.
+    if pipe.zcount(key, f'({now - 600}', '+inf') >= 20:
+        return False
+    pipe.multi()
+    pipe.zremrangebyscore(key, '-inf', now - 600)
+    pipe.zadd(key, {token: now}, nx=True)
+    pipe.expire(key, 600)
+    return True
+
+
+def pause_events(app, plan):
+    tid = plan['task_id']
     if plan.get('task_kind') == 'agent_task':
         update(app, plan, dict(expected_revision=plan['revision']),
-               dict(schedule='off', schedule_message='event_rate_limit', enabled_since=now))
+               dict(schedule='off', schedule_message='event_rate_limit', enabled_since=time.time()))
     else:
         result = grow.set_task_schedule(app, tid, 'off', 'event_rate_limit', adopt_seenical=True,
                                         expected_revision=plan['revision'])
         if result['result'] != 'ok':
             raise ValueError('task_changed')
     monitor.event_paused(app, tid)
-    return False
 
 
 def submit_writing(app, plan, sid, change):
@@ -243,9 +243,22 @@ def submit_writing(app, plan, sid, change):
         raise ValueError('loop_unavailable')
     change = dict(change, plan_revision=plan['revision'], session_id=sid)
     doc = verify_writing(app, plan, change)
-    if publication_source(app, plan, change, doc) or not admit_event(db, app, plan, field):
+    if publication_source(app, plan, change, doc):
         return
-    if not db.hsetnx(key, field, 'sending'):
+    rate = event_rate_key(app, tid)
+
+    def reserve(pipe):
+        if pipe.hexists(key, field):
+            return 'duplicate'
+        if not reserve_event(pipe, rate, field):
+            return 'limited'
+        pipe.hset(key, field, 'sending')
+        return 'accepted'
+
+    state = db.transaction(reserve, key, value_from_callable=True)
+    if state == 'limited':
+        return pause_events(app, plan)
+    if state == 'duplicate':
         return
     result = grow.run_task(app, tid, adopt_seenical=True, scheduled=True,
                            expected_run_revision=plan['revision'], writing_change=change)
@@ -253,7 +266,7 @@ def submit_writing(app, plan, sid, change):
         # run_task keeps a claimed dispatch successful even when its receipt was lost.
         with db.pipeline() as pipe:
             pipe.hdel(key, field)
-            pipe.zrem(event_rate_key(app, tid), field)
+            pipe.zrem(rate, field)
             pipe.execute()
         raise ValueError('writing_queue_failed')
     db.hset(key, field, result['data']['task_run_id'])
@@ -444,9 +457,10 @@ def enqueue(app, plan, kind, token, body='', change=None, request=None):
     tid = plan['task_id']
     key = 'seenical:submission:' + str(app) + ':' + str(tid)
     identity = hashlib.sha256((kind + ':' + str(token)).encode()).hexdigest()
-    with db.pipeline() as pipe:
-        task_key = grow.get_task_key(app, tid)
-        pipe.watch(key, task_key)
+    task_key = grow.get_task_key(app, tid)
+    event = (event_rate_key(app, tid), str(token)) if kind == 'notification' else None
+
+    def reserve(pipe):
         if not pipe.exists(task_key) or int(pipe.hget(task_key, 'revision') or 0) != plan['revision']:
             raise ValueError('task_changed')
         previous = lanying_redis.redis_hget(pipe, key, identity)
@@ -457,7 +471,7 @@ def enqueue(app, plan, kind, token, body='', change=None, request=None):
             pipe.watch(run_key)
             if (kind != 'notification' or pipe.hget(run_key, 'error_code') != b'queue_unavailable'
                     or pipe.hexists(run_key, 'claimed')):
-                return {'task_run_id': previous}
+                return previous, False
             if pipe.hget(run_key, 'task_revision') != str(plan['revision']).encode():
                 raise ValueError('task_changed')
         else:
@@ -469,12 +483,11 @@ def enqueue(app, plan, kind, token, body='', change=None, request=None):
                         pipe.hget(task_key, 'checklist_completed') != str(done).encode()):
                     raise ValueError('checklist_busy')
                 progress = dict(checklist_completed=done, checklist_end=end)
-        event = None
-        if kind == 'notification':
-            if not admit_event(db, app, plan, token):
-                return
-            event = (event_rate_key(app, tid), str(token))
-        pipe.multi()
+        if event:
+            if not reserve_event(pipe, *event):
+                return None, False
+        else:
+            pipe.multi()
         if previous:
             pipe.hdel(run_key, 'error_code')
             pipe.hset(run_key, 'status', 'wait')
@@ -483,7 +496,13 @@ def enqueue(app, plan, kind, token, body='', change=None, request=None):
             if progress:
                 pipe.hset(task_key, 'checklist_run_id', run_id)
             new_run(pipe, app, plan, run_id, kind, body, change, **progress)
-        pipe.execute()
+        return run_id, True
+
+    run_id, dispatch = db.transaction(reserve, key, task_key, value_from_callable=True)
+    if not run_id:
+        return pause_events(app, plan)
+    if not dispatch:
+        return {'task_run_id': run_id}
     dispatch_run(app, run_id, event=event)
     if kind == 'interval':
         monitor.outcome(app, 'schedule', tid, True)

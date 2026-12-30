@@ -1917,6 +1917,30 @@ class Flow(unittest.TestCase):
         self.assertEqual(queue.call_count, 21)
         self.assertEqual(self.db.zcard(rate), 2)
 
+    def test_concurrent_writing_retry_keeps_one_slot_after_failed_dispatch(self):
+        self.prepare_writing_event('on')
+        plan = grow.get_task('app', '7')
+        change = dict(json.loads(self.db.hvals(lib.pending('app'))[0]), ready_seq=2)
+        self.db.hset(emb.get_embedding_doc_info_key('11', '11-1'), 'ready_seq', 2)
+        self.stub('lanying_seenical_materials.release_owner')
+        queue = self.stub('lanying_tasks.grow_ai_run_task.apply_async')
+        queue.side_effect = [TimeoutError(), None]
+        reserve = loops.reserve_event
+
+        def compete(*args):
+            accepted = reserve(*args)
+            if attempt.call_count == 1:
+                with self.assertRaisesRegex(ValueError, 'writing_queue_failed'):
+                    loops.submit_writing('app', plan, 'writer', change)
+            return accepted
+
+        with patch.object(loops, 'reserve_event', side_effect=compete) as attempt, self.assertLogs(level='ERROR'):
+            loops.submit_writing('app', plan, 'writer', change)
+        loops.submit_writing('app', plan, 'writer', change)
+        self.assertEqual(queue.call_count, 2)
+        self.assertEqual(self.db.zcard(loops.event_rate_key('app', '7')), 2)  # Includes the initial event.
+        self.assertEqual(self.db.hget(loops.writing_key('app', '7'), '2'), queue.call_args.kwargs['args'][1].encode())
+
     def test_writing_event_limit_and_sliding_window(self):
         self.prepare_writing_event('off')
         plan = grow.get_task('app', '7')
@@ -2614,6 +2638,24 @@ class Flow(unittest.TestCase):
         self.assertEqual((resumed['schedule'], resumed['schedule_message']), ('on', 'manual'))
         self.assertFalse(loops.sessions.on_message(dict(self.msg, msgId=132, metaTimestamp='1000', timestamp='1000')))
         self.assertEqual(queued.call_count, 21)
+
+    def test_concurrent_agent_events_commit_only_their_own_slots(self):
+        queued, _, _ = self.collaboration('current')
+        for mid in range(111, 129):
+            loops.sessions.on_message(dict(self.msg, msgId=mid))
+        create = loops.new_run
+
+        def compete(*args, **kwargs):
+            create(*args, **kwargs)
+            if attempt.call_count == 1:
+                loops.sessions.on_message(dict(self.msg, msgId=202))
+
+        with patch.object(loops, 'new_run', side_effect=compete) as attempt:
+            loops.sessions.on_message(dict(self.msg, msgId=201))
+        self.assertEqual(queued.call_count, 20)
+        self.assertEqual(len({call.args[1] for call in queued.call_args_list}), 20)
+        self.assertEqual(self.db.zcard(loops.event_rate_key('app', self.tid)), 20)
+        self.assertEqual(grow.get_task('app', self.tid)['schedule'], 'on')
 
     def test_message_queue_lost_ack_after_worker_claim_is_not_a_failure(self):
         queued, _, model = self.collaboration('current')
