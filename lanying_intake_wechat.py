@@ -8,6 +8,7 @@ import uuid
 from collections import defaultdict
 from redis.exceptions import WatchError
 
+import lanying_config
 import lanying_embedding as emb
 import lanying_intake_library as intake
 import lanying_redis
@@ -109,7 +110,6 @@ def conversations(app, row):
 
 def forward(app, row, msg):
     import lanying_im_api as im
-    import lanying_config
     from services.wechat_service import get_or_register_user
     from lanying_workspace_sync import locked
     sender = get_or_register_user(app, msg['source_id'] + '-' + msg['author'])
@@ -411,6 +411,8 @@ def flush(app):
                 if not row or not row.get('embedding_uuid') or not valid(app, row):
                     continue
                 manual = row.get('sync_request')
+                if not manual and not lanying_config.seenical_automation_enabled():
+                    continue
                 if not manual and not row.get('archive_refs') and row.get('auto_archive') != '1':
                     continue
                 uid = row['embedding_uuid']

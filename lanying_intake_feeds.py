@@ -7,6 +7,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+import lanying_config
 import lanying_embedding as emb
 import lanying_feed_reader as reader
 import lanying_intake_library as intake
@@ -163,7 +164,11 @@ def configure(app, uid, change, site=None):
 
 
 def due(source, now):
-    return source.get('_manual') or (source['enabled'] and source['next_check_at'] <= now) or (
+    if source.get('_manual'):
+        return True
+    if not lanying_config.seenical_automation_enabled():
+        return False
+    return (source['enabled'] and source['next_check_at'] <= now) or (
         source.get('_flush_at') and source['_flush_at'] <= now)
 
 
@@ -206,7 +211,6 @@ def save_page(app, uid, source, page):
 
 
 def collect(app, uid, source, db, prefix, now):
-    import lanying_config
     import lanying_im_api as im
     from services.wechat_service import get_or_register_user
     sid, period = source['source_id'], source['merge_period']

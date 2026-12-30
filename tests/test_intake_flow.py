@@ -1621,6 +1621,84 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.db.hlen(inbox),2)
         self.assertEqual(self.im_forward.call_count,4)
 
+    def test_automation_switch_rechecks_queued_feeds_and_keeps_manual_sync(self):
+        import lanying_intake_feeds as feeds
+        config = loops.lanying_config
+        poll = self.stub('lanying_tasks.seenical_feed_check.delay')
+        fetch = self.stub('lanying_feed_reader.website', [])
+        name = feeds.key('app', '11')
+        source = dict(kind='website', source_id='site', enabled=True, next_check_at=1, poll_minutes=60)
+        self.db.hset(name, 'site', json.dumps(source))
+        with patch.multiple(config, mode='etcd', prefix='/cfg/', configs={}):
+            key = '/cfg/global.lanying_connector.seenical_automation_enabled'
+            feeds.schedule('app')
+            poll.assert_called_once_with('app', '11', 'site')
+            config.configs[key] = False
+            feeds.schedule('app')
+            poll.assert_called_once()
+            feeds.check('app', '11', 'site')
+            fetch.assert_not_called()
+            self.assertEqual(json.loads(self.db.hget(name, 'site')), source)
+            self.assertFalse(feeds.due(dict(enabled=False, _flush_at=1), 2))
+            self.db.hset(name, 'site', json.dumps(dict(source, _manual='request')))
+            feeds.check('app', '11', 'site')
+            fetch.assert_called_once()
+            config.configs[key] = True
+            self.assertTrue(feeds.due(source, 2))
+            del config.configs[key]
+            self.assertTrue(feeds.due(source, 2))
+
+    def test_automation_switch_keeps_wechat_receipts_until_resume(self):
+        self.bind_wechat(im_user_id='33', auto_archive=True)
+        store = self.stub('lanying_intake_wechat.store', True)
+        with patch.dict(os.environ, LANYING_CONNECTOR_SEENICAL_AUTOMATION_ENABLED='false'):
+            wx.receive('wc', dict(wId='wid', fromUser='sender', msgId='1'),
+                       dict(content_type='TEXT', content='sample', type='CHAT'))
+            self.im_forward.assert_called_once()
+            with patch('time.time', return_value=time.time() + 172800):
+                wx.flush('app')
+                store.assert_not_called()
+                os.environ['LANYING_CONNECTOR_SEENICAL_AUTOMATION_ENABLED'] = 'true'
+                wx.flush('app')
+                store.assert_called_once()
+                wx.flush('app')
+                store.assert_called_once()
+
+    def test_automation_switch_keeps_notification_and_manual_agent(self):
+        queued, send, _ = self.prepare_notification()
+        with patch.object(loops.lanying_config, 'seenical_automation_enabled', return_value=False):
+            loops.dispatch('app')
+            send.assert_called_once()
+            queued.assert_not_called()
+            plan = grow.get_task('app', loops.sessions.groups('app')[0]['task_id'])
+            loops.enqueue('app', plan, 'manual', 'manual')
+            queued.assert_called_once()
+        loops.dispatch('app')
+        queued.assert_called_once()
+
+    def test_automation_switch_skips_matched_messages_without_chat_fallback(self):
+        queued, _, _ = self.collaboration('current')
+        with patch.object(loops.lanying_config, 'seenical_automation_enabled', return_value=False):
+            self.assertTrue(loops.sessions.on_message(self.msg))
+            self.assertFalse(loops.sessions.on_message(dict(self.msg, to=dict(uid=999))))
+            queued.assert_not_called()
+        self.assertTrue(loops.sessions.on_message(dict(self.msg, msgId=222)))
+        queued.assert_called_once()
+
+    def test_automation_switch_blocks_event_writing_only(self):
+        self.prepare_writing_event('on')
+        plan = grow.get_task('app', '7')
+        change = json.loads(self.db.hvals(lib.pending('app'))[0])
+        change.update(ready_seq=2, created_at=2100000000)
+        self.db.hset(emb.get_embedding_doc_info_key('11', '11-1'), 'ready_seq', 2)
+        with patch.object(grow, 'run_task') as run:
+            with patch.object(loops.lanying_config, 'seenical_automation_enabled', return_value=False):
+                loops.notify('app', loops.bound('app', plan), change)
+                run.assert_not_called()
+            run.return_value = dict(result='ok', data=dict(task_run_id='r'))
+            loops.notify('app', loops.bound('app', plan), change)
+            run.assert_called_once()
+
     def test_feed_settings_and_delivery(self):
         import lanying_intake_feeds as feeds
         self.stub('lanying_feed_reader.canonical').side_effect = lambda url: url

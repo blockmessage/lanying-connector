@@ -7,6 +7,12 @@
 3. 各产品无需配置 APP 白名单。沿用管理员身份、IM 绑定和知识库授权检查。只有归属本库的独立收件账号可网页登录。检查慢队列每分钟收到巡检任务，确认配置数据源、启用任务或授权 raw 后能自动进入巡检。
 4. 新开通知识库时异步准备一个产品私有仓库。已有 APP 从 Console 主动开通。管理员确认后才开始同步，范围包括当前及以后新增的会话资料和知识库资料。已有按技能授权的仓库保留原范围。
 
+## 紧急暂停自动采集和事件 LOOP
+
+- 全局默认开启。使用 etcd 时，将 `${LANYING_CONNECTOR_APP_CONFIG_PREFIX}global.lanying_connector.seenical_automation_enabled` 设为 JSON 布尔值 `false`，各进程收到配置更新后生效。改为 `true` 或删除该键即可恢复。仅使用环境变量时，设置 `LANYING_CONNECTOR_SEENICAL_AUTOMATION_ENABLED=false`，恢复时移除，变更后均需重启 Connector 和 embedding 的相关服务及 Worker。
+- 关闭时暂停 RSS、GitHub、网站自动检查和微信自动归档。保留 IM 收件、知识库通知和手动同步。资料、消息和知识库通知均不再自动启动 Agent 或写作 LOOP。命中规则的消息不会转成普通聊天。
+- 开关保留授权和任务配置，不中断已开始的采集或已提交的创作，不影响普通聊天、手动运行、定时 LOOP 和原有自动发布。恢复后会继续处理到期订阅和待归档资料，已处理通知中跳过的创作不会自动补跑。
+
 ## 会话协作测试
 
 - 在不同产品中核对 `session_collection=1`、`task_delivery_mentions=1` 和 `writing_library_only=0`。新建事件 LOOP 默认暂停，管理员开启后才处理新消息。

@@ -233,6 +233,8 @@ def pause_events(app, plan):
 
 
 def submit_writing(app, plan, sid, change):
+    if not lanying_config.seenical_automation_enabled():
+        return
     db = lanying_redis.get_redis_connection()
     tid = plan['task_id']
     key = writing_key(app, tid)
@@ -449,6 +451,8 @@ def new_run(pipe, app, plan, run_id, kind, body, change, **progress):
 
 
 def enqueue(app, plan, kind, token, body='', change=None, request=None):
+    if kind == 'notification' and not lanying_config.seenical_automation_enabled():
+        return
     if not isinstance(body, str) or len(body) > 60000:
         raise ValueError('invalid_task_input')
     if grow.is_deduct_failed(app) or grow.loop_violation(app, plan, plan['task_id']):

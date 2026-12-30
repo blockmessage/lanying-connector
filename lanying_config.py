@@ -215,6 +215,11 @@ def get_lanying_connector_function_num_limit(appId):
         return get_config("global", 'lanying_connector.function_num', 0)
     return int(os.getenv('LANYING_CONNECTOR_AI_PLUGIN_FUNCTION_NUM_LIMIT', "10"))
 
+def seenical_automation_enabled():
+    if mode == 'etcd':
+        return get_config('global', 'lanying_connector.seenical_automation_enabled', True) is True
+    return os.getenv('LANYING_CONNECTOR_SEENICAL_AUTOMATION_ENABLED', 'true').strip().lower() in ('true', '1', 'yes', 'on')
+
 def message_plan_closed(app_id):
     return mode == 'etcd' and get_config(app_id, MESSAGE_PLAN_ENABLED, True) is False
 
