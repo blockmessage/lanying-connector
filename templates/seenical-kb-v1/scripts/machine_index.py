@@ -142,7 +142,7 @@ def write_feed(destination, base, language, path, items):
     ET.SubElement(channel, 'link').text = home
     ET.SubElement(channel, 'language').text = language
     ET.SubElement(channel, 'description').text = home
-    for date, url, fields in sorted(items, key=lambda item: item[:2], reverse=True):
+    for date, url, fields in sorted(items, key=lambda item: item[:2], reverse=True)[:100]:
         item = ET.SubElement(channel, 'item')
         ET.SubElement(item, 'title').text = fields['title']
         ET.SubElement(item, 'link').text = url

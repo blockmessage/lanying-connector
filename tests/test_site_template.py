@@ -1,5 +1,6 @@
 import hashlib
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +14,19 @@ from test_grow_ai_patch import load_grow_ai
 
 
 class TemplateBundleTest(unittest.TestCase):
+    def test_large_upgraded_feed_is_readable_by_the_subscription_reader(self):
+        from lanying_feed_reader import xml_page
+        with patch.object(sys, 'path', [str(kb.KB_TEMPLATE / 'scripts'), *sys.path]):
+            from machine_index import write_feed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = 'https://kb.example.org'
+            items = [(datetime.fromtimestamp(i, timezone.utc), f'{base}/{i}.html', {'title': str(i)})
+                     for i in range(501)]
+            write_feed(root, base, 'en', 'rss.xml', items)
+            rows, _ = xml_page((root / 'rss.xml').read_bytes(), 'application/rss+xml', base + '/rss.xml', None)
+            self.assertEqual([row['published'] for row in rows], list(range(500, 400, -1)))
+
     def test_upgrade_only_uses_the_reviewed_local_build_files(self):
         with patch('requests.sessions.Session.request', side_effect=AssertionError('unexpected network request')):
             files = kb.template_files()

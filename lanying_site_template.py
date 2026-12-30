@@ -10,7 +10,7 @@ from lanying_workspace_github import blob_sha
 
 KB_TEMPLATE = Path(__file__).resolve().parent / 'templates' / 'seenical-kb-v1'
 # SHA-256 of the reviewed bundle. A changed bundle requires fresh confirmation.
-KB_REVISION = 'faf50a4ee9612f49b4120b9aa453f986d32d2b878e5e05db51d9184bc7cd75ca'
+KB_REVISION = '4a663f15b2c9414b430f46c653bdc9775a27eeb07dfd4a527f596709d7dc94b7'
 UPGRADE_MESSAGE = 'Upgrade Seenical knowledge base template to v1'
 WORKFLOW = '.github/workflows/build.yml'
 LAYOUT = 'scripts/language_layout.py'
