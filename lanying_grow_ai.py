@@ -6060,7 +6060,7 @@ def check_new_site_binding(pipe, fields, site_key, token):
     return key
 
 
-def reserve_site(site_setting, fields, writer, retry_key='', *, transaction=False):
+def reserve_site(site_setting, fields, writer, retry_key=''):
     app_id = site_setting.app_id
     if retry_key:
         reserved = writer.get(retry_key)
@@ -6100,31 +6100,28 @@ def reserve_site(site_setting, fields, writer, retry_key='', *, transaction=Fals
         record['site_initialization_until'] = now + 1200
         writer.multi()
         writer.set(retry_key, site_id, ex=SEENICAL_SITE_CREATE_RETRY_SECONDS)
-    if site_setting.github_hosting == 'on' and (site_setting.language == 'en' or (
-            fields.get('site_template') == 'seenical' and site_setting.language in ('zh-hant', 'ja'))):
-        record['site_language_seed_pending'] = 'on'
-        record['site_initialization_until'] = now + 1200
+        if site_setting.language != 'zh-hans':
+            record['site_language_seed_pending'] = 'on'
     if fields.get('github_repository_id'):
         writer.multi()
         writer.set(owner_key, get_site_key(app_id, site_id))
-    elif transaction and not retry_key:
-        writer.multi()
     writer.hmset(get_site_key(app_id, site_id), record)
     writer.rpush(get_site_list_key(app_id), site_id)
     writer.hset(get_all_site_list_key(), site_id, app_id)
     logging.info("Reserve site %s for app %s", site_id, app_id)
-    return {'result': 'ok', 'site_id': site_id, 'initializing': 'site_initialization_until' in record}
+    return {'result': 'ok', 'site_id': site_id}
 
 
 def create_site(site_setting: SiteSetting, site_template='growai'):
     app_id = site_setting.app_id
     redis = lanying_redis.get_redis_connection()
-    fields = dict(site_setting.to_hmset_fields(), site_template=site_template)
-    seenical_hosted = site_template == 'seenical' and site_setting.github_hosting == 'on'
-    if seenical_hosted and site_setting.language not in site_languages.LANGUAGES:
-        return {'result': 'error', 'message': 'Unsupported site language.'}
+    hosted = site_setting.github_hosting == 'on'
+    # Older clients omit the template or still send "growai" for managed sites.
+    fields = dict(site_setting.to_hmset_fields(), site_template='seenical' if hosted else site_template)
     quota_keys = (get_site_list_key(app_id),) if plan_limits(app_id) else ()
-    if seenical_hosted:
+    if hosted:
+        if site_setting.language not in site_languages.LANGUAGES:
+            return {'result': 'error', 'message': 'Unsupported site language.'}
         fingerprint = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
         retry_key = f'lanying_connector:grow_ai:site_create:{app_id}:{fingerprint}'
         reservation = redis.transaction(
@@ -6132,35 +6129,23 @@ def create_site(site_setting: SiteSetting, site_template='growai'):
             retry_key, *quota_keys, value_from_callable=True)
         if 'retry_site_id' in reservation:
             return retry_site_initialization(app_id, reservation['retry_site_id'])
-    elif site_setting.github_hosting != 'on':
+    else:
         try:
             fields.update(writable_repository_fields(fields['github_url'], site_setting.github_token))
         except ValueError as error:
             return {'result': 'error', 'message': str(error)}
         reservation = redis.transaction(lambda pipe: reserve_site(site_setting, fields, pipe),
                                         *quota_keys, value_from_callable=True)
-    elif quota_keys:
-        reservation = redis.transaction(lambda pipe: reserve_site(site_setting, fields, pipe, transaction=True),
-                                        *quota_keys, value_from_callable=True)
-    else:
-        reservation = reserve_site(site_setting, fields, redis)
     if reservation['result'] == 'error':
         return reservation
     site_id = reservation['site_id']
-    if seenical_hosted:
+    if hosted:
         return start_seenical_site_initialization(app_id, site_id)
-    if reservation['initializing']:
-        try:
-            executor.submit(initialize_english_site, app_id, site_id)
-        except RuntimeError:
-            logging.exception("Could not start English initialization for site %s", site_id)
-            redis.hdel(get_site_key(app_id, site_id), 'site_initialization_until')
-    else:
-        try:
-            site = initialize_new_site(app_id, site_id)
-        except ValueError as error:
-            return {'result': 'error', 'message': str(error)}
-        maybe_sync_to_github({}, site)
+    try:
+        site = initialize_new_site(app_id, site_id)
+    except ValueError as error:
+        return {'result': 'error', 'message': str(error)}
+    maybe_sync_to_github({}, site)
     return {'result': 'ok', 'data': {'site_id': site_id}}
 
 
@@ -6227,18 +6212,6 @@ def initialize_new_site(app_id, site_id):
     maybe_register_github_site(app_id, site)
     maybe_init_analytics(app_id, site_id)
     return get_site(app_id, site_id)
-
-
-def initialize_english_site(app_id, site_id):
-    try:
-        site = initialize_new_site(app_id, site_id)
-        result = sync_to_github({}, site)
-        if result['result'] != 'ok':
-            logging.warning("English initialization pending for site %s: %s", site_id, result['message'])
-    except Exception:
-        logging.exception("English initialization failed for site %s", site_id)
-    finally:
-        lanying_redis.get_redis_connection().hdel(get_site_key(app_id, site_id), 'site_initialization_until')
 
 
 def uses_seenical_free_hosting_v4(app_id):
@@ -6312,6 +6285,9 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
         for field in ['github_url', 'github_token', 'github_base_branch']:
             del fields[field]
     submitted_language = fields.get('language', site_info.get('language'))
+    if (language_settings is not None or site_info.get('site_languages_enabled') or site_info.get('site_languages')
+            or site_info.get('site_language_seed_pending') == 'on'):
+        fields['language'] = site_info['language']
     binding_token = site_setting.github_token
     bound_domain_error = 'Remove the custom domain bindings before switching the site repository.'
     try:
@@ -6321,7 +6297,7 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
             if (site_domain_ids(site_info) and
                     site_repository_name(site_info.get('github_hosting_url')) != site_repository_name(site_info.get('github_url'))):
                 return {'result': 'error', 'message': bound_domain_error}
-            fields.update(prepare_hosted_repository(site_info))
+            fields.update(prepare_hosted_repository(dict(site_info, language=fields['language'])))
             binding_token = hosting.token_for(fields['github_hosting_org'])
         elif fields['github_hosting'] == 'off':
             if (site_info.get('github_hosting') != 'off'
@@ -6334,9 +6310,6 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     if (language_settings is None and site_info.get('site_languages_enabled') == 'on'
             and submitted_language != site_info['language'] and is_standard_hosted_site(site_info)):
         return {'result': 'error', 'message': 'The site language changed. Reload the site settings.'}
-    if (language_settings is not None or site_info.get('site_languages_enabled') or site_info.get('site_languages')
-            or site_info.get('site_language_seed_pending') == 'on'):
-        fields['language'] = site_info['language']
     if (site_info.get('site_template') == 'seenical' and fields['language'] != site_info.get('language')
             and fields['language'] not in site_languages.LANGUAGES):
         return {'result': 'error', 'message': 'Unsupported site language.'}
@@ -7844,7 +7817,6 @@ def check_site_setting(site_setting: SiteSetting):
 
 def prepare_hosted_repository(site):
     """Resolve the target before replacing any existing site settings."""
-    seenical = site.get('site_template') == 'seenical'
     saved_url = site.get('github_hosting_url')
     if saved_url:
         org = hosting.configured_org(site_repository_name(saved_url).partition('/')[0])
@@ -7852,19 +7824,22 @@ def prepare_hosted_repository(site):
         # Pre-upgrade reservations without an owner always targeted the original organization.
         org = site.get('github_hosting_org') or hosting.legacy_org()
     else:
-        org = hosting.creation_org(seenical)
+        org = hosting.creation_org(seenical=True)
     token = hosting.token_for(org)
     if not token:
         raise ValueError('托管仓库暂不可用，请稍后重试。')
     if saved_url:
         fields = writable_repository_fields(saved_url, token)
     else:
-        source = site_languages.TEMPLATE_REPOSITORY if seenical else 'maxim-top/growai-gitbook'
+        language = site.get('language', 'zh-hans')
+        if language not in site_languages.LANGUAGES:
+            raise ValueError('Unsupported site language.')
+        source = site_languages.TEMPLATE_REPOSITORY
         # Retries in the original organization must keep the original repository name.
-        prefix = 'seenical-kb' if seenical and org.lower() != hosting.legacy_org().lower() else source.split('/')[1]
+        prefix = 'seenical-kb' if org.lower() != hosting.legacy_org().lower() else source.split('/')[1]
         name = f"{prefix}-{site['site_id']}-{site['create_time']}"
         description = f'Created from {source}'
-        initializing_seenical = seenical and site.get('github_hosting') == 'on'
+        initializing_seenical = site.get('site_template') == 'seenical' and site.get('github_hosting') == 'on'
         try:
             github = Github(token)
             organization = github.get_organization(org)
@@ -7876,7 +7851,7 @@ def prepare_hosted_repository(site):
                 # Retry the same deterministic repository after an ambiguous create.
                 repo = github.get_repo(f'{org}/{name}')
                 # A previous attempt may have used the original Seenical template.
-                old_seed = seenical and repo.description == 'Created from maxim-top/seenical-gitbook'
+                old_seed = repo.description == 'Created from maxim-top/seenical-gitbook'
                 if repo.description != description and not old_seed:
                     raise ValueError('Repository exists with a different template.')
                 if initializing_seenical:
@@ -7895,7 +7870,10 @@ def prepare_hosted_repository(site):
             lanying_slack.async_send_grafana_message(f"create github repo failed: site_id:{site['site_id']}, repo: {org}/{name}")
             logging.warning('Could not initialize hosted repository for site %s (%s)', site['site_id'], type(error).__name__)
             raise ValueError('托管仓库初始化失败，请稍后重试。') from None
-        fields['github_base_dir'] = '/'
+        # A new repository has the template defaults, not the previous repository's settings.
+        fields.update(github_base_dir='/', site_template='seenical', book_sync_state='{}')
+        if language != 'zh-hans':
+            fields['site_language_seed_pending'] = 'on'
         lanying_slack.async_send_grafana_message(f"create github repo success: site_id:{site['site_id']}, repo: {org}/{name}")
     if site_repository_name(fields['github_url']).partition('/')[0] != org.lower():
         raise ValueError('Hosted repository no longer belongs to the expected organization.')
@@ -7907,6 +7885,14 @@ def prepare_hosted_repository(site):
 def maybe_init_github_site_repo(app_id, site_info):
     if site_info['github_hosting'] != 'on' or site_info.get('github_hosting_url'):
         return site_info
+    if site_info.get('site_template') != 'seenical':
+        # Early hosted sites can have a working binding only in github_url.
+        if site_info.get('github_url'):
+            return site_info
+        org = hosting.legacy_org()
+        old_name = f"{org}/growai-gitbook-{site_info['site_id']}-{site_info['create_time']}"
+        if org and github_repository_info(old_name, hosting.token_for(org)):
+            raise ValueError('原托管仓库已存在，请核对绑定后再初始化。')
     fields = prepare_hosted_repository(site_info)
     site_key = get_site_key(app_id, site_info['site_id'])
 
