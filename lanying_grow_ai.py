@@ -2909,6 +2909,9 @@ def checked_publication_site(app_id, site, run):
     latest = get_site(app_id, site['site_id'])
     if not latest or latest.get('github_url') != site['github_url'] or not is_standard_hosted_site(latest):
         raise ValueError('The publication site changed. Reload the site before publishing.')
+    # Older batches can omit publish_language and otherwise write into the seed directory.
+    if site_initialization_incomplete(latest):
+        raise ValueError('The site is not ready for publishing. Complete template initialization first.')
     code = site_languages.publication_language(run, latest.get('legacy_article_language') or latest['language'])
     if code in latest.get('site_languages_pending_deletions', []):
         raise ValueError(f'The site language {code} is being deleted. Add it again before publishing in it.')
@@ -6060,6 +6063,10 @@ def check_new_site_binding(pipe, fields, site_key, token):
     return key
 
 
+def pending_site_initialization(now):
+    return {'template_initialization': 'pending', 'site_initialization_until': now + 1200}
+
+
 def reserve_site(site_setting, fields, writer, retry_key=''):
     app_id = site_setting.app_id
     if retry_key:
@@ -6096,8 +6103,7 @@ def reserve_site(site_setting, fields, writer, retry_key=''):
         record['github_hosting_org'] = hosting.creation_org(seenical=True)
         if not record['github_hosting_org']:
             return {'result': 'error', 'message': '托管仓库暂不可用，请稍后重试。'}
-        record['template_initialization'] = 'pending'
-        record['site_initialization_until'] = now + 1200
+        record.update(pending_site_initialization(now))
         writer.multi()
         writer.set(retry_key, site_id, ex=SEENICAL_SITE_CREATE_RETRY_SECONDS)
         if site_setting.language != 'zh-hans':
@@ -6174,9 +6180,13 @@ def initialize_seenical_site(app_id, site_id):
     return failed_site_initialization(app_id, site_id)
 
 
+def site_initialization_incomplete(site):
+    return bool(site.get('template_initialization') or site.get('site_language_seed_pending') == 'on')
+
+
 def needs_seenical_template(site):
     return (site.get('site_template') == 'seenical' and site.get('github_hosting') == 'on'
-            and (site.get('template_initialization') or not site.get('github_hosting_url')))
+            and (site_initialization_incomplete(site) or not site.get('github_hosting_url')))
 
 
 def retry_site_initialization(app_id, site_id):
@@ -6196,7 +6206,7 @@ def retry_site_initialization(app_id, site_id):
             if int(site.get('site_initialization_until', 0)) > time.time():
                 return {'result': 'ok', 'data': {'site_id': site_id, 'status': 'initializing'}}
             pipe.multi()
-            pipe.hmset(key, {'template_initialization': 'pending', 'site_initialization_until': int(time.time()) + 1200})
+            pipe.hmset(key, pending_site_initialization(int(time.time())))
             pipe.execute()
         except WatchError:
             return {'result': 'ok', 'data': {'site_id': site_id, 'status': 'initializing'}}
@@ -6291,13 +6301,17 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
     binding_token = site_setting.github_token
     bound_domain_error = 'Remove the custom domain bindings before switching the site repository.'
     try:
-        if fields['github_hosting'] == 'on' and site_info.get('github_hosting') == 'off':
+        # Only a site settings save can repair a missing binding. Language edits require an existing site.
+        bind_missing = language_settings is None and not site_info.get('github_hosting_url') and not site_info.get('github_url')
+        if fields['github_hosting'] == 'on' and (site_info.get('github_hosting') == 'off' or bind_missing):
             if language_settings is not None:
                 return {'result': 'error', 'message': 'Save the hosting change before editing site languages.'}
             if (site_domain_ids(site_info) and
                     site_repository_name(site_info.get('github_hosting_url')) != site_repository_name(site_info.get('github_url'))):
                 return {'result': 'error', 'message': bound_domain_error}
             fields.update(prepare_hosted_repository(dict(site_info, language=fields['language'])))
+            if not site_info.get('github_hosting_url'):
+                fields.update(pending_site_initialization(now))
             binding_token = hosting.token_for(fields['github_hosting_org'])
         elif fields['github_hosting'] == 'off':
             if (site_info.get('github_hosting') != 'off'
@@ -6491,11 +6505,13 @@ def configure_site(site_id, site_setting: SiteSetting, language_settings=None, *
         enqueue_site_language_sync({**candidate, 'agent_tools_revision': fields['agent_tools_revision']})
         return {'result': 'ok', 'data': {'success': True, 'language_upgrade_url': ''}}
 
+    if fields.get('template_initialization') == 'pending':
+        result = start_seenical_site_initialization(app_id, site_id)
+        if result['result'] == 'ok':
+            result['data'].update(success=True, language_upgrade_url='')
+        return result
+
     new_site_info = get_site(app_id, site_id)
-    try:
-        new_site_info = maybe_init_github_site_repo(app_id, new_site_info)
-    except ValueError as error:
-        return {'result': 'error', 'message': str(error)}
     maybe_invite_github_member(app_id, site_info, new_site_info)
     maybe_register_github_site(app_id, new_site_info)
     maybe_init_analytics(app_id, site_id)
@@ -7352,8 +7368,7 @@ def calc_site_cdn_token(site_name):
     return lanying_utils.md5hex(f"{secret_key}{site_name}{secret_key}")
 
 def ready_site_languages(site, synced):
-    if (site.get('template_initialization') or site.get('site_language_seed_pending') == 'on'
-            or needs_seenical_template(site)):
+    if site_initialization_incomplete(site) or needs_seenical_template(site):
         return []
     primary = site.get('language') or 'zh-hans'
     configured = [primary, *(site.get('site_languages') or {}).get('overrides', {})]
@@ -7834,6 +7849,12 @@ def prepare_hosted_repository(site):
         language = site.get('language', 'zh-hans')
         if language not in site_languages.LANGUAGES:
             raise ValueError('Unsupported site language.')
+        if site.get('site_template') != 'seenical':
+            # An old create may have succeeded before the caller saved its binding.
+            legacy_org = hosting.legacy_org()
+            old_name = f"{legacy_org}/growai-gitbook-{site['site_id']}-{site['create_time']}"
+            if legacy_org and github_repository_info(old_name, hosting.token_for(legacy_org)):
+                raise ValueError('原托管仓库已存在，请核对绑定后再初始化。')
         source = site_languages.TEMPLATE_REPOSITORY
         # Retries in the original organization must keep the original repository name.
         prefix = 'seenical-kb' if org.lower() != hosting.legacy_org().lower() else source.split('/')[1]
@@ -7885,14 +7906,9 @@ def prepare_hosted_repository(site):
 def maybe_init_github_site_repo(app_id, site_info):
     if site_info['github_hosting'] != 'on' or site_info.get('github_hosting_url'):
         return site_info
-    if site_info.get('site_template') != 'seenical':
-        # Early hosted sites can have a working binding only in github_url.
-        if site_info.get('github_url'):
-            return site_info
-        org = hosting.legacy_org()
-        old_name = f"{org}/growai-gitbook-{site_info['site_id']}-{site_info['create_time']}"
-        if org and github_repository_info(old_name, hosting.token_for(org)):
-            raise ValueError('原托管仓库已存在，请核对绑定后再初始化。')
+    # Early hosted sites can have a working binding only in github_url.
+    if site_info.get('site_template') != 'seenical' and site_info.get('github_url'):
+        return site_info
     fields = prepare_hosted_repository(site_info)
     site_key = get_site_key(app_id, site_info['site_id'])
 

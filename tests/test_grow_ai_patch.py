@@ -1000,6 +1000,7 @@ class GrowAIPatchTest(unittest.TestCase):
                                         (legacy, 'org', 'token', 'seenical-gitbook'),
                                         (growai, 'New-Org', 'second', 'seenical-kb')]:
             with mock.patch.object(grow, 'Github') as client, mock.patch.object(grow, 'verify_repository_token_write'), \
+                    mock.patch.object(grow, 'github_repository_info', return_value=None), \
                     mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True):
                 github = client.return_value
                 name = f"{prefix}-{row['site_id']}-{row['create_time']}"
@@ -1178,6 +1179,7 @@ class GrowAIPatchTest(unittest.TestCase):
         redis = mock.MagicMock()
         pipe = redis.pipeline.return_value.__enter__.return_value
         pipe.hget.return_value = b'0'
+        pipe.hmset.side_effect = redis.hmset.side_effect = lambda _key, values: old.update(values)
         github = mock.Mock()
         created = mock.Mock(id=19, full_name='org/seenical-gitbook-7-31')
         create = github.get_organization.return_value.create_repo_from_template
@@ -1189,12 +1191,20 @@ class GrowAIPatchTest(unittest.TestCase):
                 mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True), \
                 mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
                 mock.patch.object(grow, 'check_new_site_binding', return_value='owner'), \
-                mock.patch.object(grow, 'maybe_init_github_site_repo', return_value=old), \
-                mock.patch.object(grow, 'maybe_register_github_site'), mock.patch.object(grow, 'maybe_sync_to_github'), \
+                mock.patch.object(grow, 'github_repository_info', return_value=None) as lookup, \
+                mock.patch.object(grow, 'maybe_register_github_site'), mock.patch.object(grow, 'executor') as executor, \
                 mock.patch.object(grow, 'maybe_invite_github_member'), mock.patch.object(grow, 'maybe_init_analytics'):
+            lookup.return_value = {'id': 42}
+            self.assertIn('核对绑定', grow.configure_site('7', settings)['message'])
+            lookup.assert_called_once_with('org/growai-gitbook-7-31', 'token')
+            create.assert_not_called()
+            pipe.hmset.assert_not_called()
+            lookup.return_value = None
             self.assertIn('初始化失败', grow.configure_site('7', settings)['message'])
             pipe.hmset.assert_not_called()
-            self.assertEqual('ok', grow.configure_site('7', settings)['result'])
+            result = grow.configure_site('7', settings)
+            self.assertTrue(result['data']['success'])
+            self.assertEqual('initializing', result['data']['status'])
             saved = pipe.hmset.call_args.args[1]
             self.assertEqual(('on', '', '19', 'https://github.com/org/seenical-gitbook-7-31'),
                              (saved['github_hosting'], saved['github_token'], saved['github_repository_id'], saved['github_url']))
@@ -1202,6 +1212,46 @@ class GrowAIPatchTest(unittest.TestCase):
             self.assertEqual('seenical', saved['site_template'])
             self.assertEqual('on', saved['site_language_seed_pending'])
             self.assertEqual('{}', saved['book_sync_state'])
+            self.assertEqual('pending', saved['template_initialization'])
+            self.assertEqual(saved['update_time'] + 1200, saved['site_initialization_until'])
+            self.assertEqual('initializing', grow.retry_site_initialization('app', '7')['data']['status'])
+            executor.submit.assert_called_once_with(grow.initialize_seenical_site, 'app', '7')
+            with mock.patch.object(grow, 'sync_to_github', side_effect=[{'result': 'error'}, {'result': 'ok'}]):
+                self.assertEqual('error', grow.initialize_seenical_site('app', '7')['result'])
+                self.assertEqual('failed', old['template_initialization'])
+                self.assertEqual('initializing', grow.retry_site_initialization('app', '7')['data']['status'])
+                self.assertEqual(2, executor.submit.call_count)
+                self.assertEqual('ready', grow.initialize_seenical_site('app', '7')['data']['status'])
+                self.assertEqual(2, create.call_count)
+
+    def test_first_chinese_hosting_binding_queues_initialization_even_without_seed_replacement(self):
+        grow = self.module
+        settings = mock.Mock(app_id='app', baidu_token='', type='gitbook', github_hosting='on')
+        settings.to_hmset_fields.side_effect = lambda: dict(github_hosting='on', github_url='', github_token='',
+                                                            github_base_branch='master', language='zh-hans')
+        redis = mock.MagicMock()
+        pipe = redis.pipeline.return_value.__enter__.return_value
+        pipe.hget.return_value = b'0'
+        for hosting, url in [('on', ''), ('off', 'https://github.com/self/original')]:
+            site = dict(app_id='app', site_id='42', create_time=31, type='gitbook', language='zh-hans',
+                        github_hosting=hosting, github_url=url)
+            with self.subTest(hosting=hosting), mock.patch.object(grow, 'get_site', return_value=site), \
+                    mock.patch.object(grow, 'Github') as client, \
+                    mock.patch.object(grow, 'github_repository_info', return_value=None) as lookup, \
+                    mock.patch.object(grow, 'verify_repository_token_write'), \
+                    mock.patch.object(grow.lanying_slack, 'async_send_grafana_message', create=True), \
+                    mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=redis), \
+                    mock.patch.object(grow, 'check_new_site_binding', return_value='owner'), \
+                    mock.patch.object(grow, 'executor') as executor:
+                create = client.return_value.get_organization.return_value.create_repo_from_template
+                create.return_value = mock.Mock(id=19, full_name='org/seenical-gitbook-42-31')
+                result = grow.configure_site('42', settings)
+                self.assertEqual('initializing', result['data']['status'])
+                lookup.assert_called_once_with('org/growai-gitbook-42-31', 'token')
+                saved = pipe.hmset.call_args.args[1]
+                self.assertEqual('pending', saved['template_initialization'])
+                self.assertNotIn('site_language_seed_pending', saved)
+                executor.submit.assert_called_once_with(grow.initialize_seenical_site, 'app', '42')
 
     def test_invite_retry_only_uses_the_saved_hosted_repository(self):
         grow = self.module
@@ -1326,6 +1376,7 @@ class GrowAIPatchTest(unittest.TestCase):
             write.assert_called_once_with(url, 'token')
             client.assert_not_called()
         self.assertEqual(url, updates['github_hosting_url'])
+        self.assertNotIn('template_initialization', updates)
         self.assertNotIn('site_template', updates)
         self.assertNotIn('site_language_seed_pending', updates)
         self.assertNotIn('book_sync_state', updates)
@@ -1449,6 +1500,32 @@ class GrowAIPatchTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '403'):
             self.module.missing_navigation_readmes(repo, 'base', [('wiki/README.md', 'Wiki')])
         repo.blob.assert_not_called()
+
+    def test_unfinished_site_blocks_manual_and_auto_publication_without_explicit_language(self):
+        grow = self.module
+        url = 'https://github.com/org/site'
+        site = dict(site_id='7', max_latest_num=5, language='en', site_template='seenical',
+                    github_hosting='on', github_url=url, github_hosting_url=url)
+        plan = dict(task(), auto_deploy='on', site_id_list=['7'])
+        run = dict(status='success', task_id='task', zip_file='result.zip', article_language='zh-hans',
+                   auto_publication_target=grow.auto_publication_target(site, plan))
+        with mock.patch.object(grow, 'get_task', return_value=plan), \
+                mock.patch.object(grow, 'get_task_run', return_value=run), \
+                mock.patch.object(grow, 'get_task_site_list', return_value=[site]), \
+                mock.patch.object(grow, 'get_site') as latest, \
+                mock.patch.object(grow.lanying_redis, 'get_redis_connection', return_value=mock.MagicMock()), \
+                mock.patch.object(grow, 'requests') as github:
+            for state in (dict(template_initialization='pending'), dict(template_initialization='failed'),
+                          dict(site_language_seed_pending='on')):
+                latest.return_value = dict(site, **state)
+                for auto in (None, '7'):
+                    with self.subTest(state=state, auto=auto):
+                        result = grow.do_deploy_task_run_internal('app', 'run', False, auto_upgrade_site_id=auto)
+                        self.assertIn('not ready for publishing', result['message'])
+                        self.assertFalse(result['retry'])
+            self.assertFalse(github.mock_calls)
+            latest.return_value = dict(site, site_template='growai', language='zh-hans')
+            self.assertEqual(latest.return_value, grow.checked_publication_site('app', site, run))
 
     def test_publish_rejects_reserved_language_directories_before_github_writes(self):
         grow = self.module
