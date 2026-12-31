@@ -1479,6 +1479,58 @@ def record_resume_status(app_id, request_id, status, message=''):
     _audit(app_id, request_id, 'model_resume', fields)
 
 
+def _mounted_libraries(app_id, chatbot_id):
+    import lanying_config
+    from lanying_writing_materials import export_knowledge
+
+    try:
+        agent = lanying_chatbot.get_chatbot(app_id, chatbot_id)
+        config = lanying_config.get_service_config(app_id, 'openai')
+        if agent and config and not lanying_config._watch_lost.is_set():
+            libraries = export_knowledge(config.get('embeddings'), app_id, agent['name'])
+            return {lib['embedding_name']: str(lib['embedding_uuid']) for lib in libraries}
+    except Exception as error:
+        logging.warning('Agent library scope unavailable app=%s agent=%s type=%s',
+                        app_id, chatbot_id, type(error).__name__)
+    raise ValueError('Cannot verify this Agent’s knowledge bases. Please try again later.')
+
+
+def _scope_knowledge_read(request_info, data=None):
+    # Dynamic Skills can name the same Butler endpoint differently. Scope the
+    # server-owned request path, never a client-supplied Agent or library list.
+    path = (request_info.get('request') or {}).get('path')
+    if path not in ('/app/list_chatbots', '/app/list_embeddings', '/app/list_embedding_docs', '/app/list_embedding_tasks'):
+        return data
+    if data is not None and (not isinstance(data, dict) or not isinstance(data.get('list', []), list)):
+        raise ValueError('Invalid list result. Please query it again.')
+    if path == '/app/list_chatbots':
+        if data is None:
+            return
+        # Capsule bindings belong to the listed Agents, not to the caller.
+        rows = [{k: v for k, v in row.items() if k != 'linked_embedding_names'}
+                for row in data.get('list', []) if isinstance(row, dict)]
+        return dict(data, list=rows)
+    if path == '/app/list_embeddings' and data is None:
+        return
+    mounted = _mounted_libraries(request_info['app_id'], request_info['chatbot_id'])
+    if path == '/app/list_embeddings':
+        rows = [row for row in data.get('list', []) if isinstance(row, dict)
+                and row.get('embedding_name') in mounted
+                and str(row.get('embedding_uuid')) == mounted[row['embedding_name']]]
+        return {'list': rows, 'total': len(rows)}
+
+    uid = mounted.get(request_info['arguments'].get('embedding_name'))
+    if not uid:
+        raise ValueError('This knowledge base is not attached to the current Agent.')
+    if data is not None:
+        # A library may be replaced under the same name while the client runs.
+        key = 'doc_id' if path == '/app/list_embedding_docs' else 'task_id'
+        if any(not isinstance(row, dict) or not str(row.get(key, '')).startswith(uid + '-')
+               for row in data.get('list', [])):
+            raise ValueError('Knowledge base changed. Please query it again.')
+    return data
+
+
 def create_client_request(app_id, config, tool_call, function_info, arguments, continuation):
     tool_id = resolve_tool_id(function_info)
     tool = tool_definition(tool_id)
@@ -1561,6 +1613,10 @@ def create_client_request(app_id, config, tool_call, function_info, arguments, c
         'created_at': int(time.time()),
         'expires_at': int(time.time()) + REQUEST_TTL_SECONDS,
     }
+    try:
+        _scope_knowledge_read(request_info)
+    except ValueError as error:
+        return {'result': 'error', 'message': str(error)}
     if tool_id == 'seenical.plan.create':
         # Keep the choice seen when the card was created, even if approval comes later.
         target_id = str(arguments.get('chatbot_id') or chatbot_id)
@@ -1756,7 +1812,7 @@ def _request_actor_error(request_info, actor):
     return ''
 
 
-def _request_execution_error(app_id, request_info, client_instance_id=''):
+def _request_execution_error(app_id, request_info, client_instance_id='', *, submitting_result=False):
     chatbot_id = str(request_info.get('chatbot_id', ''))
     tool_id = str(request_info.get('tool_id', ''))
     registry_tool = tool_definition(tool_id)
@@ -1784,6 +1840,12 @@ def _request_execution_error(app_id, request_info, client_instance_id=''):
             and not _plugin_still_allows_tool(
                 app_id, chatbot_id, str(request_info.get('plugin_id', '')), tool_id)):
         return 'AI plugin authorization changed; please request the operation again'
+    # At submission the same check runs once against the actual returned rows.
+    if not submitting_result:
+        try:
+            _scope_knowledge_read(request_info)
+        except ValueError as error:
+            return str(error)
     return ''
 
 
@@ -2034,13 +2096,12 @@ def _submit_local_result_locked(app_id, request_id, actor, client_result):
             or request_info.get('execution') not in ['local_action', 'butler_api']):
         return {'result': 'error', 'message': 'tool request is not waiting for a client result'}
     execution_error = _request_execution_error(
-        app_id, request_info, str(actor.get('client_instance_id', '')))
+        app_id, request_info, str(actor.get('client_instance_id', '')), submitting_result=True)
     if execution_error:
         return {'result': 'error', 'message': execution_error}
     if request_info.get('execution') == 'butler_api':
         try:
-            client_result = _constrain_client_result(
-                client_result, request_info.get('result_fields', []), tool_id=request_info.get('tool_id'))
+            client_result = _constrain_client_result(client_result, request_info)
         except (TypeError, ValueError) as error:
             return {'result': 'error', 'message': str(error)}
     encoded = _json(client_result)
@@ -2063,16 +2124,18 @@ def _submit_local_result_locked(app_id, request_id, actor, client_result):
     return {'result': 'ok', 'data': result, 'request': request_info, 'resume': True}
 
 
-def _constrain_client_result(value, allowed_fields, *, tool_id=None):
+def _constrain_client_result(value, request_info):
     if not isinstance(value, dict):
         raise ValueError('client result must be an object')
-    allowed = set(str(field) for field in allowed_fields)
+    allowed = set(str(field) for field in request_info.get('result_fields', []))
+    tool_id = request_info.get('tool_id')
     envelope = {'ok': bool(value.get('ok', False))}
+    # Apply the 50-row cap only after filtering out other Agents' libraries.
+    payload = _scope_knowledge_read(request_info, value.get('data', {}) if envelope['ok'] else None)
     if not envelope['ok']:
         envelope['error_code'] = str(value.get('error_code', 'request_failed'))[:100]
         envelope['message'] = str(value.get('message', 'Butler API request failed'))[:300]
         return envelope
-    payload = value.get('data', {})
     if not isinstance(payload, dict):
         envelope['data'] = {'value': payload}
         return envelope
@@ -2104,6 +2167,12 @@ def tool_result_for_model(result, request_info):
     if not isinstance(result, dict) or 'execution' not in result:
         return result
     execution = result['execution']
+    # Queued continuations and retries can outlive a library attachment.
+    if isinstance(execution, dict) and execution.get('result') == 'ok' and 'data' in execution:
+        try:
+            execution = dict(execution, data=_scope_knowledge_read(request_info, execution['data']))
+        except ValueError as error:
+            return {'result': 'error', 'message': str(error)}
     if (request_info.get('tool_id') != 'seenical.plan.create'
             or result.get('status') != 'completed'
             or not isinstance(execution, dict) or execution.get('result') != 'ok'):

@@ -956,24 +956,119 @@ class AgentToolsTest(unittest.TestCase):
             self.module.REQUEST_TTL_SECONDS,
             request["expires_at"] - request["created_at"])
 
+    def test_hosted_knowledge_queries_follow_current_agent_through_resume(self):
+        m = self.module
+        self.activate_catalog()
+        self.bind_app()
+        capability = dict(app_id="app", chatbot_id="bot", conversation_type="CHAT",
+                          conversation_id="22", im_user_id="22", actor_subject_id="11",
+                          client_instance_id="tab", seenical_session_id="primary:bot",
+                          runtimes={"butler_api": 1})
+        self.redis.set(m.capability_key("app", "tab"), json.dumps(capability))
+        actor = dict(subject_id="11", im_user_id="22", client_instance_id="tab")
+        config = dict(chatbot_id="bot", reply_msg_type="CHAT", reply_to="22", send_from="22",
+                      seenical_client_context=capability)
+        mounted = {"wechat-discussion": "652"}
+
+        def request(tool, **args):
+            function = m.registry_function("seenical." + tool)
+            function["seenical_builtin_tool"] = True
+            return m.create_client_request("app", config, {"id": "call"}, function, args, {})
+
+        def approve(req):
+            return m.decide_request("app", req["request_id"], actor, "approve")
+
+        def submit(req, rows):
+            return m.submit_local_result("app", req["request_id"], actor,
+                                         {"ok": True, "data": {"list": rows, "total": len(rows)}})
+
+        with mock.patch.object(m, "_redis", return_value=self.redis), mock.patch.object(
+                m, "find_capability", return_value=capability), mock.patch.object(
+                m, "is_feature_enabled", return_value=True), mock.patch.object(
+                m, "_mounted_libraries", return_value=mounted) as scope, mock.patch.object(m, "_audit"):
+            req = request("agent.list")["data"]
+            self.assertTrue(approve(req)["data"]["execute_allowed"])
+            agent = {"name": "Other", "linked_embedding_names": ["seenical-sites"], "linked_plugin_names": ["photo"]}
+            saved = submit(req, [agent])["data"]
+            visible = {"name": "Other", "linked_plugin_names": ["photo"]}
+            self.assertEqual([visible], saved["execution"]["data"]["list"])
+            self.assertNotIn("seenical-sites", self.redis.get(m.result_key(req["request_id"])))
+            legacy = {"execution": {"result": "ok", "data": {"list": [agent]}}}
+            self.assertEqual([visible], m.tool_result_for_model(legacy, req)["data"]["list"])
+            self.assertEqual(["seenical-sites"], agent["linked_embedding_names"])
+            scope.assert_not_called()
+
+            req = request("knowledge.list")["data"]
+            self.assertTrue(approve(req)["data"]["execute_allowed"])
+            own = {"embedding_name": "wechat-discussion", "embedding_uuid": 652}
+            other = [{"embedding_name": "other-" + str(i), "embedding_uuid": i} for i in range(48)]
+            saved = submit(req, other + [{"embedding_name": "seenical-sites", "embedding_uuid": "631"},
+                                         dict(own, embedding_uuid="631"), own])["data"]
+            self.assertEqual({"list": [own], "total": 1}, saved["execution"]["data"])
+            self.assertNotIn("seenical-sites", self.redis.get(m.result_key(req["request_id"])))
+            mounted.clear()
+            self.assertEqual({"list": [], "total": 0}, m.tool_result_for_model(saved, req)["data"])
+            mounted["wechat-discussion"] = "652"
+            for tool, field in [("documents.list", "doc_id"), ("tasks.list", "task_id")]:
+                denied = request("knowledge." + tool, embedding_name="seenical-sites")
+                self.assertEqual("error", denied["result"])
+                self.assertIn("not attached", denied["message"])
+                req = request("knowledge." + tool, embedding_name="wechat-discussion")["data"]
+                self.assertTrue(approve(req)["data"]["execute_allowed"])
+                mounted.clear()
+                self.assertEqual("error", approve(req)["result"])
+                self.assertEqual("error", submit(req, [{field: "652-1"}])["result"])
+                mounted["wechat-discussion"] = "652"
+                self.assertEqual("error", submit(req, [{field: "631-1"}])["result"])
+                scope.reset_mock()
+                saved = submit(req, [{field: "652-1"}])["data"]
+                scope.assert_called_once_with("app", "bot")
+                self.assertEqual("ok", m.tool_result_for_model(saved, req)["result"])
+                mounted["wechat-discussion"] = "700"
+                self.assertEqual("error", m.tool_result_for_model(saved, req)["result"])
+                mounted["wechat-discussion"] = "652"
+            scope.assert_called_with("app", "bot")
+            scope.reset_mock()
+            self.assertEqual("ok", request("knowledge.create", embedding_name="new")["result"])
+            scope.assert_not_called()
+
+    def test_knowledge_scope_checks_server_agent_and_fails_closed(self):
+        m = self.module
+        config = mock.Mock()
+        config._watch_lost.is_set.return_value = False
+        config.get_service_config.return_value = {"enable": True, "embeddings": {"Ray": ["652"]}}
+        writing = mock.Mock()
+        writing.export_knowledge.return_value = [{"embedding_uuid": "652", "embedding_name": "wechat"}]
+        with mock.patch.dict(sys.modules, lanying_config=config, lanying_writing_materials=writing), \
+                mock.patch.object(m.lanying_chatbot, "get_chatbot", return_value={"name": "Ray"}):
+            self.assertEqual({"wechat": "652"}, m._mounted_libraries("app", "bot"))
+            writing.export_knowledge.assert_called_once_with({"Ray": ["652"]}, "app", "Ray")
+            config._watch_lost.is_set.return_value = True
+            with self.assertRaises(ValueError):
+                m._mounted_libraries("app", "bot")
+            config._watch_lost.is_set.return_value = False
+            config.get_service_config.return_value = None
+            with self.assertRaises(ValueError):
+                m._mounted_libraries("app", "bot")
+
     def test_client_result_is_field_constrained_and_rejects_credentials(self):
         result = self.module._constrain_client_result({
             "ok": True, "data": {"task_id": "1", "extra": "hidden"}
-        }, ["task_id"])
+        }, {"result_fields": ["task_id"]})
         self.assertEqual({"ok": True, "data": {"task_id": "1"}}, result)
         redacted = self.module._constrain_client_result({
             "ok": True, "data": {"list": [{"name": "plugin", "headers": {"Authorization": "secret"}}]}
-        }, ["list"])
+        }, {"result_fields": ["list"]})
         self.assertEqual({"ok": True, "data": {"list": [{"name": "plugin"}]}}, redacted)
 
     def test_model_catalog_preserves_late_aliases_without_relaxing_other_results(self):
         rows = [{'model': str(i)} for i in range(60)]
         rows.append({'model': 'gpt-4', 'replacement_model': 'gpt-6-luna', 'apiKey': 'secret'})
         value = {'ok': True, 'data': {'list': rows, 'other': rows}}
-        result = self.module._constrain_client_result(value, ['list'], tool_id='seenical.model.list')
+        result = self.module._constrain_client_result(value, {'result_fields': ['list'], 'tool_id': 'seenical.model.list'})
         self.assertEqual({'list': rows[:-1] + [{'model': 'gpt-4', 'replacement_model': 'gpt-6-luna'}]},
                          result['data'])
-        self.assertEqual(rows[:50], self.module._constrain_client_result(value, ['list'])['data']['list'])
+        self.assertEqual(rows[:50], self.module._constrain_client_result(value, {'result_fields': ['list']})['data']['list'])
 
     def test_client_result_redacts_secret_field_name_variants(self):
         result = self.module._constrain_client_result({
@@ -985,7 +1080,7 @@ class AgentToolsTest(unittest.TestCase):
                     "temporary_password": "nested-secret",
                 },
             },
-        }, ["apiKey", "resource"])
+        }, {"result_fields": ["apiKey", "resource"]})
         self.assertEqual({
             "ok": True,
             "data": {"resource": {"name": "Plan"}},
