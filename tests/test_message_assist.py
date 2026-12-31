@@ -162,7 +162,7 @@ class MessageAssistTest(unittest.TestCase):
                  patch.object(baidu, 'get_access_token', return_value='test-token') as token, \
                  patch.object(baidu.requests, 'request', return_value=response) as sent:
                 result = baidu.chat(prepare, preset, config)
-            token.assert_called_once_with('key', 'secret', timeout=3)
+            token.assert_called_once_with('key', 'secret', loop_generation=False, timeout=3)
             if after_token < 103:
                 self.assertEqual('ok', result['result'])
                 sent.assert_called_once()
