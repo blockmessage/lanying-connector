@@ -6832,8 +6832,8 @@ def read_site_language_image(url):
     if response.status_code != 200 or len(response.content) > 2 * 1024 * 1024:
         raise ValueError('Could not read the uploaded site image.')
     filename = get_url_filename(url)
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(?:png|jpe?g)', filename, flags=re.I):
-        raise ValueError('The localized image must be PNG or JPEG.')
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+\.(?:png|jpe?g|webp)', filename, flags=re.I):
+        raise ValueError('The localized image must be PNG, JPEG or WebP.')
     return response.content, filename
 
 

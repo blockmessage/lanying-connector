@@ -2496,6 +2496,24 @@ class GrowAIPatchTest(unittest.TestCase):
         self.assertEqual(new['canonical_link'], updated['pluginsConfig']['canonical-link']['baseURL'])
         self.assertEqual('assets/hook-sentence/banner.png', updated['pluginsConfig']['lanying-grow-ai']['hook_sentence_image'])
 
+    def test_site_language_image_accepts_webp_and_preserves_image_checks(self):
+        grow = self.module
+        cdn = 'https://cdn.example/'
+        image = mock.Mock(status_code=200, content=b'image')
+        with mock.patch.object(grow.lanying_oss, 'get_cdn_url', return_value=cdn, create=True), \
+                mock.patch.object(grow.requests, 'get', return_value=image, create=True) as get:
+            with self.assertRaises(ValueError):
+                grow.read_site_language_image('https://other.example/banner.webp')
+            get.assert_not_called()
+            for filename in ('banner.webp', 'banner.WEBP', 'banner.png', 'banner.jpg', 'banner.jpeg'):
+                with self.subTest(filename=filename):
+                    self.assertEqual((image.content, filename), grow.read_site_language_image(cdn + filename))
+            with self.assertRaises(ValueError):
+                grow.read_site_language_image(cdn + 'banner.webp.svg')
+            image.content = b'x' * (2 * 1024 * 1024 + 1)
+            with self.assertRaises(ValueError):
+                grow.read_site_language_image(cdn + 'banner.webp')
+
     def test_hook_image_upload_creates_or_updates_the_target_file(self):
         grow = self.module
         site = {'github_url': 'https://github.com/org/site', 'github_hosting': 'off',
