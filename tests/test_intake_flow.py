@@ -923,6 +923,8 @@ class Flow(unittest.TestCase):
 
     def test_archive_trigger_delivery_and_repeated_decision(self):
         queued, send, model = self.prepare_notification()
+        model.return_value['data']['messages'][0]['content'] = json.dumps(
+            dict(summary='Review', titles=['existing', 'new']))
         with patch.object(loops.monitor, 'triggered') as triggered:
             loops.dispatch('app')
             loops.dispatch('app')
@@ -933,12 +935,19 @@ class Flow(unittest.TestCase):
         for _ in range(2):
             loops.execute(*queued.call_args.args)
         self.assertEqual(model.call_count, 1)
+        prompt = model.call_args.args[3]
+        self.assertNotIn('references', prompt)
+        source = json.loads(prompt.rsplit('\n', 1)[-1])
+        self.assertEqual(set(source), {'content'})
+        self.assertIn('verified record', source['content'])
         rid = queued.call_args.args[1]
         run = grow.get_task_run('app', rid)
+        self.assertEqual(json.loads(run['files'])[0]['doc_id'], '11-1')
         self.assertEqual(run['status'], 'finish')
         self.assertEqual(run['text_message_quota_usage'], 0.5)
         self.assertEqual(grow.get_task('app', '7')['keywords'], 'existing')
         card = json.loads(run['proposal'])['seenical_action_card']
+        self.assertEqual(card['status'], 'pending')
         action = dict(task_run_id=rid, action_id=card['action_id'], seenical_session_id='writer',
                       message_id='123', decision='confirm', selected_indexes=[0, 1])
         for _ in range(2):

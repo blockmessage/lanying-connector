@@ -46,6 +46,14 @@ class TitleSelectionTest(unittest.TestCase):
         return review_titles(self.card, '901', request, ['消息重试', 'Git 教程'],
                              lambda s: s == '离线消息恢复')
 
+    def test_suggestion_uses_verified_input_even_without_model_references(self):
+        for fields in ({}, {'references': []}, {'references': ['654-1']}):
+            result = suggestion(dict(summary='还剩 19 箱', titles=['还剩几箱？'], **fields),
+                                ['654-1'], session_id='blog', loop_id='218', revision=8,
+                                run_id='runE1', action_id='act_editor_01')
+            self.assertEqual(result['references'], ['654-1'])
+            self.assertEqual(result['seenical_action_card']['status'], 'pending')
+
     def test_model_cannot_select_target_or_invent_references(self):
         def propose(result):
             return suggestion(result, {'doc17'}, session_id='blog', loop_id='write17',

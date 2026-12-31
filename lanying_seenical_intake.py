@@ -65,7 +65,8 @@ def suggestion(result, allowed_refs, *, session_id, loop_id, revision, run_id, a
             or any(not isinstance(ref, str) or ref not in allowed_refs for ref in refs)):
         raise ValueError('Invalid task response or unknown reference')
     text = summary.strip()
-    output = dict(content=text, references=refs)
+    # Validate unsolicited references above, but derive provenance from the verified input.
+    output = dict(content=text, references=list(allowed_refs))
     if titles:
         if not loop_id:
             raise ValueError('No target for title suggestions')
