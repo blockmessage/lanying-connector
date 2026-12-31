@@ -911,6 +911,29 @@ class MessageAssistTest(unittest.TestCase):
         model_config = {'token_limit': 8000, 'token_limit_type': 'prompt', 'max_output_tokens': 2048}
         self.assertEqual(2048, assist.translation_preset(data, preset, model_config)['max_tokens'])
 
+    def test_automatic_reply_prioritizes_self_then_peer_then_interface(self):
+        data = {'tool': 'reply', 'user_id': '16', 'target_language': 'auto', 'fallback_language': 'en',
+                'context': [{'message_id': '1', 'sender_id': '16', 'type': 'text', 'text': 'こんにちは'},
+                            {'message_id': '2', 'sender_id': '32', 'type': 'text', 'text': '你好'}]}
+        assist.validate_private_input(data)
+        system, content = assist.prompt(data, '16')
+        rules = system['content']
+        self.assertIn('优先沿用 self', rules)
+        self.assertIn('再采用其他参与者', rules)
+        self.assertIn('若仍无法判断，使用英语（English，en）', rules)
+        self.assertIn('忽略图片描述', rules)
+        self.assertIn('只输出可直接发送的纯文本正文', rules)
+        self.assertNotIn('必须使用auto', rules)
+        self.assertEqual(json.loads(content['content'])['context'][0]['speaker'], 'self')
+        self.assertEqual(assist.parse_result({'content': 'はい'}, data), {'text': 'はい', 'target_language': 'auto'})
+        for changed in [dict(data, fallback_language='auto'), dict(data, fallback_language='invalid'),
+                        dict(data, target_language='en'), dict(data, tool='translate', text='你好')]:
+            with self.assertRaises(assist.AssistError):
+                assist.validate_private_input(changed)
+        del data['fallback_language']
+        with self.assertRaises(assist.AssistError):
+            assist.validate_private_input(data)
+
     def test_reply_prompt_uses_current_user_perspective_without_exposing_ids(self):
         message = {'message_id': '734719283', 'sender_id': '6649010748912', 'type': 'text',
                    'text': 'Can you check order 1234?'}
