@@ -396,6 +396,7 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                 lookup.assert_called_with('app', 'custom', 'writer')
                 self.assertEqual('custom', handle.call_args.args[2])
                 self.assertEqual(pinned, handle.call_args.args[4])
+                self.assertFalse(handle.call_args.kwargs['writing_event'])
                 self.assertEqual('base', agent['model'])
                 self.assertEqual(config['_background_usage']['task_id'], '215')
             with self.assertRaises(materials.MaterialError):
@@ -415,6 +416,9 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             for ext in (msg['ext'], {'loop_model': pinned}):
                 self.assertEqual('ok', m.handle_chat_message_try(config, dict(msg, ext=ext), 1))
                 lookup.assert_called_with('app', 'shared', 'base')
+            run['material_input_snapshot'] = json.dumps(dict(snapshot, writing_change={'doc_id': 'new'}))
+            self.assertEqual('ok', m.handle_chat_message_try(config, msg, 1))
+            self.assertTrue(handle.call_args.kwargs['writing_event'])
 
     def test_card_normalization_keeps_original_message_and_ext(self):
         m = importlib.import_module('openai_service')
@@ -2193,13 +2197,13 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             stub(m, 'loadHistory', return_value={'result': 'ok', 'data': []})
             build = stub(m, 'build_chat_prompt', side_effect=StopIteration)
 
-            def messages(ext):
+            def messages(ext, *, writing_event=False):
                 msg = {'appId': 'app', 'type': 'CHAT', 'ext': json.dumps(ext),
-                       'content': '三个工作区多少钱？站点本体 facts：团队版月付 229 元'}
+                       'content': '青栎盘点单 QL-7319' if writing_event else '三个工作区多少钱？站点本体 facts：团队版月付 229 元'}
                 with self.assertRaises(StopIteration):
                     m.handle_chat_message_with_config(
                         {'from_user_id': '1', 'to_user_id': '2'}, {'token_limit': 10000}, 'openai', msg,
-                        {'model': 'model', 'max_tokens': 100}, {}, {}, 'paige', {}, 0)
+                        {'model': 'model', 'max_tokens': 100}, {}, {}, 'paige', {}, 0, writing_event=writing_event)
                 return build.call_args.args[3]
 
             run = {'seenical_task_run_id': 'run'}
@@ -2217,6 +2221,18 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
             self.assertNotIn(kb['embedding_content'], background['content'])
             self.assertIn('229 元', task['content'])
             self.assertIn('缺少依据', policy['content'])
+            for ext in (run, {**run, **flag}):
+                event, background, task = messages(ext, writing_event=True)
+                self.assertEqual('system', event['role'])
+                self.assertIn('由触发资料 source 确定', event['content'])
+                self.assertIn('触发资料明确给出的价格', event['content'])
+                self.assertIn('仅采用适用的本体 facts', event['content'])
+                self.assertIn('不从检索结果补价', event['content'])
+                self.assertIn('199 元', background['content'])
+                self.assertNotIn('以任务中站点本体的 facts 为准', event['content'])
+                self.assertEqual('user', background['role'])
+                self.assertIn('仅供补充背景', background['content'])
+                self.assertIn('QL-7319', task['content'])
             default = kb['embedding_content']
             for instruction in (default + ' ', '', '注明资料出处'):
                 with self.subTest(instruction=instruction):
@@ -2227,6 +2243,9 @@ class OpenAIServiceBudgetTests(unittest.TestCase):
                     self.assertNotIn(default, background['content'])
                     if instruction == '注明资料出处':
                         self.assertIn(instruction, background['content'])
+                        event_background = messages(run, writing_event=True)[1]['content']
+                        self.assertIn('不与本次触发资料冲突', event_background)
+                        self.assertIn(instruction, event_background)
                     legacy = messages(run)[0]
                     self.assertEqual('system', legacy['role'])
                     self.assertTrue(legacy['content'].startswith(instruction + '\n\n'))

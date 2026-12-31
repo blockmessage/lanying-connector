@@ -263,6 +263,56 @@ class LoopOntologyTest(unittest.TestCase):
             chunks.append({'result': 'ok', 'data': {'messages': [message], 'message_quota_usage': 1}})
         grow.request_to_ai = Mock(side_effect=chunks)
 
+    def test_event_uses_trigger_source_instead_of_site_topic_even_on_continuation(self):
+        self.index['entities'][1]['name'] = '松塔样品台团队版'
+        self.set_offer('每月 299 元，包含 12 席')
+        self.plan['event_body'] = '青栎盘点单 QL-7319，在架 37 件，另有 8 件外借，目标 50 件。'
+        for prompt in (self.load_prompt(), self.overflow_prompt(), None):
+            self.mock_generation('length', 'stop')
+            with self.assertRaises(StopIteration):
+                self.grow.do_run_task_article('app', self.run, self.plan, 'article', 'bot', 'archive.md',
+                                              'zh-hans', facts_prompt=prompt)
+            self.assertEqual(2, self.grow.request_to_ai.call_count)
+            for call in self.grow.request_to_ai.call_args_list:
+                text, ext = call.args[3:]
+                self.assertIn(self.plan['event_body'], text)
+                self.assertEqual(ext['seenical_task_run_id'], 'run')
+                for unrelated in ('松塔', '299 元', 'Atlas', '其他套餐', 'archive.md'):
+                    self.assertNotIn(unrelated, text)
+                self.assertNotIn('seenical_ontology_facts', ext)
+
+    def test_event_excerpt_keeps_complete_lines_and_sentences_only(self):
+        self.set_offer('团队版 299 元')
+        for header, cut, rest in [('青栎盘点单 QL-7319。', '目标库存为5', '0 件'),
+                                  ('Inventory. ', '5.', '50 元'),
+                                  ('# 盘点单\n', 'Pro', 'duct'), ('', 'Pro', 'duct')]:
+            with self.subTest(cut=cut):
+                body = header.ljust(300 - len(cut), '甲') + cut + rest
+                self.plan['event_body'] = body
+                prompt = self.load_prompt()
+                self.assertNotIn('299 元', prompt.text)
+                self.mock_generation('length', 'stop')
+                with self.assertRaises(StopIteration):
+                    self.grow.do_run_task_article('app', self.run, self.plan, 'article', 'bot', 'archive.md',
+                                                  'zh-hans', facts_prompt=prompt)
+                first, continuation = self.grow.request_to_ai.call_args_list
+                self.assertIn(json.dumps({'source': body}, ensure_ascii=False), first.args[3])
+                if header:
+                    self.assertIn(json.dumps({'source': header.strip()}, ensure_ascii=False), continuation.args[3])
+                else:
+                    self.assertNotIn('"source"', continuation.args[3])
+
+    def test_event_only_includes_verified_facts_matching_the_source(self):
+        self.set_offer('团队版 299 元')
+        self.set_offer('无关百科事实', 0)
+        self.plan['event_body'] = 'Pro 新版使用说明'
+        for prompt in (self.load_prompt(), self.overflow_prompt()):
+            self.assertIn('团队版 299 元', prompt.text)
+            self.assertNotIn('无关百科事实', prompt.text)
+            self.assertNotIn('其他套餐', prompt.text)
+        self.data[self.price] = '已修改'
+        self.assertNotIn('299 元', self.load())
+
     def test_continuations_reuse_pinned_context_without_relying_on_history(self):
         grow = self.grow
         self.set_offer('团队版 229 元')
