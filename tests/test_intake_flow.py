@@ -2541,6 +2541,9 @@ class Flow(unittest.TestCase):
         grow.do_run_task_article('app', dict(task_run_id='run',user_id='actor'), task, 'article', 'bot', 'archive.md')
         prompt = model.call_args.args[6]
         self.assertIn('verified article text',prompt)
+        self.assertIn('标题和正文都必须以本次触发资料为依据', prompt)
+        self.assertIn('保留关键数字、单位和适用范围', prompt)
+        self.assertIn('文末标注资料标题或来源名称', prompt)
         self.assertNotIn('archive.md',prompt)
         release.assert_not_called()
         use.assert_not_called()
