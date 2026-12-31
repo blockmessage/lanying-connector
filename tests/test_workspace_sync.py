@@ -1061,7 +1061,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual('workspace_region_required', row['error_code'])
         self.assertEqual(row['requested_generation'], row['completed_generation'])
 
-    def test_policy_outage_keeps_materials_and_retries_managed_workflow_with_latest_region(self):
+    @mock.patch.object(sync.monitor, 'region_alert')
+    def test_policy_outage_keeps_materials_and_retries_managed_workflow_with_latest_region(self, alert):
         with self.engine.begin() as conn:
             conn.execute(text("UPDATE seenical_workspace SET repository_type='managed'"))
         path = '.github/workflows/seenical-materials-' + WORKSPACE_ID + '.yml'
@@ -1084,13 +1085,17 @@ class WorkspaceTest(unittest.TestCase):
         row = sync.load('a', WORKSPACE_ID)
         self.assertEqual('synced', row['status'])
         self.assertEqual(row['requested_generation'], row['completed_generation'])
+        alert.assert_not_called()
 
-    def test_persistent_outage_does_not_rescan_forever_or_guess_region(self):
+    @mock.patch.object(sync.monitor, 'region_alert')
+    def test_persistent_outage_does_not_rescan_forever_or_guess_region(self, alert):
         self.policy.return_value = {}
         sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
         self.assertEqual(self.repo.files[self.remote_path(('conversation', 'd'))], b'original')
         self.assertEqual('pending', sync.load('a', WORKSPACE_ID)['status'])
+        alert.assert_not_called()
         sync.run('a', {}, sync.time.time(), WORKSPACE_ID)
+        alert.assert_called_once_with('a', 'workspace_region_unavailable')
         row = sync.load('a', WORKSPACE_ID)
         self.assertEqual('needs_attention', row['status'])
         self.assertEqual('workspace_region_unavailable', row['error_code'])

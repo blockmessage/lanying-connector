@@ -11,6 +11,7 @@ from functools import wraps
 
 import lanying_redis
 import lanying_slack
+from lanying_async import executor
 
 PREFIX = 'seenical:monitor:'
 CHANNELS = ('wechat', 'rss', 'github', 'website', 'session', 'library', 'message', 'materials')
@@ -97,6 +98,24 @@ def notify(db, scope, text, level=0, *, pool=None, ttl=600):
         db.set(key, 1, ex=ttl)
 
     lanying_slack.submit_alert(text, channel, delivered, pool)
+
+
+@best_effort
+def region_alert(app, reason):
+    # Redis deduplication must not hold up CDN recovery or the workspace lock.
+    executor.submit(_notify_region, app, reason)
+
+
+@best_effort
+def _notify_region(app, reason):
+    detail = {
+        'domain_mainland_restricted': '区域或认证限制，未恢复大陆 CDN',
+        'domain_region_unavailable': '区域查询失败，未恢复大陆 CDN',
+        'workspace_region_unavailable': 'raw 通知配置重试后仍无法查询区域，请检查工作流',
+    }[reason]
+    app = label(app)
+    notify(lanying_redis.get_redis_connection(), f'region:{reason}:{app}',
+           f'【Seenical】{detail} | appId={app}')
 
 
 @best_effort

@@ -680,25 +680,31 @@ class CustomDomainsTest(unittest.TestCase):
         self.assertEqual('https://seo.test/', site['canonical_link'])
 
     def test_reactivation_uses_stored_scope_for_manual_and_automatic_retry(self):
+        alert = self.patch(mock.patch.object(self.g.monitor, 'region_alert'))
         mainland = self.ready(self.add('first.test', scope='global'))
         overseas = self.ready(self.add('second.test', scope='overseas'))
         self.g.domain_num_limit_changed('app', 0, 'tenant')
         self.policy.return_value = {'allow_mainland': False}
         self.g.domain_num_limit_changed('app', 2, 'tenant')
         self.g.lanying_cdn.start_cdn.assert_called_once_with('second.test')
+        alert.assert_called_once_with('app', 'domain_mainland_restricted')
         self.assertEqual('offline', self.g.get_custom_domain_info('app', 's1', mainland)['cdn_status'])
         self.assertEqual('domain_mainland_restricted',
                          self.g.retry_bound_domain_quota('app', 's1', mainland, 2)['message'])
         self.policy.return_value = {}
         self.assertEqual('domain_region_unavailable',
                          self.g.retry_bound_domain_quota('app', 's1', mainland, 2)['message'])
+        alert.assert_called_with('app', 'domain_region_unavailable')
+        alert.reset_mock()
         self.g.update_custom_domain_info('app', 's1', overseas, 'cdn_status', 'offline')
         self.assertEqual('ok', self.g.retry_bound_domain_quota('app', 's1', overseas, 2)['result'])
         self.policy.return_value = {'allow_mainland': True}
         self.assertEqual('ok', self.g.retry_bound_domain_quota('app', 's1', mainland, 2)['result'])
         self.g.lanying_cdn.start_cdn.assert_called_with('first.test')
+        alert.assert_not_called()
 
     def test_region_outage_retries_mainland_once_per_batch_without_blocking_overseas(self):
+        self.patch(mock.patch.object(self.g.monitor, 'region_alert'))
         first = self.ready(self.add('first.test'))
         second = self.ready(self.add('second.test'))
         third = self.ready(self.add('third.test', scope='overseas'))

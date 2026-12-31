@@ -32,6 +32,34 @@ class BackgroundUsage(unittest.TestCase):
                           quota=10, total_tokens=3200,
                           extra_metadata={'background': {'kind': 'writing', 'task_id': '7', 'run_id': 'r'}})
 
+    def test_region_redis_runs_only_in_worker_and_submission_failure_is_isolated(self):
+        with patch.object(monitor.executor, 'submit') as submit:
+            monitor.region_alert('app', 'domain_region_unavailable')
+            self.redis.assert_not_called()
+            worker, *args = submit.call_args.args
+            worker(*args)
+            self.slack.assert_called_once()
+            submit.side_effect = RuntimeError('private')
+            with self.assertLogs(level='WARNING') as logs:
+                monitor.region_alert('app', 'workspace_region_unavailable')
+            self.assertNotIn('private', str(logs.output))
+
+    @patch.object(monitor.executor, 'submit', new=lambda fn, *args: fn(*args))
+    def test_region_alerts_group_by_app_and_reason_without_leaking_input(self):
+        for _ in range(2):
+            monitor.region_alert('app', 'domain_mainland_restricted')
+        monitor.region_alert('app', 'domain_region_unavailable')
+        monitor.region_alert('app', 'workspace_region_unavailable')
+        monitor.region_alert('two', 'workspace_region_unavailable')
+        monitor.region_alert('<private>', 'domain_mainland_restricted')
+        self.assertEqual(5, self.slack.call_count)
+        self.assertNotIn('private', str(self.slack.call_args_list))
+        self.assertGreater(self.db.ttl(monitor.PREFIX + 'sent:region:domain_mainland_restricted:app:0'), 590)
+        self.redis.side_effect = RuntimeError('private')
+        with self.assertLogs(level='WARNING') as logs:
+            monitor.region_alert('app', 'domain_region_unavailable')
+        self.assertNotIn('private', str(logs.output))
+
     def test_github_quota_threshold_deduplication_and_redaction(self):
         import lanying_github_hosting as github
         headers = {'X-RateLimit-Remaining': '501', 'X-RateLimit-Limit': '5000',

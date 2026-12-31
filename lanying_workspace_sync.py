@@ -14,6 +14,7 @@ import os
 import time
 import uuid
 
+import lanying_background_usage as monitor
 import lanying_seenical_region
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -900,6 +901,8 @@ def run_workspace(app_id, actor, workspace):
     with materials._engine().begin() as conn:
         conn.execute(text('UPDATE seenical_workspace SET last_synced_at=CURRENT_TIMESTAMP '
             'WHERE app_id=:a AND workspace_id=:w'), params(app_id, workspace))
+    if retrying and not policy:
+        monitor.region_alert(app_id, 'workspace_region_unavailable')
     return pending
 
 

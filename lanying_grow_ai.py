@@ -8406,6 +8406,7 @@ def apply_domain_cdn_status(app_id, domain, within_limit, check=mainland_status_
             error = check(app_id)
             if error:
                 logging.warning('CDN restart skipped | app_id=%s reason=%s', app_id, error)
+                monitor.region_alert(app_id, error)
                 return error
         lanying_cdn.start_cdn(domain['domain_name'])
     else:
